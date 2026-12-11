@@ -10,6 +10,7 @@ crate-type = ["staticlib"]
 
 [dependencies]
 silica-rt = { path = "../../../../system/rt" }
+silica-proc = { path = "../../../../system/proc" }
 silica-idl-rt = { path = "../../../../idl/rt" }
 silica-protocols = { path = "../../../../system/protocols" }
 silica-net = { path = "../../../../system/net" }

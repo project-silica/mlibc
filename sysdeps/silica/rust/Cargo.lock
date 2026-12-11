@@ -14,6 +14,10 @@ name = "silica-abi"
 version = "0.0.0"
 
 [[package]]
+name = "silica-formats"
+version = "0.0.0"
+
+[[package]]
 name = "silica-idl-rt"
 version = "0.0.0"
 
@@ -29,6 +33,15 @@ dependencies = [
  "silica-idlc",
  "silica-protocols",
  "silica-queue",
+ "silica-rt",
+]
+
+[[package]]
+name = "silica-proc"
+version = "0.0.0"
+dependencies = [
+ "libsys",
+ "silica-formats",
  "silica-rt",
 ]
 
@@ -63,14 +76,11 @@ version = "0.1.0"
 dependencies = [
  "silica-idl-rt",
  "silica-net",
+ "silica-proc",
  "silica-protocols",
  "silica-rt",
 ]
 
 [[patch.unused]]
 name = "silica-inet"
-version = "0.0.0"
-
-[[patch.unused]]
-name = "silica-formats"
 version = "0.0.0"
