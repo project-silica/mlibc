@@ -71,6 +71,7 @@ void *malloc(size_t __size);
 void *realloc(void *__pointer, size_t __size);
 
 int posix_memalign(void **__out, size_t __alignment, size_t __size);
+size_t malloc_usable_size(void *__pointer);
 
 /* [7.22.4] Communication with the environment */
 

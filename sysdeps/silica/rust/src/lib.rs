@@ -17,6 +17,7 @@ extern crate alloc;
 mod errno;
 mod fs;
 mod mem;
+mod native;
 mod net;
 mod pipe;
 mod sync;
@@ -45,6 +46,7 @@ fn c_string(bytes: &[u8]) -> Vec<u8> {
 
 fn start(info: &'static ProcessInfo) -> i64 {
     NUM_CPUS.store(info.cpus.max(1), Ordering::Relaxed);
+    native::init(info);
     threads::start_main();
     fs::start();
 

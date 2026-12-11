@@ -1,7 +1,9 @@
 #include <errno.h>
 #include <mlibc/all-sysdeps.hpp>
+#include <mlibc/allocator.hpp>
 #include <mlibc/arch-defs.hpp>
 #include <mlibc/tcb.hpp>
+#include <pthread.h>
 #include <silica/sysdeps_abi.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -126,3 +128,34 @@ int Sysdeps<ThreadGetname>::operator()(void *tcb, char *name, size_t size) {
 }
 
 } // namespace mlibc
+
+extern "C" size_t malloc_usable_size(void *p) {
+	if (!p)
+		return 0;
+	return getAllocator().get_size(p);
+}
+
+extern "C" int pthread_getattr_np(pthread_t thread, pthread_attr_t *attr) {
+	if (!attr)
+		return EINVAL;
+	auto *tcb = reinterpret_cast<Tcb *>(thread);
+	pthread_attr_init(attr);
+	void *stack_base = nullptr;
+	size_t stack_size = 0;
+	if (tcb && tcb->stackAddr && tcb->stackSize) {
+		stack_base = tcb->stackAddr;
+		stack_size = tcb->stackSize;
+	} else {
+		int err = mlibc::sysdep<GetCurrentStackInfo>(&stack_base, &stack_size);
+		if (err)
+			return err;
+	}
+	pthread_attr_setstack(attr, stack_base, stack_size);
+	if (tcb) {
+		pthread_attr_setguardsize(attr, tcb->guardSize);
+		pthread_attr_setdetachstate(
+			attr, tcb->isJoinable ? PTHREAD_CREATE_JOINABLE : PTHREAD_CREATE_DETACHED
+		);
+	}
+	return 0;
+}

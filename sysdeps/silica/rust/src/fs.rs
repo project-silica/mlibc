@@ -124,11 +124,20 @@ pub fn start() {
     }
     let mut dirs = DIRS.lock();
     if let Some(list) = silica_rt::option("dirs") {
+        let mut manifest_idx = 0u64;
         for item in list.split(',') {
-            let Some((name, n)) = item.split_once(':') else { continue };
-            let Ok(n) = n.parse::<u64>() else { continue };
-            if !name.is_empty() && !name.contains('/') && n < 64 {
-                dirs.push((String::from(name), Cap(slots::FIRST_GRANT + n)));
+            if let Some((name, n)) = item.split_once(':') {
+                let Ok(n) = n.parse::<u64>() else { continue };
+                if !name.is_empty() && !name.contains('/') && n < 64 {
+                    dirs.push((String::from(name), Cap(slots::FIRST_GRANT + n)));
+                }
+            } else if !item.is_empty() && !item.contains('/') && manifest_idx < 64 {
+                // AppManifest (`sessiond`) passes `dirs=name1,name2` mapped to `SLOT_FIRST_DIR (6) + idx`.
+                let slot = slots::FIRST_GRANT + 6 + manifest_idx;
+                manifest_idx += 1;
+                if sys::inspect_slot(slots::SPACE, slot).ok().flatten().is_some_and(|i| i.ty == ObjectType::Endpoint) {
+                    dirs.push((String::from(item), Cap(slot)));
+                }
             }
         }
     }

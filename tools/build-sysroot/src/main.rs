@@ -203,6 +203,7 @@ silica-formats = {{ path = "{kernel}/formats" }}
 
 [patch."https://github.com/project-silica/system"]
 silica-rt = {{ path = "{system}/rt" }}
+silica-proc = {{ path = "{system}/proc" }}
 silica-protocols = {{ path = "{system}/protocols" }}
 silica-net = {{ path = "{system}/net" }}
 silica-inet = {{ path = "{system}/inet" }}
@@ -795,6 +796,13 @@ fn main() {
 
     if with_cxx {
         build_cxx_runtimes(&out_sysroot, &build_dir);
+    }
+    if sysroot_lib.join("libc++.a").exists() {
+        fs::write(
+            sysroot_lib.join("libstdc++.a"),
+            "GROUP ( libc++.a libc++abi.a libunwind.a )\n",
+        )
+        .unwrap();
     }
 
     eprintln!("[build-sysroot] SUCCESS: sysroot ready at {}", out_sysroot.display());
