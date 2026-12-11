@@ -160,6 +160,10 @@ void *calloc(size_t count, size_t size) {
 // realloc() is provided by the platform
 
 void abort(void) {
+#if defined(__silica__)
+	mlibc::sysdep<Exit>(128 + 6);
+	__builtin_unreachable();
+#else
 	sigset_t set;
 	sigemptyset(&set);
 	sigaddset(&set, SIGABRT);
@@ -185,6 +189,7 @@ void abort(void) {
 		mlibc::panicLogger() << "mlibc: raise failed in abort" << frg::endlog;
 
 	__builtin_trap();
+#endif
 }
 
 int atexit(void (*func)(void)) {

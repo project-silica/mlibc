@@ -1,0 +1,570 @@
+#include <abi-bits/errno.h>
+#include <abi-bits/fcntl.h>
+#include <abi-bits/limits.h>
+#include <abi-bits/poll.h>
+#include <abi-bits/stat.h>
+#include <abi-bits/utsname.h>
+#include <abi-bits/vm-flags.h>
+#include <bits/ensure.h>
+#include <fcntl.h>
+#include <mlibc/all-sysdeps.hpp>
+#include <mlibc/tcb.hpp>
+#include <poll.h>
+#include <silica/sysdeps_abi.h>
+#include <stdarg.h>
+#include <string.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+namespace mlibc {
+
+void Sysdeps<LibcLog>::operator()(const char *msg) {
+	if (!msg)
+		return;
+	__silica_sys_log(msg, strlen(msg));
+	__silica_sys_log("\n", 1);
+}
+
+[[noreturn]] void Sysdeps<LibcPanic>::operator()() {
+	sysdep<LibcLog>("mlibc: fatal panic");
+	__silica_sys_exit(-2);
+	__builtin_unreachable();
+}
+
+int Sysdeps<TcbSet>::operator()(void *pointer) {
+	return __silica_sys_tcb_set(pointer);
+}
+
+[[noreturn]] void Sysdeps<Exit>::operator()(int status) {
+	__silica_sys_exit(status);
+	__builtin_unreachable();
+}
+
+void Sysdeps<Yield>::operator()() {
+	__silica_sys_yield();
+}
+
+pid_t Sysdeps<GetPid>::operator()() {
+	return static_cast<pid_t>(__silica_sys_getpid());
+}
+
+pid_t Sysdeps<GetTid>::operator()() {
+	return static_cast<pid_t>(__silica_sys_gettid());
+}
+
+pid_t Sysdeps<FutexTid>::operator()() {
+	return static_cast<pid_t>(__silica_sys_gettid());
+}
+
+int Sysdeps<FutexWait>::operator()(int *pointer, int expected, const struct timespec *time) {
+	if (time)
+		return __silica_sys_futex_wait(pointer, expected, 1, time->tv_sec, time->tv_nsec);
+	return __silica_sys_futex_wait(pointer, expected, 0, 0, 0);
+}
+
+int Sysdeps<FutexWake>::operator()(int *pointer, bool all) {
+	return __silica_sys_futex_wake(pointer, all ? 1 : 0);
+}
+
+int Sysdeps<ClockGet>::operator()(int clock, time_t *secs, long *nanos) {
+	int64_t s = 0, n = 0;
+	int err = __silica_sys_clock_get(clock, &s, &n);
+	if (err)
+		return err;
+	*secs = static_cast<time_t>(s);
+	*nanos = static_cast<long>(n);
+	return 0;
+}
+
+int Sysdeps<ClockGetres>::operator()(int clock, time_t *secs, long *nanos) {
+	(void)clock;
+	if (secs)
+		*secs = 0;
+	if (nanos)
+		*nanos = 1;
+	return 0;
+}
+
+int Sysdeps<Sleep>::operator()(time_t *secs, long *nanos) {
+	if (!secs || !nanos)
+		return EFAULT;
+	int err = __silica_sys_sleep(*secs, *nanos);
+	if (!err) {
+		*secs = 0;
+		*nanos = 0;
+	}
+	return err;
+}
+
+int Sysdeps<GetEntropy>::operator()(void *buffer, size_t length) {
+	return __silica_sys_getentropy(buffer, length);
+}
+
+int Sysdeps<Sysconf>::operator()(int num, long *ret) {
+	switch (num) {
+		case _SC_PAGESIZE:
+			*ret = 4096;
+			return 0;
+		case _SC_NPROCESSORS_ONLN:
+		case _SC_NPROCESSORS_CONF:
+			*ret = static_cast<long>(__silica_sys_num_cpus());
+			return 0;
+		case _SC_OPEN_MAX:
+			*ret = 1024;
+			return 0;
+		case _SC_CLK_TCK:
+			*ret = 100;
+			return 0;
+		default:
+			return EINVAL;
+	}
+}
+
+int Sysdeps<Uname>::operator()(struct utsname *buf) {
+	if (!buf)
+		return EFAULT;
+	memset(buf, 0, sizeof(*buf));
+	strcpy(buf->sysname, "Silica");
+	strcpy(buf->nodename, "silica");
+	strcpy(buf->release, "0.1");
+	strcpy(buf->version, "Silica");
+	strcpy(buf->machine, "x86_64");
+	return 0;
+}
+
+int Sysdeps<AnonAllocate>::operator()(size_t size, void **pointer) {
+	return __silica_sys_anon_alloc(size, pointer);
+}
+
+int Sysdeps<AnonFree>::operator()(void *pointer, size_t size) {
+	return __silica_sys_anon_free(pointer, size);
+}
+
+int Sysdeps<VmMap>::operator()(void *hint, size_t size, int prot, int flags, int fd, off_t offset, void **window) {
+	return __silica_sys_vm_map(hint, size, prot, flags, fd, offset, window);
+}
+
+int Sysdeps<VmUnmap>::operator()(void *pointer, size_t size) {
+	return __silica_sys_vm_unmap(pointer, size);
+}
+
+int Sysdeps<VmProtect>::operator()(void *pointer, size_t size, int prot) {
+	return __silica_sys_vm_protect(pointer, size, prot);
+}
+
+int Sysdeps<Isatty>::operator()(int fd) {
+	(void)fd;
+	return ENOTTY;
+}
+
+int Sysdeps<Open>::operator()(const char *pathname, int flags, mode_t mode, int *fd) {
+	return __silica_sys_openat(AT_FDCWD, pathname, flags, mode, fd);
+}
+
+int Sysdeps<Openat>::operator()(int dirfd, const char *path, int flags, mode_t mode, int *fd) {
+	return __silica_sys_openat(dirfd, path, flags, mode, fd);
+}
+
+int Sysdeps<OpenDir>::operator()(const char *path, int *handle) {
+	return __silica_sys_openat(AT_FDCWD, path, O_RDONLY | O_DIRECTORY, 0, handle);
+}
+
+int Sysdeps<ReadEntries>::operator()(int handle, void *buffer, size_t max_size, size_t *bytes_read) {
+	return __silica_sys_read_entries(handle, buffer, max_size, bytes_read);
+}
+
+int Sysdeps<Read>::operator()(int fd, void *buf, size_t count, ssize_t *bytes_read) {
+	return __silica_sys_read(fd, buf, count, bytes_read);
+}
+
+int Sysdeps<Pread>::operator()(int fd, void *buf, size_t n, off_t off, ssize_t *bytes_read) {
+	return __silica_sys_pread(fd, buf, n, off, bytes_read);
+}
+
+int Sysdeps<Readv>::operator()(int fd, const struct iovec *iovs, int iovc, ssize_t *bytes_read) {
+	if (iovc < 0)
+		return EINVAL;
+	ssize_t total = 0;
+	for (int i = 0; i < iovc; i++) {
+		ssize_t n = 0;
+		int err = __silica_sys_read(fd, iovs[i].iov_base, iovs[i].iov_len, &n);
+		if (err) {
+			if (total > 0) {
+				*bytes_read = total;
+				return 0;
+			}
+			return err;
+		}
+		total += n;
+		if (static_cast<size_t>(n) < iovs[i].iov_len)
+			break;
+	}
+	*bytes_read = total;
+	return 0;
+}
+
+int Sysdeps<Write>::operator()(int fd, const void *buf, size_t count, ssize_t *bytes_written) {
+	return __silica_sys_write(fd, buf, count, bytes_written);
+}
+
+int Sysdeps<Pwrite>::operator()(int fd, const void *buf, size_t n, off_t off, ssize_t *bytes_written) {
+	return __silica_sys_pwrite(fd, buf, n, off, bytes_written);
+}
+
+int Sysdeps<Writev>::operator()(int fd, const struct iovec *iovs, int iovc, ssize_t *bytes_written) {
+	if (iovc < 0)
+		return EINVAL;
+	ssize_t total = 0;
+	for (int i = 0; i < iovc; i++) {
+		ssize_t n = 0;
+		int err = __silica_sys_write(fd, iovs[i].iov_base, iovs[i].iov_len, &n);
+		if (err) {
+			if (total > 0) {
+				*bytes_written = total;
+				return 0;
+			}
+			return err;
+		}
+		total += n;
+		if (static_cast<size_t>(n) < iovs[i].iov_len)
+			break;
+	}
+	*bytes_written = total;
+	return 0;
+}
+
+int Sysdeps<Seek>::operator()(int fd, off_t offset, int whence, off_t *new_offset) {
+	int64_t out = 0;
+	int err = __silica_sys_seek(fd, offset, whence, &out);
+	if (err)
+		return err;
+	*new_offset = static_cast<off_t>(out);
+	return 0;
+}
+
+int Sysdeps<Close>::operator()(int fd) {
+	return __silica_sys_close(fd);
+}
+
+int Sysdeps<Stat>::operator()(mlibc::fsfd_target fsfdt, int fd, const char *path, int flags, struct stat *statbuf) {
+	if (!statbuf)
+		return EFAULT;
+	int32_t target = 0;
+	switch (fsfdt) {
+		case mlibc::fsfd_target::path: target = 1; break;
+		case mlibc::fsfd_target::fd: target = 2; break;
+		case mlibc::fsfd_target::fd_path: target = 3; break;
+		default: return EINVAL;
+	}
+	struct silica_stat_abi s{};
+	int err = __silica_sys_stat(target, fd, path, flags, &s);
+	if (err)
+		return err;
+	memset(statbuf, 0, sizeof(*statbuf));
+	statbuf->st_ino = s.id;
+	statbuf->st_nlink = 1;
+	statbuf->st_mode = s.is_dir ? (S_IFDIR | 0755) : (s.is_file ? (S_IFREG | 0644) : (S_IFCHR | 0600));
+	statbuf->st_size = static_cast<off_t>(s.size);
+	statbuf->st_blksize = 4096;
+	statbuf->st_blocks = static_cast<blkcnt_t>((s.size + 511) / 512);
+	statbuf->st_atim.tv_sec = static_cast<time_t>(s.modified_ns / 1000000000ULL);
+	statbuf->st_atim.tv_nsec = static_cast<long>(s.modified_ns % 1000000000ULL);
+	statbuf->st_mtim = statbuf->st_atim;
+	statbuf->st_ctim = statbuf->st_atim;
+	return 0;
+}
+
+int Sysdeps<Access>::operator()(const char *path, int mode) {
+	return sysdep<Faccessat>(AT_FDCWD, path, mode, 0);
+}
+
+int Sysdeps<Faccessat>::operator()(int dirfd, const char *pathname, int mode, int flags) {
+	(void)mode;
+	struct silica_stat_abi s{};
+	int32_t target = (dirfd == AT_FDCWD) ? 1 : 3;
+	return __silica_sys_stat(target, dirfd, pathname, flags, &s);
+}
+
+int Sysdeps<Dup>::operator()(int fd, int flags, int *newfd) {
+	return __silica_sys_dup(fd, flags, newfd);
+}
+
+int Sysdeps<Dup2>::operator()(int fd, int flags, int newfd) {
+	return __silica_sys_dup2(fd, flags, newfd);
+}
+
+int Sysdeps<Fcntl>::operator()(int fd, int request, va_list args, int *result) {
+	int64_t arg = 0;
+	if (request == F_DUPFD || request == F_DUPFD_CLOEXEC || request == F_SETFD || request == F_SETFL)
+		arg = va_arg(args, int);
+	return __silica_sys_fcntl(fd, request, arg, result);
+}
+
+int Sysdeps<Fsync>::operator()(int fd) {
+	return __silica_sys_fsync(fd);
+}
+
+int Sysdeps<Fdatasync>::operator()(int fd) {
+	return __silica_sys_fsync(fd);
+}
+
+int Sysdeps<Truncate>::operator()(const char *path, off_t length) {
+	if (length < 0)
+		return EINVAL;
+	return __silica_sys_truncate(path, static_cast<uint64_t>(length));
+}
+
+int Sysdeps<Ftruncate>::operator()(int fd, size_t size) {
+	return __silica_sys_ftruncate(fd, static_cast<uint64_t>(size));
+}
+
+int Sysdeps<Mkdir>::operator()(const char *path, mode_t mode) {
+	return __silica_sys_mkdirat(AT_FDCWD, path, mode);
+}
+
+int Sysdeps<Mkdirat>::operator()(int dirfd, const char *path, mode_t mode) {
+	return __silica_sys_mkdirat(dirfd, path, mode);
+}
+
+int Sysdeps<Rmdir>::operator()(const char *path) {
+	return __silica_sys_unlinkat(AT_FDCWD, path, AT_REMOVEDIR);
+}
+
+int Sysdeps<Unlinkat>::operator()(int dirfd, const char *path, int flags) {
+	return __silica_sys_unlinkat(dirfd, path, flags);
+}
+
+int Sysdeps<Rename>::operator()(const char *path, const char *new_path) {
+	return __silica_sys_renameat(AT_FDCWD, path, AT_FDCWD, new_path);
+}
+
+int Sysdeps<Renameat>::operator()(int olddirfd, const char *old_path, int newdirfd, const char *new_path) {
+	return __silica_sys_renameat(olddirfd, old_path, newdirfd, new_path);
+}
+
+int Sysdeps<GetCwd>::operator()(char *buffer, size_t size) {
+	return __silica_sys_getcwd(buffer, size);
+}
+
+int Sysdeps<Chdir>::operator()(const char *path) {
+	return __silica_sys_chdir(path);
+}
+
+int Sysdeps<Pipe>::operator()(int *fds, int flags) {
+	return __silica_sys_pipe(fds, flags);
+}
+
+int Sysdeps<Socket>::operator()(int family, int type, int protocol, int *fd) {
+	return __silica_sys_socket(family, type, protocol, fd);
+}
+
+int Sysdeps<Bind>::operator()(int fd, const struct sockaddr *addr_ptr, socklen_t addr_length) {
+	return __silica_sys_bind(fd, addr_ptr, addr_length);
+}
+
+int Sysdeps<Listen>::operator()(int fd, int backlog) {
+	return __silica_sys_listen(fd, backlog);
+}
+
+int Sysdeps<Accept>::operator()(int fd, int *newfd, struct sockaddr *addr_ptr, socklen_t *addr_length, int flags) {
+	uint32_t len = addr_length ? *addr_length : 0;
+	int err = __silica_sys_accept(fd, newfd, addr_ptr, addr_length ? &len : nullptr, flags);
+	if (!err && addr_length)
+		*addr_length = len;
+	return err;
+}
+
+int Sysdeps<Connect>::operator()(int fd, const struct sockaddr *addr_ptr, socklen_t addr_length) {
+	return __silica_sys_connect(fd, addr_ptr, addr_length);
+}
+
+int Sysdeps<Sendto>::operator()(int fd, const void *buffer, size_t size, int flags, const struct sockaddr *sock_addr, socklen_t addr_length, ssize_t *length) {
+	return __silica_sys_sendto(fd, buffer, size, flags, sock_addr, addr_length, length);
+}
+
+int Sysdeps<MsgSend>::operator()(int fd, const struct msghdr *hdr, int flags, ssize_t *length) {
+	if (!hdr)
+		return EFAULT;
+	ssize_t total = 0;
+	for (int i = 0; i < static_cast<int>(hdr->msg_iovlen); i++) {
+		ssize_t n = 0;
+		int err = __silica_sys_sendto(
+			fd,
+			hdr->msg_iov[i].iov_base,
+			hdr->msg_iov[i].iov_len,
+			flags,
+			hdr->msg_name,
+			hdr->msg_namelen,
+			&n
+		);
+		if (err) {
+			if (total > 0) {
+				*length = total;
+				return 0;
+			}
+			return err;
+		}
+		total += n;
+		if (static_cast<size_t>(n) < hdr->msg_iov[i].iov_len)
+			break;
+	}
+	*length = total;
+	return 0;
+}
+
+int Sysdeps<Recvfrom>::operator()(int fd, void *buffer, size_t size, int flags, struct sockaddr *sock_addr, socklen_t *addr_length, ssize_t *length) {
+	uint32_t len = addr_length ? *addr_length : 0;
+	int err = __silica_sys_recvfrom(fd, buffer, size, flags, sock_addr, addr_length ? &len : nullptr, length);
+	if (!err && addr_length)
+		*addr_length = len;
+	return err;
+}
+
+int Sysdeps<MsgRecv>::operator()(int fd, struct msghdr *hdr, int flags, ssize_t *length) {
+	if (!hdr)
+		return EFAULT;
+	ssize_t total = 0;
+	uint32_t namelen = hdr->msg_namelen;
+	for (int i = 0; i < static_cast<int>(hdr->msg_iovlen); i++) {
+		ssize_t n = 0;
+		int err = __silica_sys_recvfrom(
+			fd,
+			hdr->msg_iov[i].iov_base,
+			hdr->msg_iov[i].iov_len,
+			flags,
+			hdr->msg_name,
+			hdr->msg_name ? &namelen : nullptr,
+			&n
+		);
+		if (err) {
+			if (total > 0) {
+				*length = total;
+				return 0;
+			}
+			return err;
+		}
+		total += n;
+		if (static_cast<size_t>(n) < hdr->msg_iov[i].iov_len)
+			break;
+	}
+	if (hdr->msg_name)
+		hdr->msg_namelen = namelen;
+	hdr->msg_flags = 0;
+	*length = total;
+	return 0;
+}
+
+int Sysdeps<Shutdown>::operator()(int sockfd, int how) {
+	return __silica_sys_shutdown(sockfd, how);
+}
+
+int Sysdeps<Sockname>::operator()(int fd, struct sockaddr *addr_ptr, socklen_t max_addr_length, socklen_t *actual_length) {
+	uint32_t actual = 0;
+	int err = __silica_sys_sockname(fd, addr_ptr, max_addr_length, &actual, 0);
+	if (!err && actual_length)
+		*actual_length = actual;
+	return err;
+}
+
+int Sysdeps<Peername>::operator()(int fd, struct sockaddr *addr_ptr, socklen_t max_addr_length, socklen_t *actual_length) {
+	uint32_t actual = 0;
+	int err = __silica_sys_sockname(fd, addr_ptr, max_addr_length, &actual, 1);
+	if (!err && actual_length)
+		*actual_length = actual;
+	return err;
+}
+
+int Sysdeps<GetSockopt>::operator()(int fd, int layer, int number, void *__restrict buffer, socklen_t *__restrict size) {
+	uint32_t len = size ? *size : 0;
+	int err = __silica_sys_getsockopt(fd, layer, number, buffer, size ? &len : nullptr);
+	if (!err && size)
+		*size = len;
+	return err;
+}
+
+int Sysdeps<SetSockopt>::operator()(int fd, int layer, int number, const void *buffer, socklen_t size) {
+	return __silica_sys_setsockopt(fd, layer, number, buffer, size);
+}
+
+int Sysdeps<Poll>::operator()(struct pollfd *fds, nfds_t count, int timeout, int *num_events) {
+	int64_t timeout_ns = (timeout < 0) ? -1 : static_cast<int64_t>(timeout) * 1000000LL;
+	return __silica_sys_poll(reinterpret_cast<struct silica_pollfd_abi *>(fds), count, timeout_ns, num_events);
+}
+
+int Sysdeps<Ppoll>::operator()(struct pollfd *fds, nfds_t count, const struct timespec *ts, const sigset_t *mask, int *num_events) {
+	(void)mask;
+	int64_t timeout_ns = -1;
+	if (ts) {
+		if (ts->tv_sec < 0 || ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000L)
+			return EINVAL;
+		timeout_ns = static_cast<int64_t>(ts->tv_sec) * 1000000000LL + static_cast<int64_t>(ts->tv_nsec);
+	}
+	return __silica_sys_poll(reinterpret_cast<struct silica_pollfd_abi *>(fds), count, timeout_ns, num_events);
+}
+
+int Sysdeps<Pselect>::operator()(int num_fds, fd_set *read_set, fd_set *write_set, fd_set *except_set, const struct timespec *timeout, const sigset_t *sigmask, int *num_events) {
+	(void)sigmask;
+	if (num_fds < 0 || num_fds > FD_SETSIZE)
+		return EINVAL;
+	struct silica_pollfd_abi pfds[64];
+	size_t n = 0;
+	for (int fd = 0; fd < num_fds; fd++) {
+		int16_t ev = 0;
+		if (read_set && FD_ISSET(fd, read_set)) ev |= POLLIN;
+		if (write_set && FD_ISSET(fd, write_set)) ev |= POLLOUT;
+		if (except_set && FD_ISSET(fd, except_set)) ev |= POLLPRI;
+		if (ev != 0) {
+			if (n >= 64)
+				return EINVAL;
+			pfds[n++] = {fd, ev, 0};
+		}
+	}
+	int64_t timeout_ns = -1;
+	if (timeout) {
+		if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000L)
+			return EINVAL;
+		timeout_ns = static_cast<int64_t>(timeout->tv_sec) * 1000000000LL + static_cast<int64_t>(timeout->tv_nsec);
+	}
+	int32_t ready = 0;
+	int err = __silica_sys_poll(pfds, n, timeout_ns, &ready);
+	if (err)
+		return err;
+	if (read_set) FD_ZERO(read_set);
+	if (write_set) FD_ZERO(write_set);
+	if (except_set) FD_ZERO(except_set);
+	int total = 0;
+	for (size_t i = 0; i < n; i++) {
+		if (read_set && (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
+			FD_SET(pfds[i].fd, read_set);
+			total++;
+		}
+		if (write_set && (pfds[i].revents & (POLLOUT | POLLERR))) {
+			FD_SET(pfds[i].fd, write_set);
+			total++;
+		}
+		if (except_set && (pfds[i].revents & (POLLPRI | POLLERR))) {
+			FD_SET(pfds[i].fd, except_set);
+			total++;
+		}
+	}
+	*num_events = total;
+	return 0;
+}
+
+int Sysdeps<Ioctl>::operator()(int fd, unsigned long request, void *arg, int *result) {
+	return __silica_sys_ioctl(fd, request, arg, result);
+}
+
+int Sysdeps<InetConfigured>::operator()(bool *ipv4, bool *ipv6) {
+	int32_t v4 = 0, v6 = 0;
+	int err = __silica_sys_inet_configured(&v4, &v6);
+	if (err)
+		return err;
+	if (ipv4) *ipv4 = (v4 != 0);
+	if (ipv6) *ipv6 = (v6 != 0);
+	return 0;
+}
+
+} // namespace mlibc

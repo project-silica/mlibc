@@ -90,6 +90,21 @@ enum class TcbThreadReturnValue {
 
 struct Tcb {
 	Tcb *selfPointer;
+#if defined(__silica__) && defined(__x86_64__)
+	// Reserve fs:[8] and fs:[16] for Silica's libsys thread block
+	// (IPC_BUFFER and RUNTIME) while keeping stackCanary at fs:[0x28]
+	// and cancelBits at fs:[0x30].
+	uintptr_t silicaIpcBuffer;
+	uintptr_t silicaRuntime;
+	int tid;
+	int didExit;
+	uint8_t padding[8];
+	uintptr_t stackCanary;
+	int cancelBits;
+	uint32_t silicaPad;
+	size_t dtvSize;
+	void **dtvPointers;
+#else
 	size_t dtvSize;
 	void **dtvPointers;
 	int tid;
@@ -99,6 +114,7 @@ struct Tcb {
 #endif
 	uintptr_t stackCanary;
 	int cancelBits;
+#endif
 
 	mlibc::thread_exit_return returnValue;
 	TcbThreadReturnValue returnValueType;
@@ -170,8 +186,15 @@ struct Tcb {
 static_assert(offsetof(Tcb, stackCanary) == 0x28);
 // sysdeps/linux/x86_64/cp_syscall.S uses the offset of cancelBits.
 static_assert(offsetof(Tcb, cancelBits) == 0x30);
+#if defined(__silica__)
+static_assert(offsetof(Tcb, silicaIpcBuffer) == 0x08);
+static_assert(offsetof(Tcb, silicaRuntime) == 0x10);
+// options/rtld/x86_64/runtime.S uses the offset of dtvPointers.
+static_assert(offsetof(Tcb, dtvPointers) == 0x40);
+#else
 // options/linker/x86_64/runtime.S uses the offset of dtvPointers.
 static_assert(offsetof(Tcb, dtvPointers) == 16);
+#endif
 #elif defined(__i386__)
 // GCC expects the stack canary to be at gs:0x14.
 // The offset differs from x86_64 due to the change in the pointer size

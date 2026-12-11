@@ -1,0 +1,6 @@
+[package]
+name = "build-sysroot"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Zero-Python Rust builder for Silica's x86_64-unknown-silica mlibc sysroot."

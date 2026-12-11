@@ -1,0 +1,264 @@
+//! Threads, TLS/TCB handoff, futexes, and monotonic sleeping on Silica.
+
+use crate::errno::*;
+use crate::sync::Lock;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::ffi::c_void;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use silica_rt::mem::Object;
+use silica_rt::sys::{self, Cap, ObjectType, Wait, block};
+use silica_rt::thread::Thread;
+
+pub type EnterFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+
+pub struct Record {
+    pub tid: i32,
+    note: Object,
+    woken: AtomicBool,
+    exited: AtomicBool,
+    enter: Option<EnterFn>,
+    entry: usize,
+    user_arg: usize,
+    tcb: usize,
+    thread: Option<Thread>,
+}
+
+// SAFETY: `Record` is shared between the thread and the reaper/wakers using atomics.
+unsafe impl Send for Record {}
+// SAFETY: `Record` is synchronized via atomics and `WAITERS` / `DEAD` locks.
+unsafe impl Sync for Record {}
+
+struct Ptr(*const Record);
+// SAFETY: pointers in `WAITERS` remain valid while the thread waits.
+unsafe impl Send for Ptr {}
+
+struct OwnedRec(*mut Record);
+// SAFETY: exclusively owned by `DEAD` for reaping once parked in `THREAD_RECEIVING`.
+unsafe impl Send for OwnedRec {}
+
+static NEXT_TID: AtomicI32 = AtomicI32::new(2);
+static WAITERS: Lock<Vec<(usize, Ptr)>> = Lock::new(Vec::new());
+static DEAD: Lock<Vec<OwnedRec>> = Lock::new(Vec::new());
+
+pub fn me() -> &'static Record {
+    let w = silica_rt::thread::runtime_word();
+    // SAFETY: `start_main` and `spawn` always store a valid `Record` pointer in `block::RUNTIME`.
+    unsafe { &*(w as *const Record) }
+}
+
+pub fn gettid() -> i32 {
+    let w = silica_rt::thread::runtime_word();
+    if w == 0 {
+        return 1;
+    }
+    // SAFETY: `w` is a valid `Record` pointer.
+    unsafe { (*(w as *const Record)).tid }
+}
+
+pub fn now() -> u64 {
+    silica_rt::clock().now()
+}
+
+fn new_record(
+    tid: i32,
+    enter: Option<EnterFn>,
+    entry: usize,
+    user_arg: usize,
+    tcb: usize,
+) -> Option<Box<Record>> {
+    let note = Object::new(ObjectType::Notification, 0).ok()?;
+    Some(Box::new(Record {
+        tid,
+        note,
+        woken: AtomicBool::new(false),
+        exited: AtomicBool::new(false),
+        enter,
+        entry,
+        user_arg,
+        tcb,
+        thread: None,
+    }))
+}
+
+/// Bootstrap the main thread's `Record` before `mlibc` installs its full `Tcb`.
+pub fn start_main() {
+    let rec = Box::into_raw(new_record(1, None, 0, 0, 0).unwrap_or_else(|| silica_rt::exit(-12)));
+    let tp = block::thread_pointer();
+    // SAFETY: `silica_rt` initialized the main thread's block at `tp`; write `rec` into `block::RUNTIME`.
+    unsafe {
+        (tp as *mut usize).byte_offset(block::WORD_AT[block::RUNTIME]).write(rec as usize);
+    }
+}
+
+/// Install an mlibc `Tcb` as the current thread's FS base (`WRFSBASE`),
+/// preserving `libsys`'s `IPC_BUFFER` (fs:[8]) and `RUNTIME` (fs:[16]) words.
+pub fn tcb_set(tcb: *mut c_void) -> i32 {
+    if tcb.is_null() {
+        return EINVAL;
+    }
+    let ipc = block::word(block::IPC_BUFFER);
+    let rt = block::word(block::RUNTIME);
+    let tp = tcb as usize;
+    // SAFETY: `tcb` points to a valid `mlibc::Tcb` whose x86_64 Silica layout
+    // reserves offset 0 for `selfPointer`, offset 8 for `silicaIpcBuffer`,
+    // and offset 16 for `silicaRuntime`.
+    unsafe {
+        block::init(tp, [ipc, rt]);
+        block::set(tp);
+    }
+    0
+}
+
+fn reap_dead() {
+    let mut ready = Vec::new();
+    {
+        let mut dead = DEAD.lock();
+        let mut i = 0;
+        while i < dead.len() {
+            // SAFETY: records in `DEAD` are exclusively owned by `DEAD`.
+            let rec = unsafe { &*dead[i].0 };
+            let parked = rec
+                .thread
+                .as_ref()
+                .map_or(true, |t| sys::inspect_thread(t.cap()).is_ok_and(|info| info.state == sys::THREAD_RECEIVING));
+            if parked {
+                ready.push(dead.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+    for OwnedRec(ptr) in ready {
+        // SAFETY: the thread is parked in `THREAD_RECEIVING` on its private notification.
+        let mut rec = unsafe { Box::from_raw(ptr) };
+        drop(rec.thread.take());
+        let Record { note, .. } = *rec;
+        // SAFETY: thread is destroyed and no waiters reference this notification.
+        unsafe { note.destroy() };
+    }
+}
+
+extern "C" fn thread_trampoline(rec_addr: usize) -> ! {
+    // SAFETY: `rec_addr` is the `Record` allocated by `spawn`.
+    let rec = unsafe { &*(rec_addr as *const Record) };
+    if let Some(enter) = rec.enter {
+        // SAFETY: `enter` is `__mlibc_enter_thread(entry, user_arg, tcb)`.
+        unsafe { enter(rec.entry as *mut c_void, rec.user_arg as *mut c_void, rec.tcb as *mut c_void) };
+    }
+    thread_exit()
+}
+
+pub fn spawn(
+    enter: EnterFn,
+    entry: *mut c_void,
+    user_arg: *mut c_void,
+    tcb: *mut c_void,
+    stack_top: *mut c_void,
+) -> Result<i32, i32> {
+    reap_dead();
+    if tcb.is_null() || stack_top.is_null() {
+        return Err(EINVAL);
+    }
+    let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+    let rec = new_record(tid, Some(enter), entry as usize, user_arg as usize, tcb as usize).ok_or(ENOMEM)?;
+    let rec_ptr = Box::into_raw(rec);
+    let tp = tcb as usize;
+    let top = (stack_top as usize) & !15;
+    // SAFETY: `tcb` has the Silica x86_64 `Tcb` layout reserving +8/+16;
+    // `Thread::start` populates +8 (`IPC_BUFFER`) before starting the thread.
+    let started = unsafe {
+        block::init(tp, [0, rec_ptr as usize]);
+        Thread::start(thread_trampoline, rec_ptr as usize, top, tp)
+    };
+    match started {
+        Ok(thread) => {
+            // SAFETY: the thread only reads `enter/entry/user_arg/tcb/note/tid`, never `thread`.
+            unsafe { (*rec_ptr).thread = Some(thread) };
+            Ok(tid)
+        }
+        Err(_) => {
+            // SAFETY: thread never started; clean up record and notification.
+            let rec = unsafe { Box::from_raw(rec_ptr) };
+            let Record { note, .. } = *rec;
+            unsafe { note.destroy() };
+            Err(EAGAIN)
+        }
+    }
+}
+
+pub fn thread_exit() -> ! {
+    let rec = me();
+    rec.exited.store(true, Ordering::Release);
+    let note = rec.note.cap();
+    DEAD.lock().push(OwnedRec(rec as *const Record as *mut Record));
+    // Park permanently in `THREAD_RECEIVING` so `reap_dead` can verify
+    // via `inspect_thread` and reclaim the kernel `Thread` + IPC buffer.
+    loop {
+        let _ = sys::recv(note, Wait::Forever);
+    }
+}
+
+pub fn futex_wait(addr: usize, expected: u32, timeout_ns: Option<u64>) -> i32 {
+    if addr == 0 || !addr.is_multiple_of(4) {
+        return EINVAL;
+    }
+    let me = me();
+    {
+        let mut w = WAITERS.lock();
+        // SAFETY: caller's aligned atomic futex word.
+        if unsafe { (*(addr as *const AtomicU32)).load(Ordering::SeqCst) } != expected {
+            return EAGAIN;
+        }
+        me.woken.store(false, Ordering::Relaxed);
+        w.push((addr, Ptr(me)));
+    }
+    let deadline = timeout_ns.map(|t| now().saturating_add(t));
+    loop {
+        let wait = deadline.map_or(Wait::Forever, |d| Wait::Until(d.max(2)));
+        let r = sys::recv(me.note.cap(), wait);
+        if me.woken.load(Ordering::Acquire) {
+            return 0;
+        }
+        if matches!(r, Err(sys::Error::Timeout)) || deadline.is_some_and(|d| now() >= d) {
+            let mut w = WAITERS.lock();
+            if let Some(i) = w.iter().position(|e| core::ptr::eq(e.1.0, me)) {
+                w.swap_remove(i);
+                return ETIMEDOUT;
+            }
+            return 0;
+        }
+    }
+}
+
+pub fn futex_wake(addr: usize, all: bool) -> i32 {
+    let limit = if all { usize::MAX } else { 1 };
+    let mut woke: Vec<Cap> = Vec::new();
+    {
+        let mut w = WAITERS.lock();
+        let mut i = 0;
+        while i < w.len() && woke.len() < limit {
+            if w[i].0 == addr {
+                let (_, p) = w.swap_remove(i);
+                // SAFETY: waiting thread's record stays alive while parked in `WAITERS`.
+                let r = unsafe { &*p.0 };
+                r.woken.store(true, Ordering::Release);
+                woke.push(r.note.cap());
+            } else {
+                i += 1;
+            }
+        }
+    }
+    for c in woke {
+        let _ = sys::signal(c);
+    }
+    0
+}
+
+pub fn sleep_ns(ns: u64) {
+    let until = now().saturating_add(ns);
+    let note = me().note.cap();
+    while now() < until {
+        let _ = sys::recv(note, Wait::Until(until.max(2)));
+    }
+}
