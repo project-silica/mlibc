@@ -1,0 +1,128 @@
+#include <errno.h>
+#include <mlibc/all-sysdeps.hpp>
+#include <mlibc/arch-defs.hpp>
+#include <mlibc/tcb.hpp>
+#include <silica/sysdeps_abi.h>
+#include <string.h>
+#include <sys/mman.h>
+
+extern "C" void __mlibc_enter_thread(void *entry, void *user_arg, void *tcb_ptr) {
+	auto *tcb = reinterpret_cast<Tcb *>(tcb_ptr);
+	if (mlibc::sysdep<TcbSet>(tcb))
+		__ensure(!"failed to set tcb for new thread");
+
+	while (__atomic_load_n(&tcb->tid, __ATOMIC_RELAXED) == 0)
+		mlibc::sysdep<FutexWait>(&tcb->tid, 0, nullptr);
+
+	__atomic_fetch_or(&tcb->cancelBits, tcbCancelEnableBit, __ATOMIC_RELAXED);
+
+	tcb->invokeThreadFunc(entry, user_arg);
+	mlibc::thread_exit(tcb->returnValue);
+}
+
+namespace mlibc {
+
+namespace {
+size_t default_stack_size() {
+	uint64_t avail = __silica_sys_mem_available();
+	if (avail >= (128ULL << 20))
+		return 0x200000; /* 2 MiB for large apps (Servo, rustc) */
+	if (avail >= (16ULL << 20))
+		return 0x80000;  /* 512 KiB for medium services */
+	return 0x10000;      /* 64 KiB for compact sandboxes */
+}
+
+struct SilicaThreadStartArgs {
+	void *entry;
+	void *arg;
+	void *stack_top;
+};
+} // namespace
+
+int Sysdeps<PrepareStack>::operator()(
+	void **stack,
+	void *entry,
+	void *arg,
+	void *tcb,
+	size_t *stack_size,
+	size_t *guard_size,
+	void **stack_base
+) {
+	(void)tcb;
+	*guard_size = 0;
+	if (*stack_size == 0 || *stack_size == default_stacksize)
+		*stack_size = default_stack_size();
+	else
+		*stack_size = (*stack_size + page_size - 1) & ~(page_size - 1);
+
+	if (!*stack) {
+		void *mem = nullptr;
+		int err = __silica_sys_anon_alloc(*stack_size, &mem);
+		if (err)
+			return err;
+		*stack_base = mem;
+	} else {
+		*stack_base = *stack;
+	}
+
+	uintptr_t top = (reinterpret_cast<uintptr_t>(*stack_base) + *stack_size) & ~uintptr_t(15);
+	uintptr_t args_addr = (top - sizeof(SilicaThreadStartArgs)) & ~uintptr_t(15);
+	auto *start_args = reinterpret_cast<SilicaThreadStartArgs *>(args_addr);
+	start_args->entry = entry;
+	start_args->arg = arg;
+	start_args->stack_top = reinterpret_cast<void *>(args_addr);
+	*stack = start_args;
+	return 0;
+}
+
+int Sysdeps<Clone>::operator()(void *tcb, pid_t *pid_out, void *stack) {
+	auto *start_args = reinterpret_cast<SilicaThreadStartArgs *>(stack);
+	int32_t tid = 0;
+	int err = __silica_sys_thread_spawn(
+		__mlibc_enter_thread,
+		start_args->entry,
+		start_args->arg,
+		tcb,
+		start_args->stack_top,
+		&tid
+	);
+	if (err)
+		return err;
+	*pid_out = static_cast<pid_t>(tid);
+	return 0;
+}
+
+[[noreturn]] void Sysdeps<ThreadExit>::operator()() {
+	__silica_sys_thread_exit();
+	__builtin_unreachable();
+}
+
+int Sysdeps<GetCurrentStackInfo>::operator()(void **stack_base, size_t *stack_size) {
+	uintptr_t sp = 0;
+	asm volatile("mov %%rsp, %0" : "=r"(sp));
+	uintptr_t top = (sp + page_size - 1) & ~(page_size - 1);
+	size_t sz = default_stack_size();
+	*stack_size = sz;
+	*stack_base = reinterpret_cast<void *>(top > sz ? top - sz : 0);
+	return 0;
+}
+
+int Sysdeps<ThreadSetname>::operator()(void *tcb, const char *name) {
+	(void)tcb;
+	(void)name;
+	return 0;
+}
+
+int Sysdeps<ThreadGetname>::operator()(void *tcb, char *name, size_t size) {
+	(void)tcb;
+	if (!name || size == 0)
+		return EINVAL;
+	const char *fallback = "silica-thread";
+	size_t n = strlen(fallback);
+	if (n + 1 > size)
+		return ERANGE;
+	memcpy(name, fallback, n + 1);
+	return 0;
+}
+
+} // namespace mlibc

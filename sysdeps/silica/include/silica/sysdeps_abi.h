@@ -1,0 +1,103 @@
+#ifndef _SILICA_SYSDEPS_ABI_H
+#define _SILICA_SYSDEPS_ABI_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct silica_stat_abi {
+	uint64_t id;
+	uint64_t size;
+	uint64_t modified_ns;
+	int32_t is_dir;
+	int32_t is_file;
+};
+
+struct silica_pollfd_abi {
+	int32_t fd;
+	int16_t events;
+	int16_t revents;
+};
+
+/* Core process, logging, clocks, entropy */
+void __silica_sys_log(const char *msg, size_t len);
+_Noreturn void __silica_sys_exit(int32_t status);
+void __silica_sys_yield(void);
+int32_t __silica_sys_getpid(void);
+int32_t __silica_sys_gettid(void);
+int32_t __silica_sys_clock_get(int32_t clock, int64_t *secs, int64_t *nanos);
+int32_t __silica_sys_sleep(int64_t secs, int64_t nanos);
+int32_t __silica_sys_getentropy(void *buf, size_t len);
+uint64_t __silica_sys_num_cpus(void);
+uint64_t __silica_sys_mem_available(void);
+
+/* Memory (backed by process Untyped + Frame mapping, W^X enforced) */
+int32_t __silica_sys_anon_alloc(size_t size, void **out);
+int32_t __silica_sys_anon_free(void *ptr, size_t size);
+int32_t __silica_sys_vm_map(void *hint, size_t size, int32_t prot, int32_t flags, int32_t fd, int64_t offset, void **out);
+int32_t __silica_sys_vm_unmap(void *ptr, size_t size);
+int32_t __silica_sys_vm_protect(void *ptr, size_t size, int32_t prot);
+
+/* Threads, TLS/TCB, futex */
+int32_t __silica_sys_tcb_set(void *tcb);
+int32_t __silica_sys_thread_spawn(
+	void (*enter)(void *, void *, void *),
+	void *entry,
+	void *user_arg,
+	void *tcb,
+	void *stack_top,
+	int32_t *tid_out
+);
+_Noreturn void __silica_sys_thread_exit(void);
+int32_t __silica_sys_futex_wait(int32_t *word, int32_t expected, int32_t has_timeout, int64_t secs, int64_t nanos);
+int32_t __silica_sys_futex_wake(int32_t *word, int32_t all);
+
+/* Capability-scoped filesystem and descriptors */
+int32_t __silica_sys_openat(int32_t dirfd, const char *path, int32_t flags, uint32_t mode, int32_t *fd_out);
+int32_t __silica_sys_read(int32_t fd, void *buf, size_t count, ssize_t *out);
+int32_t __silica_sys_pread(int32_t fd, void *buf, size_t count, int64_t offset, ssize_t *out);
+int32_t __silica_sys_write(int32_t fd, const void *buf, size_t count, ssize_t *out);
+int32_t __silica_sys_pwrite(int32_t fd, const void *buf, size_t count, int64_t offset, ssize_t *out);
+int32_t __silica_sys_seek(int32_t fd, int64_t offset, int32_t whence, int64_t *new_offset);
+int32_t __silica_sys_close(int32_t fd);
+int32_t __silica_sys_stat(int32_t target, int32_t fd, const char *path, int32_t flags, struct silica_stat_abi *out);
+int32_t __silica_sys_read_entries(int32_t fd, void *buf, size_t max_size, size_t *bytes_read);
+int32_t __silica_sys_dup(int32_t fd, int32_t flags, int32_t *newfd);
+int32_t __silica_sys_dup2(int32_t fd, int32_t flags, int32_t newfd);
+int32_t __silica_sys_fcntl(int32_t fd, int32_t cmd, int64_t arg, int32_t *result);
+int32_t __silica_sys_fsync(int32_t fd);
+int32_t __silica_sys_truncate(const char *path, uint64_t size);
+int32_t __silica_sys_ftruncate(int32_t fd, uint64_t size);
+int32_t __silica_sys_mkdirat(int32_t dirfd, const char *path, uint32_t mode);
+int32_t __silica_sys_unlinkat(int32_t dirfd, const char *path, int32_t flags);
+int32_t __silica_sys_renameat(int32_t olddirfd, const char *old_path, int32_t newdirfd, const char *new_path);
+int32_t __silica_sys_getcwd(char *buf, size_t size);
+int32_t __silica_sys_chdir(const char *path);
+int32_t __silica_sys_pipe(int32_t fds[2], int32_t flags);
+
+/* Capability-scoped networking and polling */
+int32_t __silica_sys_socket(int32_t family, int32_t type, int32_t protocol, int32_t *fd_out);
+int32_t __silica_sys_bind(int32_t fd, const void *addr, uint32_t addrlen);
+int32_t __silica_sys_listen(int32_t fd, int32_t backlog);
+int32_t __silica_sys_accept(int32_t fd, int32_t *newfd, void *addr, uint32_t *addrlen, int32_t flags);
+int32_t __silica_sys_connect(int32_t fd, const void *addr, uint32_t addrlen);
+int32_t __silica_sys_sendto(int32_t fd, const void *buf, size_t len, int32_t flags, const void *addr, uint32_t addrlen, ssize_t *out);
+int32_t __silica_sys_recvfrom(int32_t fd, void *buf, size_t len, int32_t flags, void *addr, uint32_t *addrlen, ssize_t *out);
+int32_t __silica_sys_shutdown(int32_t fd, int32_t how);
+int32_t __silica_sys_sockname(int32_t fd, void *addr, uint32_t max_len, uint32_t *actual_len, int32_t of_peer);
+int32_t __silica_sys_getsockopt(int32_t fd, int32_t level, int32_t optname, void *buf, uint32_t *len);
+int32_t __silica_sys_setsockopt(int32_t fd, int32_t level, int32_t optname, const void *buf, uint32_t len);
+int32_t __silica_sys_poll(struct silica_pollfd_abi *fds, size_t count, int64_t timeout_ns, int32_t *num_events);
+int32_t __silica_sys_ioctl(int32_t fd, uint64_t request, void *arg, int32_t *result);
+int32_t __silica_sys_dns_lookup(const char *hostname, uint32_t *addrs_be, size_t max_addrs, size_t *out_count);
+int32_t __silica_sys_inet_configured(int32_t *ipv4, int32_t *ipv6);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* _SILICA_SYSDEPS_ABI_H */

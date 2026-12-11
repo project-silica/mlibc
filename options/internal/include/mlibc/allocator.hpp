@@ -7,7 +7,19 @@
 #include <frg/slab.hpp>
 #include <internal-config.h>
 
-#if !MLIBC_DEBUG_ALLOCATOR
+#if defined(__silica__)
+
+struct MemoryAllocator {
+	void *allocate(size_t size);
+	void free(void *ptr);
+	void deallocate(void *ptr, size_t size);
+	void *reallocate(void *ptr, size_t size);
+	size_t get_size(void *ptr);
+};
+
+MemoryAllocator &getAllocator();
+
+#elif !MLIBC_DEBUG_ALLOCATOR
 
 struct VirtualAllocator {
 public:

@@ -1,0 +1,95 @@
+#pragma once
+
+#include <mlibc/sysdep-signatures.hpp>
+
+namespace mlibc {
+
+struct SilicaSysdepTags :
+	LibcPanic,
+	LibcLog,
+	TcbSet,
+	Exit,
+	ThreadExit,
+	PrepareStack,
+	Clone,
+	GetCurrentStackInfo,
+	ThreadSetname,
+	ThreadGetname,
+	AnonAllocate,
+	AnonFree,
+	VmMap,
+	VmUnmap,
+	VmProtect,
+	FutexTid,
+	FutexWait,
+	FutexWake,
+	ClockGet,
+	ClockGetres,
+	Sleep,
+	Yield,
+	GetPid,
+	GetTid,
+	GetEntropy,
+	Sysconf,
+	Uname,
+	Isatty,
+	Open,
+	Openat,
+	OpenDir,
+	ReadEntries,
+	Read,
+	Readv,
+	Pread,
+	Write,
+	Writev,
+	Pwrite,
+	Seek,
+	Close,
+	Stat,
+	Access,
+	Faccessat,
+	Dup,
+	Dup2,
+	Fcntl,
+	Fsync,
+	Fdatasync,
+	Truncate,
+	Ftruncate,
+	Mkdir,
+	Mkdirat,
+	Rmdir,
+	Unlinkat,
+	Rename,
+	Renameat,
+	GetCwd,
+	Chdir,
+	Pipe,
+	Socket,
+	Bind,
+	Listen,
+	Accept,
+	Connect,
+	MsgSend,
+	Sendto,
+	MsgRecv,
+	Recvfrom,
+	Shutdown,
+	Sockname,
+	Peername,
+	GetSockopt,
+	SetSockopt,
+	Poll,
+	Ppoll,
+	Pselect,
+	Ioctl,
+	InetConfigured
+{};
+
+template<typename Tag>
+using Sysdeps = SysdepOf<SilicaSysdepTags, Tag>;
+
+struct SysdepTraits {
+	static constexpr bool usesRtNetlink = false;
+};
+
+} // namespace mlibc

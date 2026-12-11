@@ -7,7 +7,43 @@
 #include <mlibc/allocator.hpp>
 #include <internal-config.h>
 
-#if !MLIBC_DEBUG_ALLOCATOR
+#if defined(__silica__)
+
+extern "C" {
+void *__silica_sys_malloc(size_t size);
+void __silica_sys_free(void *ptr);
+void *__silica_sys_realloc(void *ptr, size_t size);
+size_t __silica_sys_usable_size(void *ptr);
+}
+
+void *MemoryAllocator::allocate(size_t size) {
+	return __silica_sys_malloc(size);
+}
+
+void MemoryAllocator::free(void *ptr) {
+	__silica_sys_free(ptr);
+}
+
+void MemoryAllocator::deallocate(void *ptr, size_t size) {
+	(void)size;
+	__silica_sys_free(ptr);
+}
+
+void *MemoryAllocator::reallocate(void *ptr, size_t size) {
+	return __silica_sys_realloc(ptr, size);
+}
+
+size_t MemoryAllocator::get_size(void *ptr) {
+	return __silica_sys_usable_size(ptr);
+}
+
+constinit mlibc::lazy_eternal<MemoryAllocator> global_silica_allocator;
+
+MemoryAllocator &getAllocator() {
+	return global_silica_allocator.get();
+}
+
+#elif !MLIBC_DEBUG_ALLOCATOR
 
 // --------------------------------------------------------
 // Globals

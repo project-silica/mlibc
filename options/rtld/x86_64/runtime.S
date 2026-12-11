@@ -15,7 +15,11 @@ __mlibcTlsdescDynamic:
 	mov 8(%rax), %rbx # TlsdescData*
 	mov (%rbx), %rcx # tlsIndex
 
+#ifdef __silica__
+	mov %fs:64, %rax # dtvPointers (after Silica libsys thread block)
+#else
 	mov %fs:16, %rax # dtvPointers
+#endif
 	mov (%rax, %rcx, 8), %rax # dtvPointers[tlsIndex]
 
 	mov 8(%rbx), %rcx # addend

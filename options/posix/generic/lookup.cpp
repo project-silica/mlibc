@@ -18,6 +18,10 @@
 #include <mlibc/all-sysdeps.hpp>
 #include <time.h>
 
+#if defined(__silica__)
+extern "C" int __silica_sys_dns_lookup(const char *hostname, uint32_t *addrs_be, size_t max_addrs, size_t *out_count);
+#endif
+
 namespace mlibc {
 
 namespace {
@@ -76,6 +80,30 @@ static frg::string<MemoryAllocator> read_dns_name(char *buf, char *&it) {
 
 int lookup_name_dns(struct lookup_result &buf, const char *name,
 		frg::string<MemoryAllocator> &canon_name, int family) {
+#if defined(__silica__)
+	if (family == AF_INET6)
+		return -EAI_NONAME;
+	uint32_t addrs[16] = {};
+	size_t count = 0;
+	int err = __silica_sys_dns_lookup(name, addrs, 16, &count);
+	if (err != 0) {
+		if (err == ENOENT)
+			return -EAI_NONAME;
+		if (err == ETIMEDOUT || err == EAGAIN)
+			return -EAI_AGAIN;
+		return -EAI_FAIL;
+	}
+	for (size_t i = 0; i < count; i++) {
+		struct dns_addr_buf entry{};
+		entry.name = frg::string<MemoryAllocator>{name, getAllocator()};
+		entry.family = AF_INET;
+		memcpy(entry.addr, &addrs[i], 4);
+		buf.buf.push_back(std::move(entry));
+	}
+	if (count > 0)
+		canon_name = frg::string<MemoryAllocator>{name, getAllocator()};
+	return static_cast<int>(count);
+#else
 	frg::string<MemoryAllocator> request{getAllocator()};
 
 	int num_q = 1;
@@ -238,6 +266,7 @@ int lookup_name_dns(struct lookup_result &buf, const char *name,
 		return -EAI_AGAIN;
 
 	return buf.buf.size();
+#endif
 }
 
 int lookup_addr_dns(frg::span<char> name, frg::array<uint8_t, 16> &addr, int family) {
@@ -398,6 +427,21 @@ int lookup_addr_dns(frg::span<char> name, frg::array<uint8_t, 16> &addr, int fam
 
 int lookup_name_hosts(struct lookup_result &buf, const char *name,
 		frg::string<MemoryAllocator> &canon_name, int family) {
+#if defined(__silica__)
+	if (strcmp(name, "localhost") == 0 && (family == AF_UNSPEC || family == AF_INET)) {
+		struct dns_addr_buf entry{};
+		entry.name = frg::string<MemoryAllocator>{"localhost", getAllocator()};
+		entry.family = AF_INET;
+		entry.addr[0] = 127;
+		entry.addr[1] = 0;
+		entry.addr[2] = 0;
+		entry.addr[3] = 1;
+		buf.buf.push_back(std::move(entry));
+		canon_name = frg::string<MemoryAllocator>{"localhost", getAllocator()};
+		return 1;
+	}
+	return 0;
+#else
 	auto file = fopen("/etc/hosts", "r");
 	if (!file) {
 		switch (errno) {
@@ -462,6 +506,7 @@ int lookup_name_hosts(struct lookup_result &buf, const char *name,
 
 	fclose(file);
 	return buf.buf.size();
+#endif
 }
 
 int lookup_addr_hosts(frg::span<char> name, frg::array<uint8_t, 16> &addr, int family) {
