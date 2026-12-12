@@ -22,75 +22,30 @@ struct AnonBlock {
 
 static BLOCKS: Lock<Vec<AnonBlock>> = Lock::new(Vec::new());
 
-const HEADER_MAGIC: usize = 0x5349_4C49_4341_4D41; // "SILICAMA"
-
-#[repr(C)]
-struct MallocHeader {
-    magic: usize,
-    base: usize,
-    total_size: usize,
-    align: usize,
-    user_size: usize,
-}
-
-const HDR_SIZE: usize = core::mem::size_of::<MallocHeader>();
-
 pub fn heap_malloc(size: usize) -> *mut u8 {
     let req = size.max(1);
-    let align = if req >= 4096 {
-        4096
-    } else {
-        req.next_power_of_two().max(16)
-    };
-    let header_pad = align.max(HDR_SIZE.next_multiple_of(16));
-    let Some(total) = req.checked_add(header_pad) else { return core::ptr::null_mut() };
-    let Ok(layout) = Layout::from_size_align(total, align) else { return core::ptr::null_mut() };
-    // SAFETY: `total > 0` and `align` is a power of two >= 16.
-    let base = unsafe { alloc::alloc::alloc(layout) };
-    if base.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: `header_pad >= HDR_SIZE` and `base + header_pad` is `align`-aligned.
-    let user = unsafe { base.add(header_pad) };
-    let hdr = unsafe { (user.sub(HDR_SIZE)) as *mut MallocHeader };
-    unsafe {
-        hdr.write(MallocHeader {
-            magic: HEADER_MAGIC,
-            base: base as usize,
-            total_size: total,
-            align,
-            user_size: size,
-        });
-    }
-    user
+    // POSIX requires `alignof(max_align_t) = 16`. `silica_rt::HEAP` tracks every
+    // allocation's size in out-of-band unit records and naturally aligns every
+    // power-of-two allocation to its own size (so `>= 4 KiB` is page-aligned,
+    // `>= 1 MiB` is 1 MiB-aligned) with zero inline header overhead.
+    let Ok(layout) = Layout::from_size_align(req, 16) else { return core::ptr::null_mut() };
+    // SAFETY: `req > 0` and `align == 16`.
+    unsafe { alloc::alloc::alloc(layout) }
 }
 
 pub unsafe fn heap_free(ptr: *mut u8) {
     if ptr.is_null() {
         return;
     }
-    // SAFETY: `ptr` was returned by `heap_malloc`.
-    let hdr = unsafe { &*(ptr.sub(HDR_SIZE) as *const MallocHeader) };
-    if hdr.magic != HEADER_MAGIC {
-        return;
-    }
-    let (base, total, align) = (hdr.base as *mut u8, hdr.total_size, hdr.align);
-    if let Ok(layout) = Layout::from_size_align(total, align) {
-        // SAFETY: matches layout allocated in `heap_malloc`.
-        unsafe { alloc::alloc::dealloc(base, layout) };
-    }
+    // SAFETY: `ptr` came from `heap_malloc` (`silica_rt::HEAP`).
+    unsafe { silica_rt::mem::heap_free(ptr) };
 }
 
 pub unsafe fn heap_usable_size(ptr: *mut u8) -> usize {
     if ptr.is_null() {
         return 0;
     }
-    // SAFETY: `ptr` was returned by `heap_malloc`.
-    let hdr = unsafe { &*(ptr.sub(HDR_SIZE) as *const MallocHeader) };
-    if hdr.magic != HEADER_MAGIC {
-        return 0;
-    }
-    hdr.user_size
+    silica_rt::mem::heap_usable_size(ptr)
 }
 
 pub unsafe fn heap_realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
@@ -102,13 +57,19 @@ pub unsafe fn heap_realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
         unsafe { heap_free(ptr) };
         return core::ptr::null_mut();
     }
-    // SAFETY: `ptr` came from `heap_malloc`.
-    let old_size = unsafe { heap_usable_size(ptr) };
+    let old_usable = silica_rt::mem::heap_usable_size(ptr);
+    if old_usable == 0 {
+        return core::ptr::null_mut();
+    }
+    // Fast in-place path: stay in the same power-of-two bucket without copying.
+    if new_size <= old_usable && (old_usable <= 64 || new_size > old_usable / 2) {
+        return ptr;
+    }
     let new_ptr = heap_malloc(new_size);
     if new_ptr.is_null() {
         return core::ptr::null_mut();
     }
-    let copy_len = old_size.min(new_size);
+    let copy_len = old_usable.min(new_size);
     // SAFETY: disjoint non-null allocations of at least `copy_len` bytes.
     unsafe {
         core::ptr::copy_nonoverlapping(ptr, new_ptr, copy_len);

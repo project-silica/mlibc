@@ -805,5 +805,36 @@ fn main() {
         .unwrap();
     }
 
+    // Keep the local +silica-x86_64 Rust stage1 self-contained sysroot in sync if present.
+    let rust_self_contained = ws_root.join(
+        "target/rust-build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/x86_64-unknown-silica/lib/self-contained",
+    );
+    if rust_self_contained.is_dir() {
+        for name in [
+            "libc.a",
+            "crt0.o",
+            "crt1.o",
+            "crti.o",
+            "crtn.o",
+            "libm.a",
+            "libpthread.a",
+            "librt.a",
+            "libdl.a",
+            "libutil.a",
+            "libresolv.a",
+            "libssp.a",
+            "libssp_nonshared.a",
+        ] {
+            let src = sysroot_lib.join(name);
+            if src.exists() {
+                fs::copy(&src, rust_self_contained.join(name)).unwrap();
+            }
+        }
+        eprintln!(
+            "[build-sysroot] synced self-contained libc into {}",
+            rust_self_contained.display()
+        );
+    }
+
     eprintln!("[build-sysroot] SUCCESS: sysroot ready at {}", out_sysroot.display());
 }

@@ -24,6 +24,8 @@ const SOL_SOCKET: i32 = 1;
 const SO_REUSEADDR: i32 = 2;
 const SO_TYPE: i32 = 3;
 const SO_ERROR: i32 = 4;
+const SO_SNDBUF: i32 = 7;
+const SO_RCVBUF: i32 = 8;
 const SO_KEEPALIVE: i32 = 9;
 const SO_LINGER: i32 = 13;
 const SO_RCVTIMEO: i32 = 20;
@@ -32,6 +34,9 @@ const IPPROTO_IP: i32 = 0;
 const IPPROTO_TCP: i32 = 6;
 const IP_TTL: i32 = 2;
 const TCP_NODELAY: i32 = 1;
+const TCP_KEEPIDLE: i32 = 4;
+const TCP_KEEPINTVL: i32 = 5;
+const TCP_KEEPCNT: i32 = 6;
 
 const SHUT_RD: i32 = 0;
 const SHUT_WR: i32 = 1;
@@ -47,8 +52,16 @@ pub const POLLERR: i16 = 0x0008;
 pub const POLLHUP: i16 = 0x0010;
 pub const POLLNVAL: i16 = 0x0020;
 
-/// Memory lent to `netd` for TCP streams: 1 MiB (16 connections of 64 KiB).
-const MEMORY_BITS: u8 = 20;
+/// Minimum and maximum memory sizes lent to `netd` for TCP streams:
+/// 1 MiB (16 connections of 64 KiB) for small services up to 8 MiB (128
+/// connections of 64 KiB) for large processes such as a web browser.
+const MIN_MEMORY_BITS: u8 = 20;
+const MAX_MEMORY_BITS: u8 = 23;
+
+/// Maximum concurrent in-flight `silica.net.Dns` queries per process (kept
+/// below `netd`'s per-caller quota of 32 so bursts queue on a futex instead
+/// of failing fast with `EAGAIN`).
+const DNS_INFLIGHT_LIMIT: u32 = 24;
 
 type Addr = (u32, u16);
 
@@ -109,6 +122,7 @@ static LISTENER: Lock<Option<(u32, u16)>> = Lock::new(None);
 static LISTENING: AtomicBool = AtomicBool::new(false);
 static EPOCH: AtomicU32 = AtomicU32::new(0);
 static POLLER: AtomicBool = AtomicBool::new(false);
+static DNS_INFLIGHT: AtomicU32 = AtomicU32::new(0);
 
 pub fn wake_pollers() {
     EPOCH.fetch_add(1, Ordering::AcqRel);
@@ -146,10 +160,36 @@ pub fn inet_configured() -> (bool, bool) {
     (tcp_cap().is_ok() || dns_cap().is_ok(), false)
 }
 
+fn choose_memory_bits() -> u8 {
+    let avail = silica_rt::mem::available();
+    if avail >= 128 * 1024 * 1024 {
+        MAX_MEMORY_BITS // 8 MiB: 128 concurrent connections
+    } else if avail >= 32 * 1024 * 1024 {
+        22 // 4 MiB: 64 concurrent connections
+    } else if avail >= 8 * 1024 * 1024 {
+        21 // 2 MiB: 32 concurrent connections
+    } else {
+        MIN_MEMORY_BITS // 1 MiB: 16 concurrent connections
+    }
+}
+
+fn open_tcp(cap: Cap) -> Result<Tcp, i32> {
+    let mut bits = choose_memory_bits();
+    loop {
+        match Tcp::new(cap, bits) {
+            Ok(tcp) => return Ok(tcp),
+            Err(Failure::NoRoom) if bits > MIN_MEMORY_BITS => {
+                bits -= 1;
+            }
+            Err(e) => return Err(failure(e)),
+        }
+    }
+}
+
 fn with_tcp<R>(f: impl FnOnce(&mut Tcp) -> Result<R, i32>) -> Result<R, i32> {
     let mut t = TCP.lock();
     if t.is_none() {
-        *t = Some(Tcp::new(tcp_cap()?, MEMORY_BITS).map_err(failure)?);
+        *t = Some(open_tcp(tcp_cap()?)?);
     }
     f(t.as_mut().ok_or(EIO)?)
 }
@@ -504,7 +544,9 @@ pub unsafe fn setsockopt(fd: i32, level: i32, name: i32, v: *const u8, len: u32)
             s.write_timeout = read_tv()?;
             Ok(())
         }
-        (SOL_SOCKET, SO_REUSEADDR | SO_KEEPALIVE | SO_LINGER) | (IPPROTO_TCP, TCP_NODELAY) | (IPPROTO_IP, IP_TTL) => Ok(()),
+        (SOL_SOCKET, SO_REUSEADDR | SO_KEEPALIVE | SO_LINGER | SO_SNDBUF | SO_RCVBUF)
+        | (IPPROTO_TCP, TCP_NODELAY | TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT)
+        | (IPPROTO_IP, IP_TTL) => Ok(()),
         _ => Err(ENOPROTOOPT),
     })
 }
@@ -521,11 +563,13 @@ pub unsafe fn getsockopt(fd: i32, level: i32, name: i32, v: *mut u8, len: *mut u
         (SOL_SOCKET, SO_RCVTIMEO) => Ok(Val::Time(s.read_timeout)),
         (SOL_SOCKET, SO_SNDTIMEO) => Ok(Val::Time(s.write_timeout)),
         (SOL_SOCKET, SO_TYPE) => Ok(Val::Int(SOCK_STREAM)),
+        (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => Ok(Val::Int(32 * 1024)),
         (SOL_SOCKET, SO_ERROR) => Ok(Val::Int(match &s.state {
             State::Connected { s: stream, .. } => stream.failed().map_or(0, |r| reason(r.raw())),
             _ => 0,
         })),
         (IPPROTO_TCP, TCP_NODELAY) => Ok(Val::Int(1)),
+        (IPPROTO_TCP, TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT) => Ok(Val::Int(0)),
         (SOL_SOCKET, SO_REUSEADDR | SO_KEEPALIVE) => Ok(Val::Int(0)),
         (IPPROTO_IP, IP_TTL) => Ok(Val::Int(64)),
         _ => Err(ENOPROTOOPT),
@@ -666,9 +710,38 @@ pub fn poll(fds: &mut [PollFd], timeout_ns: i64) -> Result<i32, i32> {
     }
 }
 
+struct DnsSlotGuard;
+
+impl DnsSlotGuard {
+    fn acquire() -> Self {
+        loop {
+            let cur = DNS_INFLIGHT.load(Ordering::Acquire);
+            if cur < DNS_INFLIGHT_LIMIT {
+                if DNS_INFLIGHT
+                    .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return Self;
+                }
+            } else {
+                let _ = threads::futex_wait(DNS_INFLIGHT.as_ptr() as usize, cur, None);
+            }
+        }
+    }
+}
+
+impl Drop for DnsSlotGuard {
+    fn drop(&mut self) {
+        DNS_INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+        threads::futex_wake(DNS_INFLIGHT.as_ptr() as usize, false);
+    }
+}
+
 /// Resolve an IPv4 hostname using the process's `silica.net.Dns` capability.
 pub fn dns_lookup(hostname: &str, out_addrs_be: &mut [u32]) -> Result<usize, i32> {
     let cap = dns_cap()?;
+    let hostname = hostname.strip_suffix('.').unwrap_or(hostname);
+    let _slot = DnsSlotGuard::acquire();
     let note = Object::new(ObjectType::Notification, 0).map_err(|_| ENOMEM)?;
     let ready_slot = free_slot().ok_or(EMFILE)?;
     if sys::cap_derive(slots::SPACE, ready_slot, note.cap(), Rights::WRITE, 1).is_err() {
