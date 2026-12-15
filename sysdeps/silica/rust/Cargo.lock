@@ -14,8 +14,22 @@ name = "silica-abi"
 version = "0.0.0"
 
 [[package]]
+name = "silica-crypto"
+version = "0.0.0"
+dependencies = [
+ "silica-formats",
+]
+
+[[package]]
 name = "silica-formats"
 version = "0.0.0"
+
+[[package]]
+name = "silica-fs"
+version = "0.0.0"
+dependencies = [
+ "silica-crypto",
+]
 
 [[package]]
 name = "silica-idl-rt"
@@ -34,6 +48,15 @@ dependencies = [
  "silica-protocols",
  "silica-queue",
  "silica-rt",
+]
+
+[[package]]
+name = "silica-pkg"
+version = "0.0.0"
+dependencies = [
+ "silica-formats",
+ "silica-fs",
+ "silica-protocols",
 ]
 
 [[package]]
@@ -81,6 +104,7 @@ version = "0.1.0"
 dependencies = [
  "silica-idl-rt",
  "silica-net",
+ "silica-pkg",
  "silica-proc",
  "silica-protocols",
  "silica-rt",
