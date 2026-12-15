@@ -241,6 +241,16 @@ pub extern "C" fn __silica_sys_native_obj_destroy(handle_id: u64) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn __silica_sys_native_watch_low(mark: u64, cap: u64) {
+    silica_rt::mem::watch_low(mark, Cap(cap));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __silica_sys_native_trim() -> u64 {
+    silica_rt::mem::trim()
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_native_notify_signal(cap: u64) -> i32 {
     match sys::signal(Cap(cap)) {
         Ok(()) => 0,
