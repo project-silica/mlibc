@@ -2,7 +2,7 @@
 //!
 //! Zero ambient filesystem namespace: a process reaches only the directories
 //! granted by its parent (`dirs=<name>:<slot>,...` or `AppManifest` grants:
-//! `bundle:ro` at grant slot 5 and `dir:<name>` from grant slot 6 onward).
+//! `bundle:ro` and `dir:<name>` use the grant offsets from `silica_pkg::app`).
 //! Any `..` escape or revoked capability fails closed with `EACCES`.
 #![allow(dead_code)]
 
@@ -123,31 +123,10 @@ pub fn start() {
         fds.push(Some(FdEntry { obj: Arc::new(Lock::new(Obj::Log)), cloexec: false }));
     }
     let mut dirs = DIRS.lock();
-    if let Some(list) = silica_rt::option("dirs") {
-        let mut manifest_idx = 0u64;
-        for item in list.split(',') {
-            if let Some((name, n)) = item.split_once(':') {
-                let Ok(n) = n.parse::<u64>() else { continue };
-                if !name.is_empty() && !name.contains('/') && n < 64 {
-                    dirs.push((String::from(name), Cap(slots::FIRST_GRANT + n)));
-                }
-            } else if !item.is_empty() && !item.contains('/') && manifest_idx < 64 {
-                // AppManifest (`sessiond`) passes `dirs=name1,name2` mapped to `SLOT_FIRST_DIR (6) + idx`.
-                let slot = slots::FIRST_GRANT + 6 + manifest_idx;
-                manifest_idx += 1;
-                if sys::inspect_slot(slots::SPACE, slot).ok().flatten().is_some_and(|i| i.ty == ObjectType::Endpoint) {
-                    dirs.push((String::from(item), Cap(slot)));
-                }
-            }
-        }
-    }
-    // AppManifest (`silica-pkg` / `sessiond`) passes `bundle:ro` at grant slot 5
-    // when declared in `silica-app.toml`. Expose it as `/bundle` if not already named.
-    if !dirs.iter().any(|(n, _)| n == "bundle") {
-        let bundle_slot = slots::FIRST_GRANT + 5;
-        if sys::inspect_slot(slots::SPACE, bundle_slot).ok().flatten().is_some_and(|i| i.ty == ObjectType::Endpoint) {
-            dirs.push((String::from("bundle"), Cap(bundle_slot)));
-        }
+    let list = silica_rt::option("dirs").unwrap_or_default();
+    let endpoint = |n| sys::inspect_slot(slots::SPACE, slots::FIRST_GRANT + n).ok().flatten().is_some_and(|i| i.ty == ObjectType::Endpoint);
+    for (name, n) in crate::dir_grants::directories(list, endpoint) {
+        dirs.push((String::from(name), Cap(slots::FIRST_GRANT + n)));
     }
     let cwd = if let Some(c) = silica_rt::option("cwd") {
         if dirs.iter().any(|(n, _)| n == c) {

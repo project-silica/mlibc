@@ -19,7 +19,7 @@ From the Silica workshop checkout (with `idl/`, `kernel/`, `system/`, and `mlibc
 cd mlibc
 CARGO_TARGET_DIR=../target/mlibc-tool-target \
   cargo run --release --manifest-path tools/build-sysroot/Cargo.toml -- \
-  ../target/sysroot-x86_64-silica ../target/mlibc-build --with-cxx
+  "$PWD/../target/sysroot-x86_64-silica" "$PWD/../target/mlibc-build" --with-cxx
 ```
 
-This installs headers (`include/`, `include/c++/v1/`), CRT objects (`crt0.o`, `crt1.o`, `crti.o`, `crtn.o`), and static libraries (`libc.a`, `libunwind.a`, `libc++abi.a`, `libc++.a`, plus standard stub archives `libm.a`, `libpthread.a`, `librt.a`, `libdl.a`) into `../target/sysroot-x86_64-silica`.
+The absolute paths let the C++ build find the same headers when Ninja changes directories. The build installs headers (`include/`, `include/c++/v1/`), CRT objects (`crt0.o`, `crt1.o`, `crti.o`, `crtn.o`), and static libraries (`libc.a`, `libunwind.a`, `libc++abi.a`, `libc++.a`, plus standard stub archives `libm.a`, `libpthread.a`, `librt.a`, `libdl.a`) into `../target/sysroot-x86_64-silica`.
