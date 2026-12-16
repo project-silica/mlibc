@@ -20,6 +20,8 @@ struct SilicaSysdepTags :
 	VmMap,
 	VmUnmap,
 	VmProtect,
+	Madvise,
+	PosixMadvise,
 	FutexTid,
 	FutexWait,
 	FutexWake,

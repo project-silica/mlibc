@@ -24,6 +24,8 @@ pub struct Record {
     entry: usize,
     user_arg: usize,
     tcb: usize,
+    stack_alloc_base: usize,
+    stack_alloc_len: usize,
     thread: Option<Thread>,
     name: SpinLock<[u8; 16]>,
 }
@@ -125,6 +127,8 @@ fn new_record(
     entry: usize,
     user_arg: usize,
     tcb: usize,
+    stack_alloc_base: usize,
+    stack_alloc_len: usize,
 ) -> Option<Box<Record>> {
     let note = Object::new(ObjectType::Notification, 0).ok()?;
     Some(Box::new(Record {
@@ -139,6 +143,8 @@ fn new_record(
         entry,
         user_arg,
         tcb,
+        stack_alloc_base,
+        stack_alloc_len,
         thread: None,
         name: SpinLock::new([0u8; 16]),
     }))
@@ -146,7 +152,7 @@ fn new_record(
 
 /// Bootstrap the main thread's `Record` before `mlibc` installs its full `Tcb`.
 pub fn start_main() {
-    let rec = Box::into_raw(new_record(1, None, 0, 0, 0).unwrap_or_else(|| silica_rt::exit(-12)));
+    let rec = Box::into_raw(new_record(1, None, 0, 0, 0, 0, 0).unwrap_or_else(|| silica_rt::exit(-12)));
     let tp = block::thread_pointer();
     // SAFETY: `silica_rt` initialized the main thread's block at `tp`; write `rec` into `block::RUNTIME`.
     unsafe {
@@ -197,10 +203,15 @@ pub fn reap_dead() {
     for OwnedRec(ptr) in ready {
         // SAFETY: `ready_to_reap` was set after parent finished writing `thread`, and child is parked in `THREAD_RECEIVING`.
         let mut rec = unsafe { Box::from_raw(ptr) };
+        let stack_base = rec.stack_alloc_base;
+        let stack_len = rec.stack_alloc_len;
         drop(rec.thread.take());
         let Record { note, .. } = *rec;
         // SAFETY: thread is destroyed and no waiters reference this notification.
         unsafe { note.destroy() };
+        if stack_base != 0 && stack_len != 0 {
+            let _ = crate::mem::vm_unmap(stack_base as *mut u8, stack_len);
+        }
     }
 }
 
@@ -220,13 +231,31 @@ pub fn spawn(
     user_arg: *mut c_void,
     tcb: *mut c_void,
     stack_top: *mut c_void,
+    stack_alloc_base: *mut c_void,
+    stack_alloc_len: usize,
 ) -> Result<i32, i32> {
     reap_dead();
     if tcb.is_null() || stack_top.is_null() {
+        if !stack_alloc_base.is_null() && stack_alloc_len != 0 {
+            let _ = crate::mem::vm_unmap(stack_alloc_base as *mut u8, stack_alloc_len);
+        }
         return Err(EINVAL);
     }
     let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
-    let rec = new_record(tid, Some(enter), entry as usize, user_arg as usize, tcb as usize).ok_or(ENOMEM)?;
+    let Some(rec) = new_record(
+        tid,
+        Some(enter),
+        entry as usize,
+        user_arg as usize,
+        tcb as usize,
+        stack_alloc_base as usize,
+        stack_alloc_len,
+    ) else {
+        if !stack_alloc_base.is_null() && stack_alloc_len != 0 {
+            let _ = crate::mem::vm_unmap(stack_alloc_base as *mut u8, stack_alloc_len);
+        }
+        return Err(ENOMEM);
+    };
     let rec_ptr = Box::into_raw(rec);
     let tp = tcb as usize;
     let top = (stack_top as usize) & !15;
@@ -245,10 +274,15 @@ pub fn spawn(
             Ok(tid)
         }
         Err(_) => {
-            // SAFETY: thread never started; clean up record and notification.
+            // SAFETY: thread never started; clean up record, notification, and allocated stack.
             let rec = unsafe { Box::from_raw(rec_ptr) };
+            let stack_base = rec.stack_alloc_base;
+            let stack_len = rec.stack_alloc_len;
             let Record { note, .. } = *rec;
             unsafe { note.destroy() };
+            if stack_base != 0 && stack_len != 0 {
+                let _ = crate::mem::vm_unmap(stack_base as *mut u8, stack_len);
+            }
             Err(EAGAIN)
         }
     }

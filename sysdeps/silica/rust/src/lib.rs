@@ -336,6 +336,11 @@ pub extern "C" fn __silica_sys_vm_protect(ptr: *mut c_void, size: usize, prot: i
     mem::vm_protect(ptr as *mut u8, size, prot).err().unwrap_or(0)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn __silica_sys_vm_madvise(ptr: *mut c_void, size: usize, advice: i32) -> i32 {
+    mem::vm_madvise(ptr as *mut u8, size, advice).err().unwrap_or(0)
+}
+
 // ---- Threads, TCB, futex ----------------------------------------------------
 
 #[unsafe(no_mangle)]
@@ -350,12 +355,14 @@ pub unsafe extern "C" fn __silica_sys_thread_spawn(
     user_arg: *mut c_void,
     tcb: *mut c_void,
     stack_top: *mut c_void,
+    stack_alloc_base: *mut c_void,
+    stack_alloc_len: usize,
     tid_out: *mut i32,
 ) -> i32 {
     if tid_out.is_null() {
         return EFAULT;
     }
-    match threads::spawn(enter, entry, user_arg, tcb, stack_top) {
+    match threads::spawn(enter, entry, user_arg, tcb, stack_top, stack_alloc_base, stack_alloc_len) {
         Ok(tid) => {
             // SAFETY: caller's output pointer.
             unsafe { tid_out.write(tid) };
@@ -368,6 +375,27 @@ pub unsafe extern "C" fn __silica_sys_thread_spawn(
 #[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_thread_exit() -> ! {
     threads::thread_exit()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_main_stack_info(
+    stack_base_out: *mut *mut c_void,
+    stack_size_out: *mut usize,
+) -> i32 {
+    if stack_base_out.is_null() || stack_size_out.is_null() {
+        return EINVAL;
+    }
+    match native::main_stack_info() {
+        Some((base, size)) => {
+            // SAFETY: caller's output pointers.
+            unsafe {
+                stack_base_out.write(base as *mut c_void);
+                stack_size_out.write(size);
+            }
+            0
+        }
+        None => ENOENT,
+    }
 }
 
 #[unsafe(no_mangle)]

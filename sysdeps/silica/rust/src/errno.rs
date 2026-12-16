@@ -32,6 +32,7 @@ pub const EMSGSIZE: i32 = 90;
 pub const ENOPROTOOPT: i32 = 92;
 pub const EPROTONOSUPPORT: i32 = 93;
 pub const EOPNOTSUPP: i32 = 95;
+pub const ENOTSUP: i32 = EOPNOTSUPP;
 pub const EAFNOSUPPORT: i32 = 97;
 pub const EADDRINUSE: i32 = 98;
 pub const ENETUNREACH: i32 = 101;

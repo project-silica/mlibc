@@ -46,6 +46,7 @@ int32_t __silica_sys_anon_free(void *ptr, size_t size);
 int32_t __silica_sys_vm_map(void *hint, size_t size, int32_t prot, int32_t flags, int32_t fd, int64_t offset, void **out);
 int32_t __silica_sys_vm_unmap(void *ptr, size_t size);
 int32_t __silica_sys_vm_protect(void *ptr, size_t size, int32_t prot);
+int32_t __silica_sys_vm_madvise(void *ptr, size_t size, int32_t advice);
 
 /* Threads, TLS/TCB, futex */
 int32_t __silica_sys_tcb_set(void *tcb);
@@ -55,9 +56,12 @@ int32_t __silica_sys_thread_spawn(
 	void *user_arg,
 	void *tcb,
 	void *stack_top,
+	void *stack_alloc_base,
+	size_t stack_alloc_len,
 	int32_t *tid_out
 );
 _Noreturn void __silica_sys_thread_exit(void);
+int32_t __silica_sys_main_stack_info(void **stack_base_out, size_t *stack_size_out);
 int32_t __silica_sys_futex_wait(int32_t *word, int32_t expected, int32_t has_timeout, int64_t secs, int64_t nanos);
 int32_t __silica_sys_futex_wake(int32_t *word, int32_t all);
 int32_t __silica_sys_thread_setname(int32_t tid, const char *name);

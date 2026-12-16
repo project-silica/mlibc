@@ -162,6 +162,16 @@ int Sysdeps<VmProtect>::operator()(void *pointer, size_t size, int prot) {
 	return __silica_sys_vm_protect(pointer, size, prot);
 }
 
+#ifndef MLIBC_BUILDING_RTLD
+int Sysdeps<Madvise>::operator()(void *addr, size_t length, int advice) {
+	return __silica_sys_vm_madvise(addr, length, advice);
+}
+
+int Sysdeps<PosixMadvise>::operator()(void *addr, size_t length, int advice) {
+	return __silica_sys_vm_madvise(addr, length, advice);
+}
+#endif
+
 int Sysdeps<Isatty>::operator()(int fd) {
 	(void)fd;
 	return ENOTTY;

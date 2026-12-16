@@ -12,9 +12,9 @@ use crate::errno::*;
 use crate::sync::Lock;
 use crate::threads;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use silica_idl_rt::{CapList, MAX_CAPS, MAX_MESSAGE, Transport, TransportError};
-use silica_proc::{Child, Grant, Parent, Program};
+use silica_proc::{Child, Grant, Parent, Prepared, Program};
 use silica_rt::ProcessInfo;
 use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
 use silica_rt::mem::{Lent, Memory, Object};
@@ -22,17 +22,87 @@ use silica_rt::slots;
 use silica_rt::sys::{self, Cap, MsgInfo, ObjectType, Rights, Wait};
 
 static PROCESS_INFO: AtomicPtr<ProcessInfo> = AtomicPtr::new(core::ptr::null_mut());
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static SPAWN_SCRATCH: AtomicUsize = AtomicUsize::new(0);
 static SPAWN_LOCK: Lock<()> = Lock::new(());
 
-static OBJECTS: Lock<Vec<(u64, Object)>> = Lock::new(Vec::new());
-static MEMORIES: Lock<Vec<(u64, Memory)>> = Lock::new(Vec::new());
-static LENTS: Lock<Vec<(u64, Lent)>> = Lock::new(Vec::new());
-static CHILDREN: Lock<Vec<(u64, Child)>> = Lock::new(Vec::new());
+/// O(1) generational slab mapping non-zero opaque `u64` handles `(gen << 32) | (idx + 1)`
+/// to owned runtime objects, eliminating O(N) scans and preventing ABA handle reuse.
+struct Slab<T> {
+    slots: Vec<SlabEntry<T>>,
+    free: Vec<u32>,
+}
+
+struct SlabEntry<T> {
+    epoch: u32,
+    val: Option<T>,
+}
+
+impl<T> Slab<T> {
+    const fn new() -> Self {
+        Self { slots: Vec::new(), free: Vec::new() }
+    }
+
+    fn insert(&mut self, val: T) -> u64 {
+        if let Some(idx) = self.free.pop() {
+            let entry = &mut self.slots[idx as usize];
+            entry.epoch = entry.epoch.wrapping_add(1).max(1);
+            entry.val = Some(val);
+            ((entry.epoch as u64) << 32) | ((idx as u64) + 1)
+        } else {
+            let idx = self.slots.len() as u32;
+            self.slots.push(SlabEntry { epoch: 1, val: Some(val) });
+            (1u64 << 32) | ((idx as u64) + 1)
+        }
+    }
+
+    fn decode(id: u64) -> Option<(usize, u32)> {
+        let epoch = (id >> 32) as u32;
+        let idx1 = (id & 0xFFFF_FFFF) as u32;
+        if epoch == 0 || idx1 == 0 {
+            return None;
+        }
+        Some(((idx1 - 1) as usize, epoch))
+    }
+
+    fn get_mut(&mut self, id: u64) -> Option<&mut T> {
+        let (idx, epoch) = Self::decode(id)?;
+        let entry = self.slots.get_mut(idx)?;
+        if entry.epoch != epoch {
+            return None;
+        }
+        entry.val.as_mut()
+    }
+
+    fn remove(&mut self, id: u64) -> Option<T> {
+        let (idx, epoch) = Self::decode(id)?;
+        let entry = self.slots.get_mut(idx)?;
+        if entry.epoch != epoch {
+            return None;
+        }
+        let v = entry.val.take()?;
+        entry.epoch = entry.epoch.wrapping_add(1).max(1);
+        self.free.push(idx as u32);
+        Some(v)
+    }
+}
+
+static OBJECTS: Lock<Slab<Object>> = Lock::new(Slab::new());
+static MEMORIES: Lock<Slab<Memory>> = Lock::new(Slab::new());
+static LENTS: Lock<Slab<Lent>> = Lock::new(Slab::new());
+static CHILDREN: Lock<Slab<Child>> = Lock::new(Slab::new());
+static PREPARED: Lock<Slab<Prepared>> = Lock::new(Slab::new());
 
 pub fn init(info: &'static ProcessInfo) {
     PROCESS_INFO.store(info as *const ProcessInfo as *mut ProcessInfo, Ordering::Release);
+}
+
+pub fn main_stack_info() -> Option<(usize, usize)> {
+    let info = process_info()?;
+    if info.stack_base != 0 && info.stack_size != 0 {
+        Some((info.stack_base as usize, info.stack_size as usize))
+    } else {
+        None
+    }
 }
 
 fn process_info() -> Option<&'static ProcessInfo> {
@@ -43,10 +113,6 @@ fn process_info() -> Option<&'static ProcessInfo> {
         // SAFETY: stored from `&'static ProcessInfo` during startup.
         Some(unsafe { &*p })
     }
-}
-
-fn next_handle_id() -> u64 {
-    NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 fn obj_type_to_u32(ty: ObjectType) -> u32 {
@@ -214,6 +280,34 @@ pub extern "C" fn __silica_sys_native_cap_revoke(slot: u64) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn __silica_sys_native_cap_notice(
+    watched_slot: u64,
+    note_cap: u64,
+    notice_slot: u64,
+    bits: u64,
+) -> i32 {
+    if watched_slot == 0 || note_cap == 0 || notice_slot == 0 || bits == 0 {
+        return EINVAL;
+    }
+    match sys::cap_notice(Cap(watched_slot), Cap(note_cap), Cap(notice_slot), bits) {
+        Ok(()) => 0,
+        Err(sys::Error::NoRights) => EACCES,
+        Err(sys::Error::InUse) => EBUSY,
+        Err(_) => EINVAL,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __silica_sys_native_sched_count() -> usize {
+    silica_rt::thread::sched_count()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __silica_sys_native_sched_cap(idx: usize) -> u64 {
+    silica_rt::thread::sched_cap(idx).map_or(0, |c| c.0)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn __silica_sys_native_obj_new(ty: u32, bits: u8, slot_out: *mut u64) -> u64 {
     let Some(obj_ty) = u32_to_obj_type(ty) else { return 0 };
     if slot_out.is_null() {
@@ -221,8 +315,7 @@ pub unsafe extern "C" fn __silica_sys_native_obj_new(ty: u32, bits: u8, slot_out
     }
     let Ok(obj) = Object::new(obj_ty, bits) else { return 0 };
     let cap = obj.cap().0;
-    let id = next_handle_id();
-    OBJECTS.lock().push((id, obj));
+    let id = OBJECTS.lock().insert(obj);
     // SAFETY: caller's output pointer.
     unsafe { slot_out.write(cap) };
     id
@@ -230,10 +323,7 @@ pub unsafe extern "C" fn __silica_sys_native_obj_new(ty: u32, bits: u8, slot_out
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_native_obj_destroy(handle_id: u64) -> i32 {
-    let removed = {
-        let mut objs = OBJECTS.lock();
-        objs.iter().position(|(id, _)| *id == handle_id).map(|i| objs.swap_remove(i).1)
-    };
+    let removed = OBJECTS.lock().remove(handle_id);
     let Some(obj) = removed else { return ENOENT };
     // SAFETY: caller no longer uses the object.
     unsafe { obj.destroy() };
@@ -291,8 +381,7 @@ pub unsafe extern "C" fn __silica_sys_native_mem_alloc(
     let Ok(mem) = Memory::new(bits) else { return 0 };
     let cap = mem.frame().0;
     let addr = mem.addr();
-    let id = next_handle_id();
-    MEMORIES.lock().push((id, mem));
+    let id = MEMORIES.lock().insert(mem);
     // SAFETY: caller's output pointers.
     unsafe {
         cap_out.write(cap);
@@ -303,10 +392,7 @@ pub unsafe extern "C" fn __silica_sys_native_mem_alloc(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_native_mem_free(handle_id: u64) -> i32 {
-    let removed = {
-        let mut mems = MEMORIES.lock();
-        mems.iter().position(|(id, _)| *id == handle_id).map(|i| mems.swap_remove(i).1)
-    };
+    let removed = MEMORIES.lock().remove(handle_id);
     if let Some(m) = removed {
         drop(m);
         0
@@ -328,8 +414,7 @@ pub unsafe extern "C" fn __silica_sys_native_peer_map(
     let rights = if writable != 0 { Rights(Rights::READ.0 | Rights::WRITE.0) } else { Rights::READ };
     let Ok(lent) = Lent::map(Cap(frame_cap), bits, rights) else { return 0 };
     let addr = lent.region().addr();
-    let id = next_handle_id();
-    LENTS.lock().push((id, lent));
+    let id = LENTS.lock().insert(lent);
     // SAFETY: caller's output pointer.
     unsafe { addr_out.write(addr) };
     id
@@ -337,10 +422,7 @@ pub unsafe extern "C" fn __silica_sys_native_peer_map(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_native_peer_unmap(handle_id: u64) -> i32 {
-    let removed = {
-        let mut lents = LENTS.lock();
-        lents.iter().position(|(id, _)| *id == handle_id).map(|i| lents.swap_remove(i).1)
-    };
+    let removed = LENTS.lock().remove(handle_id);
     if let Some(l) = removed {
         drop(l);
         0
@@ -367,7 +449,7 @@ pub unsafe extern "C" fn __silica_sys_native_ipc_call(
         return -1;
     }
     if (req_len > 0 && req_ptr.is_null()) || (req_cap_count > 0 && req_caps.is_null()) {
-        return -8;
+        return -11;
     }
     let mut ch = if limit_ns == 0 {
         Channel::new(Cap(endpoint))
@@ -471,6 +553,236 @@ pub unsafe extern "C" fn __silica_sys_native_ipc_serve(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_ipc_serve_until(
+    endpoint: u64,
+    stop_note: u64,
+    ctx: *mut core::ffi::c_void,
+    cb: ServeCallback,
+) -> i32 {
+    let r = silica_rt::ipc::serve_until(Cap(endpoint), Cap(stop_note), |badge, req, mut caps, rep, rep_caps| {
+        let mut in_caps = [0u64; MAX_CAPS];
+        let mut in_n = 0usize;
+        for i in 0..caps.len() {
+            if let Some(h) = caps.take(i) {
+                in_caps[in_n] = h.into_cap().0;
+                in_n += 1;
+            }
+        }
+        let mut out_caps = [0u64; MAX_CAPS];
+        let mut out_n = 0usize;
+        // SAFETY: caller's server callback.
+        let n = unsafe {
+            cb(
+                ctx,
+                badge,
+                req.as_ptr(),
+                req.len(),
+                in_caps.as_ptr(),
+                in_n,
+                rep.as_mut_ptr(),
+                rep.len(),
+                out_caps.as_mut_ptr(),
+                &mut out_n,
+            )
+        };
+        for &slot in out_caps.iter().take(out_n.min(MAX_CAPS)) {
+            if slot != 0 {
+                let _ = rep_caps.push(Handle::new(Cap(slot)));
+            }
+        }
+        n.min(rep.len())
+    });
+    if r.is_ok() { 0 } else { EIO }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_raw_send(
+    ep: u64,
+    label: u64,
+    words_ptr: *const u64,
+    word_count: usize,
+    caps_ptr: *const u64,
+    cap_count: usize,
+) -> i32 {
+    if word_count > 4 || cap_count > MAX_CAPS {
+        return EINVAL;
+    }
+    let mut words = [0u64; 4];
+    if word_count > 0 {
+        if words_ptr.is_null() {
+            return EINVAL;
+        }
+        for i in 0..word_count {
+            words[i] = unsafe { *words_ptr.add(i) };
+        }
+    }
+    let mut caps = CapList::<Handle>::new();
+    if cap_count > 0 {
+        if caps_ptr.is_null() {
+            return EINVAL;
+        }
+        for i in 0..cap_count {
+            let slot = unsafe { *caps_ptr.add(i) };
+            let _ = caps.push(Handle::new(Cap(slot)));
+        }
+    }
+    match silica_rt::ipc::raw_send_caps(Cap(ep), label, words, word_count, caps) {
+        Ok(()) => 0,
+        Err(sys::Error::WouldBlock) => EAGAIN,
+        Err(sys::Error::NoRights) => EACCES,
+        Err(_) => EIO,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_raw_call(
+    ep: u64,
+    label: u64,
+    words_ptr: *const u64,
+    word_count: usize,
+    caps_ptr: *const u64,
+    cap_count: usize,
+    limit_ns: u64,
+    rep_label_out: *mut u64,
+    rep_words_out: *mut u64,
+    rep_caps_out: *mut u64,
+    rep_cap_count_out: *mut usize,
+) -> i32 {
+    if word_count > 4 || cap_count > MAX_CAPS {
+        return EINVAL;
+    }
+    let mut words = [0u64; 4];
+    if word_count > 0 {
+        if words_ptr.is_null() {
+            return EINVAL;
+        }
+        for i in 0..word_count {
+            words[i] = unsafe { *words_ptr.add(i) };
+        }
+    }
+    let mut caps = CapList::<Handle>::new();
+    if cap_count > 0 {
+        if caps_ptr.is_null() {
+            return EINVAL;
+        }
+        for i in 0..cap_count {
+            let slot = unsafe { *caps_ptr.add(i) };
+            let _ = caps.push(Handle::new(Cap(slot)));
+        }
+    }
+    let mut rep_caps = CapList::<Handle>::new();
+    match silica_rt::ipc::raw_call_caps(Cap(ep), label, words, word_count, caps, limit_ns, &mut rep_caps) {
+        Ok(m) => {
+            if !rep_label_out.is_null() {
+                unsafe { rep_label_out.write(m.info.label()) };
+            }
+            if !rep_words_out.is_null() {
+                for i in 0..4 {
+                    unsafe { rep_words_out.add(i).write(m.words[i]) };
+                }
+            }
+            let mut out_n = 0usize;
+            for i in 0..rep_caps.len() {
+                if let Some(h) = rep_caps.take(i) {
+                    if !rep_caps_out.is_null() {
+                        unsafe { rep_caps_out.add(out_n).write(h.into_cap().0) };
+                        out_n += 1;
+                    }
+                }
+            }
+            if !rep_cap_count_out.is_null() {
+                unsafe { rep_cap_count_out.write(out_n) };
+            }
+            0
+        }
+        Err(sys::Error::Timeout) => ETIMEDOUT,
+        Err(sys::Error::NoRights) => EACCES,
+        Err(_) => EIO,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_raw_recv_caps(
+    ep: u64,
+    wait_mode: u32,
+    wait_ns: u64,
+    badge_out: *mut u64,
+    label_out: *mut u64,
+    words_out: *mut u64,
+    caps_out: *mut u64,
+    cap_count_out: *mut usize,
+) -> i32 {
+    let mut recv_caps = CapList::<Handle>::new();
+    match silica_rt::ipc::raw_recv_caps(Cap(ep), wait_from_mode(wait_mode, wait_ns), &mut recv_caps) {
+        Ok(m) => {
+            if !badge_out.is_null() {
+                unsafe { badge_out.write(m.badge) };
+            }
+            if !label_out.is_null() {
+                unsafe { label_out.write(m.info.label()) };
+            }
+            if !words_out.is_null() {
+                for i in 0..4 {
+                    unsafe { words_out.add(i).write(m.words[i]) };
+                }
+            }
+            let mut out_n = 0usize;
+            for i in 0..recv_caps.len() {
+                if let Some(h) = recv_caps.take(i) {
+                    if !caps_out.is_null() {
+                        unsafe { caps_out.add(out_n).write(h.into_cap().0) };
+                        out_n += 1;
+                    }
+                }
+            }
+            if !cap_count_out.is_null() {
+                unsafe { cap_count_out.write(out_n) };
+            }
+            0
+        }
+        Err(sys::Error::WouldBlock) => EAGAIN,
+        Err(sys::Error::Timeout) => ETIMEDOUT,
+        Err(_) => EIO,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_raw_reply_caps(
+    label: u64,
+    words_ptr: *const u64,
+    word_count: usize,
+    caps_ptr: *const u64,
+    cap_count: usize,
+) -> i32 {
+    if word_count > 4 || cap_count > MAX_CAPS {
+        return EINVAL;
+    }
+    let mut words = [0u64; 4];
+    if word_count > 0 {
+        if words_ptr.is_null() {
+            return EINVAL;
+        }
+        for i in 0..word_count {
+            words[i] = unsafe { *words_ptr.add(i) };
+        }
+    }
+    let mut caps = CapList::<Handle>::new();
+    if cap_count > 0 {
+        if caps_ptr.is_null() {
+            return EINVAL;
+        }
+        for i in 0..cap_count {
+            let slot = unsafe { *caps_ptr.add(i) };
+            let _ = caps.push(Handle::new(Cap(slot)));
+        }
+    }
+    match silica_rt::ipc::raw_reply_caps(label, words, word_count, caps) {
+        Ok(()) => 0,
+        Err(_) => EIO,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn __silica_sys_native_raw_recv(
     ep: u64,
     wait_mode: u32,
@@ -500,6 +812,158 @@ pub unsafe extern "C" fn __silica_sys_native_raw_recv(
     }
 }
 
+fn ensure_spawn_scratch() -> Option<usize> {
+    match SPAWN_SCRATCH.load(Ordering::Relaxed) {
+        0 => {
+            let addr = silica_rt::mem::reserve(1 << 21, 1 << 21)?;
+            SPAWN_SCRATCH.store(addr, Ordering::Relaxed);
+            Some(addr)
+        }
+        addr => Some(addr),
+    }
+}
+
+#[repr(C)]
+pub struct NativeSpawnEx {
+    pub image_ptr: *const u8,
+    pub image_len: usize,
+    pub prepared_handle: u64,
+    pub interp_ptr: *const u8,
+    pub interp_len: usize,
+    pub mem_bits: u8,
+    pub aspace_bits: u8,
+    pub space_bits: u8,
+    pub stack_bits: u8,
+    pub isolated: u32,
+    pub id: u64,
+    pub exit_ep: u64,
+    pub fault_ep: u64,
+    pub sched_cap: u64,
+    pub sched_extra_ptr: *const u64,
+    pub sched_extra_count: usize,
+    pub grants_ptr: *const NativeGrant,
+    pub grant_count: usize,
+    pub args_ptr: *const u64,
+    pub opts_ptr: *const u8,
+    pub opts_len: usize,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_proc_prepare(image_ptr: *const u8, image_len: usize) -> u64 {
+    if image_ptr.is_null() || image_len == 0 {
+        return 0;
+    }
+    let Some(info) = process_info() else { return 0 };
+    let _guard = SPAWN_LOCK.lock();
+    let Some(scratch) = ensure_spawn_scratch() else { return 0 };
+    let parent = Parent::of(info, Cap::NONE, scratch);
+    // SAFETY: caller's ELF image bytes.
+    let image = unsafe { core::slice::from_raw_parts(image_ptr, image_len) };
+    let Ok(prep) = Prepared::new(&parent, image) else { return 0 };
+    PREPARED.lock().insert(prep)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __silica_sys_native_proc_prepare_free(prep_handle: u64) -> i32 {
+    if PREPARED.lock().remove(prep_handle).is_some() { 0 } else { ENOENT }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_proc_spawn_ex(spec_ptr: *const NativeSpawnEx) -> u64 {
+    if spec_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: caller's spawn specification struct.
+    let spec = unsafe { &*spec_ptr };
+    if spec.prepared_handle == 0 && (spec.image_ptr.is_null() || spec.image_len == 0) {
+        return 0;
+    }
+    let Some(info) = process_info() else { return 0 };
+    let _guard = SPAWN_LOCK.lock();
+    let Some(scratch) = ensure_spawn_scratch() else { return 0 };
+    let mut parent = Parent::of(info, Cap(spec.exit_ep), scratch);
+    parent.fault = Cap(spec.fault_ep);
+
+    let image = if !spec.image_ptr.is_null() && spec.image_len > 0 {
+        // SAFETY: caller's ELF image slice.
+        unsafe { core::slice::from_raw_parts(spec.image_ptr, spec.image_len) }
+    } else {
+        &[]
+    };
+    let interp = if !spec.interp_ptr.is_null() && spec.interp_len > 0 {
+        // SAFETY: caller's dynamic interpreter ELF slice.
+        Some(unsafe { core::slice::from_raw_parts(spec.interp_ptr, spec.interp_len) })
+    } else {
+        None
+    };
+    let mut grants = Vec::with_capacity(spec.grant_count);
+    if spec.grant_count > 0 && !spec.grants_ptr.is_null() {
+        let slice = unsafe { core::slice::from_raw_parts(spec.grants_ptr, spec.grant_count) };
+        for g in slice {
+            if g.cap == 0 {
+                grants.push(Grant::none());
+            } else if g.give != 0 {
+                grants.push(Grant::give(Cap(g.cap)));
+            } else if g.badge != 0 {
+                grants.push(Grant::badged(Cap(g.cap), Rights(g.rights as u8), g.badge));
+            } else {
+                grants.push(Grant::lend(Cap(g.cap), Rights(g.rights as u8)));
+            }
+        }
+    }
+    let mut sched_extra = Vec::with_capacity(spec.sched_extra_count);
+    if spec.sched_extra_count > 0 && !spec.sched_extra_ptr.is_null() {
+        let slice = unsafe { core::slice::from_raw_parts(spec.sched_extra_ptr, spec.sched_extra_count) };
+        for &c in slice {
+            sched_extra.push(Cap(c));
+        }
+    }
+    let mut args = [0u64; 8];
+    if !spec.args_ptr.is_null() {
+        let slice = unsafe { core::slice::from_raw_parts(spec.args_ptr, 8) };
+        args.copy_from_slice(slice);
+    }
+    let opts = if spec.opts_len > 0 && !spec.opts_ptr.is_null() {
+        unsafe { core::slice::from_raw_parts(spec.opts_ptr, spec.opts_len) }
+    } else {
+        &[]
+    };
+
+    let mut prep_guard = PREPARED.lock();
+    let prepared_ref = if spec.prepared_handle != 0 {
+        let Some(p) = prep_guard.get_mut(spec.prepared_handle) else { return 0 };
+        Some(&*p)
+    } else {
+        None
+    };
+
+    let mut prog = Program::new(image, spec.id);
+    prog.mem_bits = spec.mem_bits;
+    if spec.aspace_bits != 0 {
+        prog.aspace_bits = spec.aspace_bits;
+    }
+    if spec.space_bits != 0 {
+        prog.space_bits = spec.space_bits;
+    }
+    if spec.stack_bits != 0 {
+        prog.stack_bits = spec.stack_bits;
+    }
+    prog.isolated = spec.isolated != 0;
+    if spec.sched_cap != 0 {
+        prog.sched = Some(Cap(spec.sched_cap));
+    }
+    prog.sched_extra = &sched_extra;
+    prog.prepared = prepared_ref;
+    prog.interp = interp;
+    prog.grants = &grants;
+    prog.args = args;
+    prog.options = opts;
+
+    let Ok(child) = silica_proc::spawn(&parent, &prog) else { return 0 };
+    drop(prep_guard);
+    CHILDREN.lock().insert(child)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __silica_sys_native_proc_spawn(
     image_ptr: *const u8,
@@ -517,79 +981,35 @@ pub unsafe extern "C" fn __silica_sys_native_proc_spawn(
     opts_ptr: *const u8,
     opts_len: usize,
 ) -> u64 {
-    if image_ptr.is_null() || image_len == 0 {
-        return 0;
-    }
-    let Some(info) = process_info() else { return 0 };
-    let _guard = SPAWN_LOCK.lock();
-    let scratch = match SPAWN_SCRATCH.load(Ordering::Relaxed) {
-        0 => {
-            let Some(addr) = silica_rt::mem::reserve(1 << 20, 1 << 20) else { return 0 };
-            SPAWN_SCRATCH.store(addr, Ordering::Relaxed);
-            addr
-        }
-        addr => addr,
+    let spec = NativeSpawnEx {
+        image_ptr,
+        image_len,
+        prepared_handle: 0,
+        interp_ptr: core::ptr::null(),
+        interp_len: 0,
+        mem_bits,
+        aspace_bits,
+        space_bits,
+        stack_bits,
+        isolated: 0,
+        id,
+        exit_ep,
+        fault_ep,
+        sched_cap: 0,
+        sched_extra_ptr: core::ptr::null(),
+        sched_extra_count: 0,
+        grants_ptr,
+        grant_count,
+        args_ptr,
+        opts_ptr,
+        opts_len,
     };
-    let mut parent = Parent::of(info, Cap(exit_ep), scratch);
-    parent.fault = Cap(fault_ep);
-
-    // SAFETY: caller's ELF image slice.
-    let image = unsafe { core::slice::from_raw_parts(image_ptr, image_len) };
-    let mut grants = Vec::with_capacity(grant_count);
-    if grant_count > 0 && !grants_ptr.is_null() {
-        // SAFETY: caller's `NativeGrant` array.
-        let slice = unsafe { core::slice::from_raw_parts(grants_ptr, grant_count) };
-        for g in slice {
-            if g.cap == 0 {
-                grants.push(Grant::none());
-            } else if g.give != 0 {
-                grants.push(Grant::give(Cap(g.cap)));
-            } else if g.badge != 0 {
-                grants.push(Grant::badged(Cap(g.cap), Rights(g.rights as u8), g.badge));
-            } else {
-                grants.push(Grant::lend(Cap(g.cap), Rights(g.rights as u8)));
-            }
-        }
-    }
-    let mut args = [0u64; 8];
-    if !args_ptr.is_null() {
-        // SAFETY: caller's 8-element args array.
-        let slice = unsafe { core::slice::from_raw_parts(args_ptr, 8) };
-        args.copy_from_slice(slice);
-    }
-    let opts = if opts_len > 0 && !opts_ptr.is_null() {
-        // SAFETY: caller's options slice.
-        unsafe { core::slice::from_raw_parts(opts_ptr, opts_len) }
-    } else {
-        &[]
-    };
-    let mut prog = Program::new(image, id);
-    prog.mem_bits = mem_bits;
-    if aspace_bits != 0 {
-        prog.aspace_bits = aspace_bits;
-    }
-    if space_bits != 0 {
-        prog.space_bits = space_bits;
-    }
-    if stack_bits != 0 {
-        prog.stack_bits = stack_bits;
-    }
-    prog.grants = &grants;
-    prog.args = args;
-    prog.options = opts;
-
-    let Ok(child) = silica_proc::spawn(&parent, &prog) else { return 0 };
-    let cid = next_handle_id();
-    CHILDREN.lock().push((cid, child));
-    cid
+    unsafe { __silica_sys_native_proc_spawn_ex(&spec) }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_native_proc_destroy(child_handle: u64) -> i32 {
-    let removed = {
-        let mut children = CHILDREN.lock();
-        children.iter().position(|(id, _)| *id == child_handle).map(|i| children.swap_remove(i).1)
-    };
+    let removed = CHILDREN.lock().remove(child_handle);
     let Some(child) = removed else { return ENOENT };
     let res = child.destroy();
     let _ = silica_rt::mem::trim();
@@ -606,7 +1026,7 @@ pub extern "C" fn __silica_sys_native_proc_answer_peer_fault(
     w3: u64,
 ) -> i32 {
     let mut children = CHILDREN.lock();
-    let Some((_, child)) = children.iter_mut().find(|(id, _)| *id == child_handle) else {
+    let Some(child) = children.get_mut(child_handle) else {
         return 0;
     };
     let msg = sys::Message {
