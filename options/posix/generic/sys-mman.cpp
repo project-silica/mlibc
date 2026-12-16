@@ -54,6 +54,15 @@ int posix_madvise(void *addr, size_t length, int advice) {
 	return mlibc::sysdep_or_enosys<PosixMadvise>(addr, length, advice);
 }
 
+int madvise(void *addr, size_t length, int advice) {
+	if(int e = mlibc::sysdep_or_enosys<Madvise>(addr, length, advice)) {
+		errno = e;
+		return -1;
+	}
+
+	return 0;
+}
+
 int msync(void *addr, size_t length, int flags) {
 	if(int e = mlibc::sysdep_or_enosys<Msync>(addr, length, flags); e) {
 		errno = e;
@@ -148,15 +157,6 @@ int memfd_create(const char *name, unsigned int flags) {
 	}
 
 	return ret;
-}
-
-int madvise(void *addr, size_t length, int advice) {
-	if(int e = mlibc::sysdep_or_enosys<Madvise>(addr, length, advice)) {
-		errno = e;
-		return -1;
-	}
-
-	return 0;
 }
 
 int mincore(void *addr, size_t length, unsigned char *vec) {

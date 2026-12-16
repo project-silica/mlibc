@@ -38,6 +38,8 @@ struct SilicaThreadStartArgs {
 	void *entry;
 	void *arg;
 	void *stack_top;
+	void *alloc_base;
+	size_t alloc_len;
 };
 } // namespace
 
@@ -51,19 +53,41 @@ int Sysdeps<PrepareStack>::operator()(
 	void **stack_base
 ) {
 	(void)tcb;
-	*guard_size = 0;
 	if (*stack_size == 0 || *stack_size == default_stacksize)
 		*stack_size = default_stack_size();
 	else
 		*stack_size = (*stack_size + page_size - 1) & ~(page_size - 1);
 
+	void *alloc_base = nullptr;
+	size_t alloc_len = 0;
+
 	if (!*stack) {
-		void *mem = nullptr;
-		int err = __silica_sys_anon_alloc(*stack_size, &mem);
+		size_t guard = (*guard_size + page_size - 1) & ~(page_size - 1);
+		size_t total = guard + *stack_size;
+		if (total < *stack_size)
+			return ENOMEM;
+		int err = __silica_sys_vm_map(
+			nullptr,
+			total,
+			PROT_NONE,
+			MAP_PRIVATE | MAP_ANONYMOUS,
+			-1,
+			0,
+			&alloc_base
+		);
 		if (err)
 			return err;
-		*stack_base = mem;
+		void *usable_base = reinterpret_cast<uint8_t *>(alloc_base) + guard;
+		err = __silica_sys_vm_protect(usable_base, *stack_size, PROT_READ | PROT_WRITE);
+		if (err) {
+			__silica_sys_vm_unmap(alloc_base, total);
+			return err;
+		}
+		*guard_size = guard;
+		*stack_base = usable_base;
+		alloc_len = total;
 	} else {
+		*guard_size = 0;
 		*stack_base = *stack;
 	}
 
@@ -73,6 +97,8 @@ int Sysdeps<PrepareStack>::operator()(
 	start_args->entry = entry;
 	start_args->arg = arg;
 	start_args->stack_top = reinterpret_cast<void *>(args_addr);
+	start_args->alloc_base = alloc_base;
+	start_args->alloc_len = alloc_len;
 	*stack = start_args;
 	return 0;
 }
@@ -86,6 +112,8 @@ int Sysdeps<Clone>::operator()(void *tcb, pid_t *pid_out, void *stack) {
 		start_args->arg,
 		tcb,
 		start_args->stack_top,
+		start_args->alloc_base,
+		start_args->alloc_len,
 		&tid
 	);
 	if (err)
@@ -100,6 +128,13 @@ int Sysdeps<Clone>::operator()(void *tcb, pid_t *pid_out, void *stack) {
 }
 
 int Sysdeps<GetCurrentStackInfo>::operator()(void **stack_base, size_t *stack_size) {
+	if (auto *tcb = get_current_tcb(); tcb && tcb->stackAddr && tcb->stackSize) {
+		*stack_base = tcb->stackAddr;
+		*stack_size = tcb->stackSize;
+		return 0;
+	}
+	if (__silica_sys_main_stack_info(stack_base, stack_size) == 0)
+		return 0;
 	uintptr_t sp = 0;
 #if defined(__x86_64__)
 	asm volatile("mov %%rsp, %0" : "=r"(sp));
