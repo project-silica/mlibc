@@ -137,13 +137,19 @@ pub extern "C" fn __silica_rtld_bootstrap(info: &'static ProcessInfo) -> *const 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __silica_sys_loader_open(soname: *const c_char, len: usize, fd_out: *mut i32) -> i32 {
+pub unsafe extern "C" fn __silica_sys_loader_open(
+    soname: *const c_char,
+    len: usize,
+    fd_out: *mut i32,
+) -> i32 {
     if soname.is_null() || fd_out.is_null() {
         return EFAULT;
     }
     // SAFETY: caller's UTF-8 buffer of `len` bytes.
     let bytes = unsafe { core::slice::from_raw_parts(soname as *const u8, len) };
-    let Ok(name) = core::str::from_utf8(bytes) else { return EINVAL };
+    let Ok(name) = core::str::from_utf8(bytes) else {
+        return EINVAL;
+    };
     match loader::open(name) {
         Ok(fd) => {
             // SAFETY: caller's output pointer.
@@ -214,16 +220,23 @@ const CLOCK_MONOTONIC_COARSE: i32 = 6;
 const CLOCK_BOOTTIME: i32 = 7;
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __silica_sys_clock_get(clock: i32, secs: *mut i64, nanos: *mut i64) -> i32 {
+pub unsafe extern "C" fn __silica_sys_clock_get(
+    clock: i32,
+    secs: *mut i64,
+    nanos: *mut i64,
+) -> i32 {
     if secs.is_null() || nanos.is_null() {
         return EFAULT;
     }
     let ns = match clock {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => silica_rt::time::now().map_or_else(threads::now, |w| w.ns),
-        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => threads::now(),
-        CLOCK_PROCESS_CPUTIME_ID => {
-            silica_rt::sys::inspect_sched(silica_rt::slots::SCHED).map_or_else(|_| threads::thread_cpu_ns(), |s| s.consumed)
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => {
+            silica_rt::time::now().map_or_else(threads::now, |w| w.ns)
         }
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
+            threads::now()
+        }
+        CLOCK_PROCESS_CPUTIME_ID => silica_rt::sys::inspect_sched(silica_rt::slots::SCHED)
+            .map_or_else(|_| threads::thread_cpu_ns(), |s| s.consumed),
         CLOCK_THREAD_CPUTIME_ID => threads::thread_cpu_ns(),
         _ => return EINVAL,
     };
@@ -240,7 +253,9 @@ pub extern "C" fn __silica_sys_sleep(secs: i64, nanos: i64) -> i32 {
     if secs < 0 || nanos < 0 || nanos >= 1_000_000_000 {
         return EINVAL;
     }
-    let ns = (secs as u64).saturating_mul(1_000_000_000).saturating_add(nanos as u64);
+    let ns = (secs as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nanos as u64);
     threads::sleep_ns(ns);
     0
 }
@@ -333,12 +348,16 @@ pub extern "C" fn __silica_sys_vm_unmap(ptr: *mut c_void, size: usize) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_vm_protect(ptr: *mut c_void, size: usize, prot: i32) -> i32 {
-    mem::vm_protect(ptr as *mut u8, size, prot).err().unwrap_or(0)
+    mem::vm_protect(ptr as *mut u8, size, prot)
+        .err()
+        .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_vm_madvise(ptr: *mut c_void, size: usize, advice: i32) -> i32 {
-    mem::vm_madvise(ptr as *mut u8, size, advice).err().unwrap_or(0)
+    mem::vm_madvise(ptr as *mut u8, size, advice)
+        .err()
+        .unwrap_or(0)
 }
 
 // ---- Threads, TCB, futex ----------------------------------------------------
@@ -362,7 +381,15 @@ pub unsafe extern "C" fn __silica_sys_thread_spawn(
     if tid_out.is_null() {
         return EFAULT;
     }
-    match threads::spawn(enter, entry, user_arg, tcb, stack_top, stack_alloc_base, stack_alloc_len) {
+    match threads::spawn(
+        enter,
+        entry,
+        user_arg,
+        tcb,
+        stack_top,
+        stack_alloc_base,
+        stack_alloc_len,
+    ) {
         Ok(tid) => {
             // SAFETY: caller's output pointer.
             unsafe { tid_out.write(tid) };
@@ -399,12 +426,22 @@ pub unsafe extern "C" fn __silica_sys_main_stack_info(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn __silica_sys_futex_wait(word: *mut i32, expected: i32, has_timeout: i32, secs: i64, nanos: i64) -> i32 {
+pub extern "C" fn __silica_sys_futex_wait(
+    word: *mut i32,
+    expected: i32,
+    has_timeout: i32,
+    secs: i64,
+    nanos: i64,
+) -> i32 {
     let timeout = if has_timeout != 0 {
         if secs < 0 || nanos < 0 || nanos >= 1_000_000_000 {
             return EINVAL;
         }
-        Some((secs as u64).saturating_mul(1_000_000_000).saturating_add(nanos as u64))
+        Some(
+            (secs as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(nanos as u64),
+        )
     } else {
         None
     };
@@ -418,12 +455,18 @@ pub extern "C" fn __silica_sys_futex_wake(word: *mut i32, all: i32) -> i32 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __silica_sys_thread_setname(tid: i32, name: *const c_char) -> i32 {
-    let Ok(bytes) = (unsafe { c_bytes(name) }) else { return EFAULT };
+    let Ok(bytes) = (unsafe { c_bytes(name) }) else {
+        return EFAULT;
+    };
     threads::set_name(tid, bytes)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __silica_sys_thread_getname(tid: i32, buf: *mut c_char, len: usize) -> i32 {
+pub unsafe extern "C" fn __silica_sys_thread_getname(
+    tid: i32,
+    buf: *mut c_char,
+    len: usize,
+) -> i32 {
     if buf.is_null() || len == 0 {
         return EINVAL;
     }
@@ -444,12 +487,20 @@ pub struct SilicaStatAbi {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __silica_sys_openat(dirfd: i32, path: *const c_char, flags: i32, _mode: u32, fd_out: *mut i32) -> i32 {
+pub unsafe extern "C" fn __silica_sys_openat(
+    dirfd: i32,
+    path: *const c_char,
+    flags: i32,
+    _mode: u32,
+    fd_out: *mut i32,
+) -> i32 {
     if fd_out.is_null() {
         return EFAULT;
     }
     // SAFETY: caller's C string.
-    let Ok(p) = (unsafe { c_bytes(path) }) else { return EFAULT };
+    let Ok(p) = (unsafe { c_bytes(path) }) else {
+        return EFAULT;
+    };
     match fs::openat(dirfd, p, flags) {
         Ok(fd) => {
             // SAFETY: caller's output pointer.
@@ -461,12 +512,21 @@ pub unsafe extern "C" fn __silica_sys_openat(dirfd: i32, path: *const c_char, fl
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __silica_sys_read(fd: i32, buf: *mut c_void, count: usize, out: *mut isize) -> i32 {
+pub unsafe extern "C" fn __silica_sys_read(
+    fd: i32,
+    buf: *mut c_void,
+    count: usize,
+    out: *mut isize,
+) -> i32 {
     if out.is_null() || (buf.is_null() && count != 0) {
         return EFAULT;
     }
     // SAFETY: caller's writable buffer of `count` bytes.
-    let slice = if count == 0 { &mut [][..] } else { unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, count) } };
+    let slice = if count == 0 {
+        &mut [][..]
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, count) }
+    };
     match fs::read(fd, slice) {
         Ok(n) => {
             // SAFETY: caller's output pointer.
@@ -478,7 +538,13 @@ pub unsafe extern "C" fn __silica_sys_read(fd: i32, buf: *mut c_void, count: usi
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __silica_sys_pread(fd: i32, buf: *mut c_void, count: usize, offset: i64, out: *mut isize) -> i32 {
+pub unsafe extern "C" fn __silica_sys_pread(
+    fd: i32,
+    buf: *mut c_void,
+    count: usize,
+    offset: i64,
+    out: *mut isize,
+) -> i32 {
     if out.is_null() || (buf.is_null() && count != 0) {
         return EFAULT;
     }
@@ -486,7 +552,11 @@ pub unsafe extern "C" fn __silica_sys_pread(fd: i32, buf: *mut c_void, count: us
         return EINVAL;
     }
     // SAFETY: caller's writable buffer of `count` bytes.
-    let slice = if count == 0 { &mut [][..] } else { unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, count) } };
+    let slice = if count == 0 {
+        &mut [][..]
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, count) }
+    };
     match fs::pread(fd, slice, offset as u64) {
         Ok(n) => {
             // SAFETY: caller's output pointer.
@@ -498,12 +568,21 @@ pub unsafe extern "C" fn __silica_sys_pread(fd: i32, buf: *mut c_void, count: us
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __silica_sys_write(fd: i32, buf: *const c_void, count: usize, out: *mut isize) -> i32 {
+pub unsafe extern "C" fn __silica_sys_write(
+    fd: i32,
+    buf: *const c_void,
+    count: usize,
+    out: *mut isize,
+) -> i32 {
     if out.is_null() || (buf.is_null() && count != 0) {
         return EFAULT;
     }
     // SAFETY: caller's readable buffer of `count` bytes.
-    let slice = if count == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(buf as *const u8, count) } };
+    let slice = if count == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(buf as *const u8, count) }
+    };
     match fs::write(fd, slice) {
         Ok(n) => {
             // SAFETY: caller's output pointer.
@@ -515,7 +594,13 @@ pub unsafe extern "C" fn __silica_sys_write(fd: i32, buf: *const c_void, count: 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __silica_sys_pwrite(fd: i32, buf: *const c_void, count: usize, offset: i64, out: *mut isize) -> i32 {
+pub unsafe extern "C" fn __silica_sys_pwrite(
+    fd: i32,
+    buf: *const c_void,
+    count: usize,
+    offset: i64,
+    out: *mut isize,
+) -> i32 {
     if out.is_null() || (buf.is_null() && count != 0) {
         return EFAULT;
     }
@@ -523,7 +608,11 @@ pub unsafe extern "C" fn __silica_sys_pwrite(fd: i32, buf: *const c_void, count:
         return EINVAL;
     }
     // SAFETY: caller's readable buffer of `count` bytes.
-    let slice = if count == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(buf as *const u8, count) } };
+    let slice = if count == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(buf as *const u8, count) }
+    };
     match fs::pwrite(fd, slice, offset as u64) {
         Ok(n) => {
             // SAFETY: caller's output pointer.
@@ -535,7 +624,12 @@ pub unsafe extern "C" fn __silica_sys_pwrite(fd: i32, buf: *const c_void, count:
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __silica_sys_seek(fd: i32, offset: i64, whence: i32, new_offset: *mut i64) -> i32 {
+pub unsafe extern "C" fn __silica_sys_seek(
+    fd: i32,
+    offset: i64,
+    whence: i32,
+    new_offset: *mut i64,
+) -> i32 {
     if new_offset.is_null() {
         return EFAULT;
     }
@@ -590,12 +684,21 @@ pub unsafe extern "C" fn __silica_sys_stat(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __silica_sys_read_entries(fd: i32, buf: *mut c_void, max_size: usize, bytes_read: *mut usize) -> i32 {
+pub unsafe extern "C" fn __silica_sys_read_entries(
+    fd: i32,
+    buf: *mut c_void,
+    max_size: usize,
+    bytes_read: *mut usize,
+) -> i32 {
     if bytes_read.is_null() || (buf.is_null() && max_size != 0) {
         return EFAULT;
     }
     // SAFETY: caller's writable buffer of `max_size` bytes.
-    let slice = if max_size == 0 { &mut [][..] } else { unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, max_size) } };
+    let slice = if max_size == 0 {
+        &mut [][..]
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, max_size) }
+    };
     match fs::read_entries(fd, slice) {
         Ok(n) => {
             // SAFETY: caller's output pointer.
@@ -649,7 +752,9 @@ pub extern "C" fn __silica_sys_fsync(fd: i32) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __silica_sys_truncate(path: *const c_char, size: u64) -> i32 {
     // SAFETY: caller's C string.
-    let Ok(p) = (unsafe { c_bytes(path) }) else { return EFAULT };
+    let Ok(p) = (unsafe { c_bytes(path) }) else {
+        return EFAULT;
+    };
     fs::truncate(p, size).err().unwrap_or(0)
 }
 
@@ -661,14 +766,18 @@ pub extern "C" fn __silica_sys_ftruncate(fd: i32, size: u64) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __silica_sys_mkdirat(dirfd: i32, path: *const c_char, _mode: u32) -> i32 {
     // SAFETY: caller's C string.
-    let Ok(p) = (unsafe { c_bytes(path) }) else { return EFAULT };
+    let Ok(p) = (unsafe { c_bytes(path) }) else {
+        return EFAULT;
+    };
     fs::mkdirat(dirfd, p).err().unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __silica_sys_unlinkat(dirfd: i32, path: *const c_char, flags: i32) -> i32 {
     // SAFETY: caller's C string.
-    let Ok(p) = (unsafe { c_bytes(path) }) else { return EFAULT };
+    let Ok(p) = (unsafe { c_bytes(path) }) else {
+        return EFAULT;
+    };
     fs::unlinkat(dirfd, p, flags).err().unwrap_or(0)
 }
 
@@ -680,9 +789,15 @@ pub unsafe extern "C" fn __silica_sys_renameat(
     new_path: *const c_char,
 ) -> i32 {
     // SAFETY: caller's C strings.
-    let Ok(old) = (unsafe { c_bytes(old_path) }) else { return EFAULT };
-    let Ok(new) = (unsafe { c_bytes(new_path) }) else { return EFAULT };
-    fs::renameat(olddirfd, old, newdirfd, new).err().unwrap_or(0)
+    let Ok(old) = (unsafe { c_bytes(old_path) }) else {
+        return EFAULT;
+    };
+    let Ok(new) = (unsafe { c_bytes(new_path) }) else {
+        return EFAULT;
+    };
+    fs::renameat(olddirfd, old, newdirfd, new)
+        .err()
+        .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -698,7 +813,9 @@ pub unsafe extern "C" fn __silica_sys_getcwd(buf: *mut c_char, size: usize) -> i
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __silica_sys_chdir(path: *const c_char) -> i32 {
     // SAFETY: caller's C string.
-    let Ok(p) = (unsafe { c_bytes(path) }) else { return EFAULT };
+    let Ok(p) = (unsafe { c_bytes(path) }) else {
+        return EFAULT;
+    };
     fs::chdir(p).err().unwrap_or(0)
 }
 
@@ -723,7 +840,12 @@ pub unsafe extern "C" fn __silica_sys_pipe(fds: *mut i32, flags: i32) -> i32 {
 // ---- Capability-scoped networking -------------------------------------------
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __silica_sys_socket(family: i32, ty: i32, protocol: i32, fd_out: *mut i32) -> i32 {
+pub unsafe extern "C" fn __silica_sys_socket(
+    family: i32,
+    ty: i32,
+    protocol: i32,
+    fd_out: *mut i32,
+) -> i32 {
     if fd_out.is_null() {
         return EFAULT;
     }
@@ -740,7 +862,9 @@ pub unsafe extern "C" fn __silica_sys_socket(family: i32, ty: i32, protocol: i32
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __silica_sys_bind(fd: i32, addr: *const c_void, addrlen: u32) -> i32 {
     // SAFETY: caller's sockaddr buffer.
-    unsafe { net::bind(fd, addr as *const u8, addrlen) }.err().unwrap_or(0)
+    unsafe { net::bind(fd, addr as *const u8, addrlen) }
+        .err()
+        .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -773,7 +897,9 @@ pub unsafe extern "C" fn __silica_sys_accept(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __silica_sys_connect(fd: i32, addr: *const c_void, addrlen: u32) -> i32 {
     // SAFETY: caller's sockaddr buffer.
-    unsafe { net::connect(fd, addr as *const u8, addrlen) }.err().unwrap_or(0)
+    unsafe { net::connect(fd, addr as *const u8, addrlen) }
+        .err()
+        .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -782,16 +908,21 @@ pub unsafe extern "C" fn __silica_sys_sendto(
     buf: *const c_void,
     len: usize,
     flags: i32,
-    _addr: *const c_void,
-    _addrlen: u32,
+    addr: *const c_void,
+    addrlen: u32,
     out: *mut isize,
 ) -> i32 {
     if out.is_null() || (buf.is_null() && len != 0) {
         return EFAULT;
     }
     // SAFETY: caller's readable buffer of `len` bytes.
-    let slice = if len == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(buf as *const u8, len) } };
-    match net::send_flags(fd, slice, flags) {
+    let slice = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(buf as *const u8, len) }
+    };
+    // SAFETY: destination sockaddr forwarded to `net::sendto`.
+    match unsafe { net::sendto(fd, slice, flags, addr as *const u8, addrlen) } {
         Ok(n) => {
             // SAFETY: caller's output pointer.
             unsafe { out.write(n as isize) };
@@ -815,14 +946,14 @@ pub unsafe extern "C" fn __silica_sys_recvfrom(
         return EFAULT;
     }
     // SAFETY: caller's writable buffer of `len` bytes.
-    let slice = if len == 0 { &mut [][..] } else { unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) } };
-    match net::recv(fd, slice, flags) {
+    let slice = if len == 0 {
+        &mut [][..]
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) }
+    };
+    // SAFETY: source sockaddr output buffer forwarded to `net::recvfrom`.
+    match unsafe { net::recvfrom(fd, slice, flags, addr as *mut u8, addrlen) } {
         Ok(n) => {
-            if !addr.is_null() && !addrlen.is_null() {
-                // SAFETY: caller's sockaddr buffer and length pointer.
-                let max = unsafe { *addrlen };
-                let _ = unsafe { net::sockname(fd, addr as *mut u8, max, addrlen, true) };
-            }
             // SAFETY: caller's output pointer.
             unsafe { out.write(n as isize) };
             0
@@ -845,7 +976,9 @@ pub unsafe extern "C" fn __silica_sys_sockname(
     of_peer: i32,
 ) -> i32 {
     // SAFETY: caller's sockaddr buffer and length pointer.
-    unsafe { net::sockname(fd, addr as *mut u8, max_len, actual_len, of_peer != 0) }.err().unwrap_or(0)
+    unsafe { net::sockname(fd, addr as *mut u8, max_len, actual_len, of_peer != 0) }
+        .err()
+        .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -857,7 +990,9 @@ pub unsafe extern "C" fn __silica_sys_getsockopt(
     len: *mut u32,
 ) -> i32 {
     // SAFETY: caller's option buffer and length pointer.
-    unsafe { net::getsockopt(fd, level, optname, buf as *mut u8, len) }.err().unwrap_or(0)
+    unsafe { net::getsockopt(fd, level, optname, buf as *mut u8, len) }
+        .err()
+        .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -869,7 +1004,9 @@ pub unsafe extern "C" fn __silica_sys_setsockopt(
     len: u32,
 ) -> i32 {
     // SAFETY: caller's option buffer.
-    unsafe { net::setsockopt(fd, level, optname, buf as *const u8, len) }.err().unwrap_or(0)
+    unsafe { net::setsockopt(fd, level, optname, buf as *const u8, len) }
+        .err()
+        .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -883,7 +1020,11 @@ pub unsafe extern "C" fn __silica_sys_poll(
         return EFAULT;
     }
     // SAFETY: caller's `pollfd` array of `count` elements.
-    let slice = if count == 0 { &mut [][..] } else { unsafe { core::slice::from_raw_parts_mut(fds, count) } };
+    let slice = if count == 0 {
+        &mut [][..]
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(fds, count) }
+    };
     match net::poll(slice, timeout_ns) {
         Ok(n) => {
             // SAFETY: caller's output pointer.
@@ -895,7 +1036,12 @@ pub unsafe extern "C" fn __silica_sys_poll(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __silica_sys_ioctl(fd: i32, request: u64, arg: *mut c_void, result: *mut i32) -> i32 {
+pub unsafe extern "C" fn __silica_sys_ioctl(
+    fd: i32,
+    request: u64,
+    arg: *mut c_void,
+    result: *mut i32,
+) -> i32 {
     if result.is_null() {
         return EFAULT;
     }
@@ -921,11 +1067,53 @@ pub unsafe extern "C" fn __silica_sys_dns_lookup(
         return EFAULT;
     }
     // SAFETY: caller's NUL-terminated hostname string.
-    let Ok(name_bytes) = (unsafe { c_bytes(hostname) }) else { return EFAULT };
-    let Ok(name) = core::str::from_utf8(name_bytes) else { return EINVAL };
+    let Ok(name_bytes) = (unsafe { c_bytes(hostname) }) else {
+        return EFAULT;
+    };
+    let Ok(name) = core::str::from_utf8(name_bytes) else {
+        return EINVAL;
+    };
     // SAFETY: caller's writable `u32` array of `max_addrs` elements.
-    let slice = if max_addrs == 0 { &mut [][..] } else { unsafe { core::slice::from_raw_parts_mut(addrs_be, max_addrs) } };
+    let slice = if max_addrs == 0 {
+        &mut [][..]
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(addrs_be, max_addrs) }
+    };
     match net::dns_lookup(name, slice) {
+        Ok(n) => {
+            // SAFETY: caller's output pointer.
+            unsafe { out_count.write(n) };
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_dns_lookup_v2(
+    hostname: *const c_char,
+    family: i32,
+    out_addrs: *mut net::SilicaDnsAddrAbi,
+    max_addrs: usize,
+    out_count: *mut usize,
+) -> i32 {
+    if hostname.is_null() || out_count.is_null() || (out_addrs.is_null() && max_addrs != 0) {
+        return EFAULT;
+    }
+    // SAFETY: caller's NUL-terminated hostname string.
+    let Ok(name_bytes) = (unsafe { c_bytes(hostname) }) else {
+        return EFAULT;
+    };
+    let Ok(name) = core::str::from_utf8(name_bytes) else {
+        return EINVAL;
+    };
+    // SAFETY: caller's writable `SilicaDnsAddrAbi` array of `max_addrs` elements.
+    let slice = if max_addrs == 0 {
+        &mut [][..]
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(out_addrs, max_addrs) }
+    };
+    match net::dns_lookup_v2(name, family, slice) {
         Ok(n) => {
             // SAFETY: caller's output pointer.
             unsafe { out_count.write(n) };

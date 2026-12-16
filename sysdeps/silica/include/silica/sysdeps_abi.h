@@ -104,7 +104,14 @@ int32_t __silica_sys_getsockopt(int32_t fd, int32_t level, int32_t optname, void
 int32_t __silica_sys_setsockopt(int32_t fd, int32_t level, int32_t optname, const void *buf, uint32_t len);
 int32_t __silica_sys_poll(struct silica_pollfd_abi *fds, size_t count, int64_t timeout_ns, int32_t *num_events);
 int32_t __silica_sys_ioctl(int32_t fd, uint64_t request, void *arg, int32_t *result);
+struct silica_dns_addr_abi {
+	uint8_t v6;
+	uint8_t _pad[7];
+	uint8_t addr[16];
+};
+
 int32_t __silica_sys_dns_lookup(const char *hostname, uint32_t *addrs_be, size_t max_addrs, size_t *out_count);
+int32_t __silica_sys_dns_lookup_v2(const char *hostname, int32_t family, struct silica_dns_addr_abi *out_addrs, size_t max_addrs, size_t *out_count);
 int32_t __silica_sys_inet_configured(int32_t *ipv4, int32_t *ipv6);
 
 #ifdef __cplusplus

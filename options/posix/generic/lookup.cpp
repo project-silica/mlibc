@@ -19,7 +19,12 @@
 #include <time.h>
 
 #if defined(__silica__)
-extern "C" int __silica_sys_dns_lookup(const char *hostname, uint32_t *addrs_be, size_t max_addrs, size_t *out_count);
+struct silica_dns_addr_abi {
+	uint8_t v6;
+	uint8_t _pad[7];
+	uint8_t addr[16];
+};
+extern "C" int __silica_sys_dns_lookup_v2(const char *hostname, int32_t family, struct silica_dns_addr_abi *out_addrs, size_t max_addrs, size_t *out_count);
 #endif
 
 namespace mlibc {
@@ -81,11 +86,9 @@ static frg::string<MemoryAllocator> read_dns_name(char *buf, char *&it) {
 int lookup_name_dns(struct lookup_result &buf, const char *name,
 		frg::string<MemoryAllocator> &canon_name, int family) {
 #if defined(__silica__)
-	if (family == AF_INET6)
-		return -EAI_NONAME;
-	uint32_t addrs[16] = {};
+	struct silica_dns_addr_abi addrs[16] = {};
 	size_t count = 0;
-	int err = __silica_sys_dns_lookup(name, addrs, 16, &count);
+	int err = __silica_sys_dns_lookup_v2(name, family, addrs, 16, &count);
 	if (err != 0) {
 		if (err == ENOENT)
 			return -EAI_NONAME;
@@ -96,8 +99,13 @@ int lookup_name_dns(struct lookup_result &buf, const char *name,
 	for (size_t i = 0; i < count; i++) {
 		struct dns_addr_buf entry{};
 		entry.name = frg::string<MemoryAllocator>{name, getAllocator()};
-		entry.family = AF_INET;
-		memcpy(entry.addr, &addrs[i], 4);
+		if (addrs[i].v6) {
+			entry.family = AF_INET6;
+			memcpy(entry.addr, addrs[i].addr, 16);
+		} else {
+			entry.family = AF_INET;
+			memcpy(entry.addr, addrs[i].addr, 4);
+		}
 		buf.buf.push_back(std::move(entry));
 	}
 	if (count > 0)
