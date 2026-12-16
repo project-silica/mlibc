@@ -351,9 +351,16 @@ frg::expected<LinkerError, SharedObject *> ObjectRepository::requestObjectWithNa
 	// the process's silica.pkg.Loader capability (zero ambient /lib or /usr/lib).
 	{
 		int capFd = -1;
-		if (__silica_sys_loader_open(name.data(), name.size(), &capFd) == 0) {
+		int err = __silica_sys_loader_open(name.data(), name.size(), &capFd);
+		if (err == 0) {
 			frg::string<MemoryAllocator> capPath{getAllocator(), name};
 			res = trySharedObjectSetup(std::move(capPath), capFd);
+			if (!res) {
+				mlibc::infoLogger() << "rtld: setup failed for " << name
+					<< " err=" << static_cast<int>(res.error()) << frg::endlog;
+			}
+		} else {
+			mlibc::infoLogger() << "rtld: loader_open(" << name << ") failed errno=" << err << frg::endlog;
 		}
 	}
 #else

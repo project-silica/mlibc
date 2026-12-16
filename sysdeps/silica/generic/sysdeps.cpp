@@ -11,6 +11,7 @@
 #include <mlibc/tcb.hpp>
 #include <poll.h>
 #include <silica/sysdeps_abi.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <string.h>
 #include <sys/select.h>
@@ -50,8 +51,73 @@ pid_t Sysdeps<GetPid>::operator()() {
 	return static_cast<pid_t>(__silica_sys_getpid());
 }
 
+pid_t Sysdeps<GetPpid>::operator()() {
+	return 1;
+}
+
 pid_t Sysdeps<GetTid>::operator()() {
 	return static_cast<pid_t>(__silica_sys_gettid());
+}
+
+/* Silica has zero ambient Unix root/UID authority; expose a constant unprivileged ID. */
+uid_t Sysdeps<GetUid>::operator()() {
+	return 1000;
+}
+
+uid_t Sysdeps<GetEuid>::operator()() {
+	return 1000;
+}
+
+gid_t Sysdeps<GetGid>::operator()() {
+	return 1000;
+}
+
+gid_t Sysdeps<GetEgid>::operator()() {
+	return 1000;
+}
+
+int Sysdeps<GetPriority>::operator()(int which, id_t who, int *value) {
+	(void)which;
+	(void)who;
+	if (!value)
+		return EFAULT;
+	*value = 0;
+	return 0;
+}
+
+int Sysdeps<SetPriority>::operator()(int which, id_t who, int prio) {
+	(void)which;
+	(void)who;
+	(void)prio;
+	return 0;
+}
+
+int Sysdeps<Sigprocmask>::operator()(int how, const sigset_t *__restrict set, sigset_t *__restrict retrieve) {
+#ifdef MLIBC_BUILDING_RTLD
+	static sigset_t current_mask{};
+#else
+	static thread_local sigset_t current_mask{};
+#endif
+	if (retrieve)
+		*retrieve = current_mask;
+	if (!set)
+		return 0;
+	constexpr size_t words = sizeof(current_mask.__sig) / sizeof(current_mask.__sig[0]);
+	switch (how) {
+		case SIG_BLOCK:
+			for (size_t i = 0; i < words; i++)
+				current_mask.__sig[i] |= set->__sig[i];
+			return 0;
+		case SIG_UNBLOCK:
+			for (size_t i = 0; i < words; i++)
+				current_mask.__sig[i] &= ~set->__sig[i];
+			return 0;
+		case SIG_SETMASK:
+			current_mask = *set;
+			return 0;
+		default:
+			return EINVAL;
+	}
 }
 
 pid_t Sysdeps<FutexTid>::operator()() {
@@ -117,6 +183,13 @@ int Sysdeps<Sysconf>::operator()(int num, long *ret) {
 		case _SC_CLK_TCK:
 			*ret = 100;
 			return 0;
+		case _SC_PHYS_PAGES:
+		case _SC_AVPHYS_PAGES: {
+			uint64_t avail = __silica_sys_mem_available();
+			uint64_t pages = avail / 4096;
+			*ret = static_cast<long>(pages > 0 ? pages : 1024);
+			return 0;
+		}
 		default:
 			return EINVAL;
 	}

@@ -13,6 +13,8 @@
 #define CLOCKS_PER_SEC ((clock_t)1000000)
 
 #define TIME_UTC 1
+#define TIME_MONOTONIC 2
+#define TIME_MONOTONIC_RAW 5
 
 /* POSIX extensions. */
 
