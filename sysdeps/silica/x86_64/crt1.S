@@ -1,4 +1,13 @@
 .section .text
+.global _start
+.type _start, @function
+_start:
+	xor %ebp, %ebp
+	and $-16, %rsp
+	lea __silica_crt_enter_mlibc(%rip), %rsi
+	call __silica_rt_start
+	ud2
+
 .global __silica_crt_enter_mlibc
 .type __silica_crt_enter_mlibc, @function
 __silica_crt_enter_mlibc:

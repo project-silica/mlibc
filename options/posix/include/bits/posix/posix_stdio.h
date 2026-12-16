@@ -62,7 +62,7 @@ char *fgetln(FILE *__stream, size_t *__size);
 
 #endif /* !__MLIBC_ABI_ONLY */
 
-#if defined(_GNU_SOURCE)
+#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
 #define RENAME_EXCHANGE (1 << 1)
 
 /* GNU extensions */
@@ -81,11 +81,11 @@ typedef struct _IO_cookie_io_functions_t {
 
 #ifndef __MLIBC_ABI_ONLY
 
-#if defined(_GNU_SOURCE)
+#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
 
 FILE *fopencookie(void *__restrict __cookie, const char *__restrict __mode, cookie_io_functions_t __io_funcs);
 
-#endif /* defined(_GNU_SOURCE) */
+#endif
 
 #endif /* !__MLIBC_ABI_ONLY */
 

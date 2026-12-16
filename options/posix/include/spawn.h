@@ -29,9 +29,9 @@ typedef struct {
 #define POSIX_SPAWN_SETSCHEDULER 32
 #define POSIX_SPAWN_SETSID 128
 
-#if defined(_GNU_SOURCE)
+#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
 #define POSIX_SPAWN_USEVFORK 64
-#endif /* defined(_GNU_SOURCE) */
+#endif
 
 #ifndef __MLIBC_ABI_ONLY
 

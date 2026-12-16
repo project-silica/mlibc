@@ -17,7 +17,7 @@ typedef enum {
   leaf
 } VISIT;
 
-#if defined(_GNU_SOURCE)
+#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
 struct qelem {
 	struct qelem *q_forw;
 	struct qelem *q_back;

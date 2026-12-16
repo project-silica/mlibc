@@ -13,8 +13,8 @@ struct silica_stat_abi {
 	uint64_t id;
 	uint64_t size;
 	uint64_t modified_ns;
-	int32_t is_dir;
-	int32_t is_file;
+	int32_t kind; /* 0=chr, 1=reg, 2=dir, 3=fifo, 4=sock */
+	int32_t readonly;
 };
 
 struct silica_pollfd_abi {
@@ -22,6 +22,9 @@ struct silica_pollfd_abi {
 	int16_t events;
 	int16_t revents;
 };
+
+/* Capability-scoped dynamic library loader (silica.pkg.Loader) */
+int32_t __silica_sys_loader_open(const char *soname, size_t len, int32_t *fd_out);
 
 /* Core process, logging, clocks, entropy */
 void __silica_sys_log(const char *msg, size_t len);
@@ -36,6 +39,8 @@ uint64_t __silica_sys_num_cpus(void);
 uint64_t __silica_sys_mem_available(void);
 
 /* Memory (backed by process Untyped + Frame mapping, W^X enforced) */
+void *__silica_sys_malloc(size_t size);
+void __silica_sys_free(void *ptr);
 int32_t __silica_sys_anon_alloc(size_t size, void **out);
 int32_t __silica_sys_anon_free(void *ptr, size_t size);
 int32_t __silica_sys_vm_map(void *hint, size_t size, int32_t prot, int32_t flags, int32_t fd, int64_t offset, void **out);
@@ -55,6 +60,8 @@ int32_t __silica_sys_thread_spawn(
 _Noreturn void __silica_sys_thread_exit(void);
 int32_t __silica_sys_futex_wait(int32_t *word, int32_t expected, int32_t has_timeout, int64_t secs, int64_t nanos);
 int32_t __silica_sys_futex_wake(int32_t *word, int32_t all);
+int32_t __silica_sys_thread_setname(int32_t tid, const char *name);
+int32_t __silica_sys_thread_getname(int32_t tid, char *buf, size_t len);
 
 /* Capability-scoped filesystem and descriptors */
 int32_t __silica_sys_openat(int32_t dirfd, const char *path, int32_t flags, uint32_t mode, int32_t *fd_out);

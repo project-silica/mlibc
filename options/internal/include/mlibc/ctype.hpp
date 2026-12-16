@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bits/wint_t.h>
 #include <mlibc/locale.hpp>
 
 namespace mlibc {

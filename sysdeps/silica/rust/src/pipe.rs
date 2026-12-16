@@ -1,15 +1,18 @@
-//! In-process capability-scoped byte pipe with futex/poll wakeups.
+//! In-process capability-scoped byte pipe with heap ring buffer, atomic PIPE_BUF, and futex/poll wakeups.
 
 use crate::errno::*;
 use crate::sync::Lock;
 use crate::threads;
+use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 const CAP: usize = 16 * 1024;
+const PIPE_BUF: usize = 4096;
 
 struct Ring {
-    buf: [u8; CAP],
+    buf: Box<[u8]>,
     head: usize,
     len: usize,
     readers: usize,
@@ -52,7 +55,13 @@ impl Drop for WriteEnd {
 
 pub fn pair() -> (ReadEnd, WriteEnd) {
     let p = Arc::new(Pipe {
-        inner: Lock::new(Ring { buf: [0u8; CAP], head: 0, len: 0, readers: 1, writers: 1 }),
+        inner: Lock::new(Ring {
+            buf: vec![0u8; CAP].into_boxed_slice(),
+            head: 0,
+            len: 0,
+            readers: 1,
+            writers: 1,
+        }),
         epoch: AtomicU32::new(0),
     });
     (ReadEnd(Arc::clone(&p)), WriteEnd(p))
@@ -62,7 +71,9 @@ impl Pipe {
     fn wake(&self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         threads::futex_wake(self.epoch.as_ptr() as usize, true);
-        crate::net::wake_pollers();
+        if crate::net::has_pollers() {
+            crate::net::wake_pollers();
+        }
     }
 
     pub fn poll_read(&self) -> (bool, bool) {
@@ -111,6 +122,7 @@ impl Pipe {
         if data.is_empty() {
             return Ok(0);
         }
+        let atomic_need = if data.len() <= PIPE_BUF { data.len() } else { 1 };
         loop {
             let epoch = self.epoch.load(Ordering::Acquire);
             {
@@ -119,7 +131,7 @@ impl Pipe {
                     return Err(EPIPE);
                 }
                 let room = CAP - r.len;
-                if room > 0 {
+                if room >= atomic_need {
                     let n = room.min(data.len());
                     let tail = (r.head + r.len) % CAP;
                     let first = n.min(CAP - tail);

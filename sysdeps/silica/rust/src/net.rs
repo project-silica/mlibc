@@ -121,6 +121,11 @@ static TCP: Lock<Option<Tcp>> = Lock::new(None);
 static LISTENER: Lock<Option<(u32, u16)>> = Lock::new(None);
 static LISTENING: AtomicBool = AtomicBool::new(false);
 static EPOCH: AtomicU32 = AtomicU32::new(0);
+static POLLERS_WAITING: AtomicU32 = AtomicU32::new(0);
+
+pub fn has_pollers() -> bool {
+    POLLERS_WAITING.load(Ordering::Acquire) > 0
+}
 static POLLER: AtomicBool = AtomicBool::new(false);
 static DNS_INFLIGHT: AtomicU32 = AtomicU32::new(0);
 
@@ -666,15 +671,14 @@ fn check_poll_fd(fd: i32, events: i16) -> i16 {
                 }
                 rev
             }
-            State::Listening { .. } => {
-                if events & POLLIN != 0 { POLLIN } else { 0 }
-            }
+            State::Listening { .. } => 0,
             State::Done => POLLHUP,
             State::New { .. } => 0,
         },
         Obj::File { .. } | Obj::Dir { .. } | Obj::Names { .. } => events & (POLLIN | POLLOUT),
+        Obj::LoaderFrame { .. } => events & POLLIN,
         Obj::Log => events & POLLOUT,
-        Obj::Empty => events & POLLIN,
+        Obj::Empty => 0,
     }
 }
 
@@ -701,12 +705,14 @@ pub fn poll(fds: &mut [PollFd], timeout_ns: i64) -> Result<i32, i32> {
         if end > 1 && threads::now() >= end {
             return Ok(0);
         }
+        POLLERS_WAITING.fetch_add(1, Ordering::AcqRel);
         if TCP.lock().is_some() {
             block(epoch, if end > 1 { end } else { 0 });
         } else {
             let left = if end > 1 { Some(end.saturating_sub(threads::now()).max(1)) } else { None };
             let _ = threads::futex_wait(EPOCH.as_ptr() as usize, epoch, left);
         }
+        POLLERS_WAITING.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

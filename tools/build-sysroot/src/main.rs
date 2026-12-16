@@ -6,34 +6,56 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-struct Subproject {
-    name: &'static str,
-    url: &'static str,
-    rev: &'static str,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arch {
+    X86_64,
+    Aarch64,
 }
 
-const SUBPROJECTS: &[Subproject] = &[
-    Subproject {
-        name: "frigg",
-        url: "https://github.com/managarm/frigg.git",
-        rev: "b0dbea66bc19f7c5546f0039a3be842feb02678c",
-    },
-    Subproject {
-        name: "freestnd-c-hdrs",
-        url: "https://github.com/osdev0/freestnd-c-hdrs.git",
-        rev: "d33711241b46ecb8f2ad33927fcefdcb3ac0162e",
-    },
-    Subproject {
-        name: "freestnd-cxx-hdrs",
-        url: "https://github.com/osdev0/freestnd-cxx-hdrs.git",
-        rev: "a6b351e0ab3e74e5789b01fa1447e4cd62373da7",
-    },
-    Subproject {
-        name: "libsmarter",
-        url: "https://github.com/managarm/libsmarter.git",
-        rev: "f7d061bc37d485418344452c7ceb28d5df3ba85d",
-    },
-];
+impl Arch {
+    fn from_str(s: &str) -> Self {
+        match s {
+            "x86_64" => Self::X86_64,
+            "aarch64" => Self::Aarch64,
+            other => panic!("unsupported --arch '{other}' (expected x86_64 or aarch64)"),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+
+    fn triple(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64-unknown-silica",
+            Self::Aarch64 => "aarch64-unknown-silica",
+        }
+    }
+
+    fn march_flag(self) -> &'static str {
+        match self {
+            Self::X86_64 => "-march=x86-64-v3",
+            Self::Aarch64 => "-march=armv8-a",
+        }
+    }
+
+    fn user_target_json(self) -> &'static str {
+        match self {
+            Self::X86_64 => "targets/x86_64-silica-user.json",
+            Self::Aarch64 => "targets/aarch64-silica-user.json",
+        }
+    }
+
+    fn user_target_dir(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64-silica-user",
+            Self::Aarch64 => "aarch64-silica-user",
+        }
+    }
+}
 
 fn run(cmd: &mut Command, label: &str) {
     let status = cmd.status().unwrap_or_else(|e| panic!("{label}: failed to spawn: {e}"));
@@ -50,25 +72,6 @@ fn run_capture(cmd: &mut Command, label: &str) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-fn ensure_subprojects(sub_dir: &Path) {
-    fs::create_dir_all(sub_dir).unwrap();
-    for sp in SUBPROJECTS {
-        let dest = sub_dir.join(sp.name);
-        if dest.join(".git").exists() {
-            let head = run_capture(Command::new("git").args(["-C", dest.to_str().unwrap(), "rev-parse", "HEAD"]), sp.name);
-            if head == sp.rev {
-                continue;
-            }
-        }
-        if dest.exists() {
-            fs::remove_dir_all(&dest).unwrap();
-        }
-        eprintln!("[build-sysroot] fetching {} @ {}", sp.name, &sp.rev[..12]);
-        run(Command::new("git").args(["clone", "--quiet", sp.url, dest.to_str().unwrap()]), sp.name);
-        run(Command::new("git").args(["-C", dest.to_str().unwrap(), "checkout", "--quiet", sp.rev]), sp.name);
-    }
-}
-
 fn copy_tree_headers(src: &Path, dst: &Path) {
     if !src.exists() {
         return;
@@ -82,19 +85,63 @@ fn copy_tree_headers(src: &Path, dst: &Path) {
         if meta.is_dir() {
             copy_tree_headers(&path, &target);
         } else if path.extension().is_some_and(|e| e == "h") {
-            fs::copy(&path, &target).unwrap();
+            let needs_copy = match (fs::read(&path), fs::read(&target)) {
+                (Ok(a), Ok(b)) => a != b,
+                _ => true,
+            };
+            if needs_copy {
+                fs::copy(&path, &target).unwrap();
+            }
         }
     }
 }
 
-fn write_configs(gen_dir: &Path, sysroot_inc: &Path) {
-    fs::create_dir_all(gen_dir).unwrap();
+fn write_if_changed(path: &Path, content: &str) {
+    if fs::read_to_string(path).ok().as_deref() != Some(content) {
+        fs::write(path, content).unwrap();
+    }
+}
+
+/// Check whether `obj` is up-to-date against its `.d` depfile (all included headers + source).
+fn depfile_is_fresh(obj: &Path, dep: &Path, src: &Path) -> bool {
+    let Ok(obj_mtime) = fs::metadata(obj).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let Ok(src_mtime) = fs::metadata(src).and_then(|m| m.modified()) else {
+        return false;
+    };
+    if src_mtime > obj_mtime {
+        return false;
+    }
+    let Ok(dep_text) = fs::read_to_string(dep) else {
+        return false;
+    };
+    let joined = dep_text.replace("\\\n", " ");
+    let Some((_, rhs)) = joined.split_once(':') else {
+        return false;
+    };
+    for tok in rhs.split_whitespace() {
+        let p = Path::new(tok);
+        let Ok(mt) = fs::metadata(p).and_then(|m| m.modified()) else {
+            return false;
+        };
+        if mt > obj_mtime {
+            return false;
+        }
+    }
+    true
+}
+
+fn write_configs(gen_static: &Path, gen_dynamic: &Path, sysroot_inc: &Path) {
+    fs::create_dir_all(gen_static).unwrap();
+    fs::create_dir_all(gen_dynamic).unwrap();
     fs::create_dir_all(sysroot_inc).unwrap();
 
-    let internal_cfg = r#"#pragma once
+    // Zero ambient library paths: Silica resolves shared objects strictly via silica.pkg.Loader.
+    let internal_static = r#"#pragma once
 #define MLIBC_SYSTEM_NAME "silica"
-#define MLIBC_DEFAULT_LIBRARY_PATHS "/lib"
-#define MLIBC_NUM_DEFAULT_LIBRARY_PATHS 1
+#define MLIBC_DEFAULT_LIBRARY_PATHS ""
+#define MLIBC_NUM_DEFAULT_LIBRARY_PATHS 0
 #define MLIBC_MAP_DSO_SEGMENTS 0
 #define MLIBC_MMAP_ALLOCATE_DSO 0
 #define MLIBC_MAP_FILE_WINDOWS 0
@@ -102,7 +149,18 @@ fn write_configs(gen_dir: &Path, sysroot_inc: &Path) {
 #define MLIBC_DEBUG_ALLOCATOR 0
 #define MLIBC_IFUNCS_SUPPORTED 0
 "#;
-    fs::write(gen_dir.join("internal-config.h"), internal_cfg).unwrap();
+    let internal_dynamic = r#"#pragma once
+#define MLIBC_SYSTEM_NAME "silica"
+#define MLIBC_DEFAULT_LIBRARY_PATHS ""
+#define MLIBC_NUM_DEFAULT_LIBRARY_PATHS 0
+#define MLIBC_MAP_DSO_SEGMENTS 0
+#define MLIBC_MMAP_ALLOCATE_DSO 0
+#define MLIBC_MAP_FILE_WINDOWS 0
+#define MLIBC_DEBUG_ALLOCATOR 0
+#define MLIBC_IFUNCS_SUPPORTED 0
+"#;
+    write_if_changed(&gen_static.join("internal-config.h"), internal_static);
+    write_if_changed(&gen_dynamic.join("internal-config.h"), internal_dynamic);
 
     let template = fs::read_to_string("mlibc-config.h.in").expect("read mlibc-config.h.in");
     let replacements = [
@@ -123,41 +181,37 @@ fn write_configs(gen_dir: &Path, sysroot_inc: &Path) {
     for (k, v) in replacements {
         cfg = cfg.replace(k, v);
     }
-    fs::write(gen_dir.join("mlibc-config.h"), &cfg).unwrap();
-    fs::write(sysroot_inc.join("mlibc-config.h"), &cfg).unwrap();
+    write_if_changed(&gen_static.join("mlibc-config.h"), &cfg);
+    write_if_changed(&gen_dynamic.join("mlibc-config.h"), &cfg);
+    write_if_changed(&sysroot_inc.join("mlibc-config.h"), &cfg);
 }
 
 fn install_headers(mlibc_root: &Path, sysroot_inc: &Path) {
-    // Install internal public headers (`stdint.h` and `bits/*`).
     fs::create_dir_all(sysroot_inc.join("bits")).unwrap();
     fs::copy(mlibc_root.join("options/internal/include/stdint.h"), sysroot_inc.join("stdint.h")).unwrap();
     copy_tree_headers(&mlibc_root.join("options/internal/include/bits"), &sysroot_inc.join("bits"));
 
-    // ANSI, POSIX, ELF, LSB headers.
     copy_tree_headers(&mlibc_root.join("options/ansi/include"), sysroot_inc);
     copy_tree_headers(&mlibc_root.join("options/posix/include"), sysroot_inc);
     copy_tree_headers(&mlibc_root.join("options/elf/include"), sysroot_inc);
     copy_tree_headers(&mlibc_root.join("options/lsb/include"), sysroot_inc);
-
-    // Silica abi-bits headers (following symlinks via fs::copy).
     copy_tree_headers(&mlibc_root.join("sysdeps/silica/include/abi-bits"), &sysroot_inc.join("abi-bits"));
 
-    // Expose sys/ioctl.h for FIONBIO (strictly socket-only in silica-sysdeps) and sys/random.h for getentropy/getrandom.
+    // Native Silica sys/ headers (zero host/glibc copies).
     fs::create_dir_all(sysroot_inc.join("sys")).unwrap();
-    fs::copy(mlibc_root.join("options/glibc/include/sys/ioctl.h"), sysroot_inc.join("sys/ioctl.h")).unwrap();
+    fs::copy(mlibc_root.join("sysdeps/silica/include/sys/ioctl.h"), sysroot_inc.join("sys/ioctl.h")).unwrap();
     fs::copy(mlibc_root.join("sysdeps/silica/include/sys/random.h"), sysroot_inc.join("sys/random.h")).unwrap();
 }
 
-fn build_rust_sysdeps(mlibc_root: &Path, ws_root: &Path, build_dir: &Path) -> PathBuf {
+fn build_rust_sysdeps(arch: Arch, mlibc_root: &Path, ws_root: &Path, build_dir: &Path, llvm_bin: &Path) -> PathBuf {
     let rust_dir = mlibc_root.join("sysdeps/silica/rust");
     let system_dir = ws_root.join("system");
     let idl_dir = ws_root.join("idl");
     let kernel_dir = ws_root.join("kernel");
-    let target_spec = kernel_dir.join("targets/x86_64-silica-user.json");
+    let target_spec = kernel_dir.join(arch.user_target_json());
     let cargo_target = build_dir.join("rust-target");
     fs::create_dir_all(&cargo_target).unwrap();
 
-    // Read toolchain channel from system/rust-toolchain.toml
     let tc_toml = fs::read_to_string(system_dir.join("rust-toolchain.toml")).unwrap();
     let channel = tc_toml
         .lines()
@@ -165,7 +219,6 @@ fn build_rust_sysdeps(mlibc_root: &Path, ws_root: &Path, build_dir: &Path) -> Pa
         .map(|s| s.trim_matches('"').to_string())
         .unwrap_or_else(|| "nightly-2026-11-11".to_string());
 
-    // Locate the pinned Silica nightly sysroot & rust-lld/rust-objcopy.
     let rustc_sysroot = run_capture(
         Command::new("rustc")
             .arg(format!("+{channel}"))
@@ -174,22 +227,7 @@ fn build_rust_sysdeps(mlibc_root: &Path, ws_root: &Path, build_dir: &Path) -> Pa
             .current_dir(&system_dir),
         "rustc --print sysroot",
     );
-    let rustc_vv = run_capture(
-        Command::new("rustc")
-            .arg(format!("+{channel}"))
-            .arg("-vV")
-            .env_remove("RUSTUP_TOOLCHAIN")
-            .current_dir(&system_dir),
-        "rustc -vV",
-    );
-    let host_triple = rustc_vv
-        .lines()
-        .find_map(|l| l.strip_prefix("host: "))
-        .expect("host triple")
-        .to_string();
-    let rust_bin = PathBuf::from(&rustc_sysroot).join("lib/rustlib").join(&host_triple).join("bin");
 
-    // Generate a Cargo patch config pointing project-silica git URLs to local workshop checkouts.
     let patch_file = build_dir.join("cargo-patch.toml");
     let patch_toml = format!(
         r#"[patch."https://github.com/project-silica/idl"]
@@ -212,9 +250,8 @@ silica-inet = {{ path = "{system}/inet" }}
         kernel = kernel_dir.display(),
         system = system_dir.display(),
     );
-    fs::write(&patch_file, patch_toml).unwrap();
+    write_if_changed(&patch_file, &patch_toml);
 
-    // Merge sysroot vendor + system vendor for offline builds.
     let sysroot_vendor = PathBuf::from(&rustc_sysroot).join("lib/rustlib/src/rust/library/vendor");
     let merged_vendor = build_dir.join("merged-vendor");
     if merged_vendor.exists() {
@@ -235,7 +272,7 @@ silica-inet = {{ path = "{system}/inet" }}
         }
     }
 
-    eprintln!("[build-sysroot] compiling silica-sysdeps (Rust no_std, +{channel})");
+    eprintln!("[build-sysroot] compiling silica-sysdeps ({}, PIC, +{channel})", arch.name());
 
     run(
         Command::new("cargo")
@@ -260,55 +297,52 @@ silica-inet = {{ path = "{system}/inet" }}
                 &format!("source.vendored-sources.directory=\"{}\"", merged_vendor.display()),
             ])
             .env("CARGO_TARGET_DIR", &cargo_target)
+            .env("RUSTFLAGS", "-C relocation-model=pic")
             .env_remove("RUSTC_WRAPPER"),
         "cargo build silica-sysdeps",
     );
 
-    let archive = cargo_target.join("x86_64-silica-user/release/libsilica_sysdeps.a");
+    let archive = cargo_target.join(arch.user_target_dir()).join("release/libsilica_sysdeps.a");
     let whole_o = build_dir.join("silica_sysdeps_whole.o");
     let localized_o = build_dir.join("libsilica_sysdeps.o");
 
     run(
-        Command::new(rust_bin.join("rust-lld")).args([
-            "-flavor",
-            "gnu",
+        Command::new(llvm_bin.join("ld.lld")).args([
             "-r",
+            "--unique",
             "--whole-archive",
             archive.to_str().unwrap(),
             "-o",
             whole_o.to_str().unwrap(),
         ]),
-        "rust-lld -r silica-sysdeps",
+        "ld.lld -r silica-sysdeps",
     );
 
-    let ld_lib = match env::var("LD_LIBRARY_PATH") {
-        Ok(v) if !v.is_empty() => format!("{rustc_sysroot}/lib:{v}"),
-        _ => format!("{rustc_sysroot}/lib"),
-    };
     run(
-        Command::new(rust_bin.join("rust-objcopy"))
-            .args([
-                "-w",
-                "--keep-global-symbol=__silica_sys_*",
-                "--keep-global-symbol=_start",
-                whole_o.to_str().unwrap(),
-                localized_o.to_str().unwrap(),
-            ])
-            .env("LD_LIBRARY_PATH", ld_lib),
-        "rust-objcopy localize silica-sysdeps",
+        Command::new(llvm_bin.join("llvm-objcopy")).args([
+            "-w",
+            "--remove-section=.text._start",
+            "--strip-symbol=silica_main",
+            "--keep-global-symbol=__silica_sys_*",
+            "--keep-global-symbol=__silica_rt_start",
+            "--keep-global-symbol=__silica_rtld_bootstrap",
+            whole_o.to_str().unwrap(),
+            localized_o.to_str().unwrap(),
+        ]),
+        "llvm-objcopy localize silica-sysdeps",
     );
 
     localized_o
 }
 
-fn collect_meson_sources(mlibc_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+fn collect_sources(arch: Arch, mlibc_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+    let a = arch.name();
     let mut rtld_only = vec![
         PathBuf::from("options/rtld/generic/main.cpp"),
         PathBuf::from("options/rtld/generic/linker.cpp"),
-        PathBuf::from("options/rtld/x86_64/runtime.S"),
+        PathBuf::from(format!("options/rtld/{a}/runtime.S")),
     ];
     let mut libc_cpp_and_s = vec![
-        // internal_sources
         PathBuf::from("options/internal/generic/allocator.cpp"),
         PathBuf::from("options/internal/generic/c-locale-defaults.cpp"),
         PathBuf::from("options/internal/generic/charcode.cpp"),
@@ -334,26 +368,26 @@ fn collect_meson_sources(mlibc_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<
         PathBuf::from("options/internal/gcc/stack_protector.cpp"),
         PathBuf::from("options/internal/gcc/guard-abi.cpp"),
         PathBuf::from("options/internal/gcc-extra/cxxabi.cpp"),
-        PathBuf::from("options/internal/x86_64/assembly-asserts.cpp"),
-        PathBuf::from("options/internal/x86_64/setjmp.S"),
-        PathBuf::from("options/internal/x86_64/fenv.S"),
-        // elf + lsb
+        PathBuf::from(format!("options/internal/{a}/setjmp.S")),
+        PathBuf::from(format!("options/internal/{a}/fenv.S")),
         PathBuf::from("options/elf/generic/startup.cpp"),
         PathBuf::from("options/elf/generic/phdr.cpp"),
         PathBuf::from("options/lsb/generic/auxv.cpp"),
         PathBuf::from("options/lsb/generic/dso_exit.cpp"),
         PathBuf::from("options/lsb/generic/tls.cpp"),
-        // ansi x86_64
-        PathBuf::from("options/ansi/x86_64/strcmp.cpp"),
-        // sysdeps/silica
         PathBuf::from("sysdeps/silica/generic/entry.cpp"),
         PathBuf::from("sysdeps/silica/generic/sysdeps.cpp"),
         PathBuf::from("sysdeps/silica/generic/thread.cpp"),
+        PathBuf::from(format!("sysdeps/silica/{a}/thread.S")),
     ];
+    if arch == Arch::X86_64 {
+        libc_cpp_and_s.push(PathBuf::from("options/internal/x86_64/assembly-asserts.cpp"));
+        libc_cpp_and_s.push(PathBuf::from("options/ansi/x86_64/strcmp.cpp"));
+    } else if mlibc_root.join(format!("options/internal/{a}/assembly-asserts.cpp")).exists() {
+        libc_cpp_and_s.push(PathBuf::from(format!("options/internal/{a}/assembly-asserts.cpp")));
+    }
 
     let mut c_sources = Vec::new();
-
-    // ANSI generic C & C++ sources
     for entry in fs::read_dir(mlibc_root.join("options/ansi/generic")).unwrap() {
         let p = entry.unwrap().path();
         if p.is_file() {
@@ -377,7 +411,6 @@ fn collect_meson_sources(mlibc_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<
             c_sources.push(p.strip_prefix(mlibc_root).unwrap().to_path_buf());
         }
     }
-    // POSIX generic C++ & regex C sources
     for entry in fs::read_dir(mlibc_root.join("options/posix/generic")).unwrap() {
         let p = entry.unwrap().path();
         if p.extension().is_some_and(|e| e == "cpp") {
@@ -391,7 +424,6 @@ fn collect_meson_sources(mlibc_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<
         }
     }
 
-    // Deduplicate & sort deterministically
     let dedup = |v: Vec<PathBuf>| -> Vec<PathBuf> {
         let set: BTreeSet<PathBuf> = v.into_iter().collect();
         set.into_iter().collect()
@@ -406,108 +438,194 @@ fn collect_meson_sources(mlibc_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<
 struct CompileJob {
     src: PathBuf,
     obj: PathBuf,
+    dep: PathBuf,
     is_cpp: bool,
     is_rtld: bool,
+    static_mode: bool,
     extra_c_flags: bool,
 }
 
-fn build_cxx_runtimes(out_sysroot: &Path, build_dir: &Path) {
-    let llvm_dir = build_dir.join("llvm-project");
-    if !llvm_dir.join(".git").exists() {
-        eprintln!("[build-sysroot] sparse-cloning llvm-project @ llvmorg-23.1.5");
-        run(
-            Command::new("git").args([
-                "clone",
-                "--depth",
-                "1",
-                "--filter=blob:none",
-                "--sparse",
-                "--branch",
-                "llvmorg-23.1.5",
-                "https://github.com/llvm/llvm-project.git",
-                llvm_dir.to_str().unwrap(),
-            ]),
-            "clone llvm-project",
-        );
-        run(
-            Command::new("git").args([
-                "-C",
-                llvm_dir.to_str().unwrap(),
-                "sparse-checkout",
-                "set",
-                "cmake",
-                "runtimes",
-                "libunwind",
-                "libcxxabi",
-                "libcxx",
-                "libc",
-                "llvm/cmake",
-                "third-party/unittest",
-            ]),
-            "llvm sparse-checkout",
-        );
-    }
+fn compile_jobs(
+    arch: Arch,
+    llvm_bin: &Path,
+    jobs: Vec<CompileJob>,
+    include_dirs_static: &[PathBuf],
+    include_dirs_dynamic: &[PathBuf],
+) {
+    let queue = Arc::new(Mutex::new(jobs));
+    let failed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let incs_static = Arc::new(include_dirs_static.to_vec());
+    let incs_dynamic = Arc::new(include_dirs_dynamic.to_vec());
+    let llvm_bin = Arc::new(llvm_bin.to_path_buf());
+    let nthreads = thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
 
-    // Wire __silica__ to POSIX uselocale/newlocale support in libc++ locale_base_api.h.
-    let locale_hdr = llvm_dir.join("libcxx/include/__locale_dir/locale_base_api.h");
-    let text = fs::read_to_string(&locale_hdr).expect("read locale_base_api.h");
-    if !text.contains("defined(__silica__)") {
-        let patched = text.replace(
-            "#  elif defined(__Fuchsia__)",
-            "#  elif defined(__Fuchsia__) || defined(__silica__)",
-        );
-        fs::write(&locale_hdr, patched).expect("patch locale_base_api.h");
+    let mut handles = Vec::new();
+    for _ in 0..nthreads {
+        let q = Arc::clone(&queue);
+        let f = Arc::clone(&failed);
+        let is_s = Arc::clone(&incs_static);
+        let is_d = Arc::clone(&incs_dynamic);
+        let lbin = Arc::clone(&llvm_bin);
+        handles.push(thread::spawn(move || loop {
+            let job = {
+                let mut guard = q.lock().unwrap();
+                guard.pop()
+            };
+            let Some(job) = job else { break };
+            if !f.lock().unwrap().is_empty() {
+                break;
+            }
+            if depfile_is_fresh(&job.obj, &job.dep, &job.src) {
+                continue;
+            }
+            let compiler = if job.is_cpp { lbin.join("clang++") } else { lbin.join("clang") };
+            let mut cmd = Command::new(compiler);
+            cmd.args([
+                &format!("--target={}", arch.triple()),
+                arch.march_flag(),
+                "-O2",
+                "-fPIC",
+                "-ffreestanding",
+                "-nostdinc",
+                "-fno-builtin",
+                "-fno-stack-protector",
+                "-fno-omit-frame-pointer",
+                "-D__MLIBC_BUILDING_MLIBC=1",
+                "-Wno-unused-function",
+                "-Wno-unknown-pragmas",
+                "-MD",
+                "-MF",
+                job.dep.to_str().unwrap(),
+            ]);
+            if arch == Arch::X86_64 {
+                cmd.arg("-DMLIBC_ARCH_HAS_STRCMP=1");
+            }
+            if job.static_mode {
+                cmd.arg("-DMLIBC_STATIC_BUILD=1");
+            }
+            if job.is_cpp {
+                cmd.args([
+                    "-std=gnu++23",
+                    "-nostdinc++",
+                    "-fno-rtti",
+                    "-fno-exceptions",
+                    "-fno-sanitize=function",
+                    "-Wno-vla-cxx-extension",
+                    "-Wno-extern-c-compat",
+                ]);
+            } else if job.src.extension().is_some_and(|e| e == "c") {
+                cmd.args(["-std=gnu11"]);
+                if job.extra_c_flags {
+                    cmd.args([
+                        "-Wno-unused-parameter",
+                        "-Wno-unused-but-set-variable",
+                        "-Wno-implicit",
+                        "-Wno-parentheses",
+                        "-Wno-sign-compare",
+                        "-Wno-attributes",
+                        "-Wno-implicit-fallthrough",
+                        "-Wno-unused-variable",
+                    ]);
+                }
+            }
+            if job.is_rtld {
+                cmd.args(["-DMLIBC_BUILDING_RTLD=1", "-fvisibility=hidden", "-fvisibility-inlines-hidden"]);
+            } else {
+                cmd.arg("-DFRG_HAVE_LIBC=1");
+            }
+            let incs = if job.static_mode { &is_s } else { &is_d };
+            for inc in incs.iter() {
+                cmd.arg("-isystem");
+                cmd.arg(inc);
+            }
+            cmd.args(["-c", job.src.to_str().unwrap(), "-o", job.obj.to_str().unwrap()]);
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let out = cmd.output().expect("spawn silica clang");
+            if !out.status.success() {
+                let msg = format!(
+                    "FAILED {}:\n{}",
+                    job.src.display(),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                f.lock().unwrap().push(msg);
+                break;
+            }
+        }));
     }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let errs = failed.lock().unwrap();
+    if !errs.is_empty() {
+        for e in errs.iter() {
+            eprintln!("{e}");
+        }
+        std::process::exit(1);
+    }
+}
 
-    let clang_res = run_capture(Command::new("clang").arg("-print-resource-dir"), "clang -print-resource-dir");
-    let r_build = build_dir.join("runtimes-build");
-    let cflags = format!(
-        "--target=x86_64-unknown-none-elf -march=x86-64-v3 -O2 -fno-pic -fno-stack-protector -ftls-model=local-exec -D__silica__=1 -D_GNU_SOURCE=1 -nostdinc -isystem {}/include -isystem {clang_res}/include",
-        out_sysroot.display()
+fn build_cxx_runtimes(arch: Arch, ws_root: &Path, llvm_bin: &Path, out_sysroot: &Path, build_dir: &Path) {
+    let llvm_src = ws_root.join("llvm-project");
+    assert!(
+        llvm_src.join("runtimes/CMakeLists.txt").exists(),
+        "missing local project-silica/llvm-project checkout at {}",
+        llvm_src.display()
     );
-    let cxxflags = format!("{cflags} -nostdinc++ -D_LIBCPP_PROVIDES_DEFAULT_RUNE_TABLE=1 -D_LIBCPP_USING_GETENTROPY=1");
+    let r_build = build_dir.join("runtimes-build");
+    let cmake_mod = llvm_src.join("silica/cmake");
+    let flags = format!("{} -O2 -fPIC", arch.march_flag());
     let jobs = thread::available_parallelism().map(|n| n.get()).unwrap_or(8).to_string();
 
-    eprintln!("[build-sysroot] building libunwind, libc++abi, and libc++");
+    eprintln!("[build-sysroot] building libunwind, libc++abi, and libc++ natively for {}", arch.triple());
     run(
         Command::new("cmake").args([
             "-G",
             "Ninja",
             "-S",
-            llvm_dir.join("runtimes").to_str().unwrap(),
+            llvm_src.join("runtimes").to_str().unwrap(),
             "-B",
             r_build.to_str().unwrap(),
-            "-DCMAKE_SYSTEM_NAME=Generic",
-            "-DCMAKE_SYSTEM_PROCESSOR=x86_64",
-            "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
+            &format!("-DCMAKE_MODULE_PATH={}", cmake_mod.display()),
+            "-DCMAKE_SYSTEM_NAME=Silica",
+            &format!("-DCMAKE_SYSTEM_PROCESSOR={}", arch.name()),
+            "-DCMAKE_EXE_LINKER_FLAGS=--unwindlib=none -nostdlib++",
+            "-DLIBUNWIND_HAS_DL_LIB=OFF",
+            "-DLIBUNWIND_HAS_PTHREAD_LIB=OFF",
+            "-DLIBCXXABI_HAS_DL_LIB=OFF",
+            "-DLIBCXXABI_HAS_PTHREAD_LIB=OFF",
+            "-DLIBCXX_HAS_PTHREAD_LIB=OFF",
+            "-DLIBCXX_HAS_RT_LIB=OFF",
+            "-DLIBCXX_HAS_M_LIB=OFF",
+            "-DLIBCXX_HAS_ATOMIC_LIB=OFF",
+            &format!("-DCMAKE_SYSROOT={}", out_sysroot.display()),
             &format!("-DCMAKE_INSTALL_PREFIX={}", out_sysroot.display()),
-            "-DCMAKE_C_COMPILER=clang",
-            "-DCMAKE_CXX_COMPILER=clang++",
-            "-DCMAKE_ASM_COMPILER=clang",
-            "-DCMAKE_C_COMPILER_TARGET=x86_64-unknown-none-elf",
-            "-DCMAKE_CXX_COMPILER_TARGET=x86_64-unknown-none-elf",
-            "-DCMAKE_ASM_COMPILER_TARGET=x86_64-unknown-none-elf",
-            "-DCMAKE_AR=/usr/bin/llvm-ar",
-            "-DCMAKE_RANLIB=/usr/bin/llvm-ranlib",
-            "-DCMAKE_NM=/usr/bin/llvm-nm",
-            &format!("-DCMAKE_C_FLAGS={cflags}"),
-            &format!("-DCMAKE_CXX_FLAGS={cxxflags}"),
-            &format!("-DCMAKE_ASM_FLAGS={cflags}"),
+            &format!("-DCMAKE_C_COMPILER={}", llvm_bin.join("clang").display()),
+            &format!("-DCMAKE_CXX_COMPILER={}", llvm_bin.join("clang++").display()),
+            &format!("-DCMAKE_ASM_COMPILER={}", llvm_bin.join("clang").display()),
+            &format!("-DCMAKE_C_COMPILER_TARGET={}", arch.triple()),
+            &format!("-DCMAKE_CXX_COMPILER_TARGET={}", arch.triple()),
+            &format!("-DCMAKE_ASM_COMPILER_TARGET={}", arch.triple()),
+            &format!("-DCMAKE_AR={}", llvm_bin.join("llvm-ar").display()),
+            &format!("-DCMAKE_RANLIB={}", llvm_bin.join("llvm-ranlib").display()),
+            &format!("-DCMAKE_NM={}", llvm_bin.join("llvm-nm").display()),
+            &format!("-DCMAKE_C_FLAGS={flags}"),
+            &format!("-DCMAKE_CXX_FLAGS={flags}"),
+            &format!("-DCMAKE_ASM_FLAGS={flags}"),
             "-DLLVM_ENABLE_RUNTIMES=libunwind;libcxxabi;libcxx",
             "-DLLVM_INCLUDE_TESTS=OFF",
-            "-DLIBUNWIND_ENABLE_SHARED=OFF",
+            "-DLIBUNWIND_ENABLE_SHARED=ON",
             "-DLIBUNWIND_ENABLE_STATIC=ON",
             "-DLIBUNWIND_USE_COMPILER_RT=ON",
             "-DLIBUNWIND_IS_BAREMETAL=OFF",
             "-DLIBUNWIND_ENABLE_THREADS=ON",
-            "-DLIBCXXABI_ENABLE_SHARED=OFF",
+            "-DLIBCXXABI_ENABLE_SHARED=ON",
             "-DLIBCXXABI_ENABLE_STATIC=ON",
             "-DLIBCXXABI_USE_LLVM_UNWINDER=ON",
             "-DLIBCXXABI_USE_COMPILER_RT=ON",
             "-DLIBCXXABI_ENABLE_THREADS=ON",
             "-DLIBCXXABI_HAS_PTHREAD_API=ON",
             "-DLIBCXXABI_ENABLE_EXCEPTIONS=ON",
-            "-DLIBCXX_ENABLE_SHARED=OFF",
+            "-DLIBCXX_ENABLE_SHARED=ON",
             "-DLIBCXX_ENABLE_STATIC=ON",
             "-DLIBCXX_USE_COMPILER_RT=ON",
             "-DLIBCXX_ENABLE_THREADS=ON",
@@ -543,19 +661,41 @@ fn build_cxx_runtimes(out_sysroot: &Path, build_dir: &Path) {
 }
 
 fn main() {
-    let raw_args: Vec<String> = env::args().collect();
-    let with_cxx = raw_args.iter().any(|a| a == "--with-cxx");
-    let args: Vec<String> = raw_args.into_iter().filter(|a| a != "--with-cxx").collect();
+    let mut with_cxx = true;
+    let mut arch = Arch::X86_64;
+    let mut positional = Vec::new();
+    let mut it = env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--with-cxx" => with_cxx = true,
+            "--no-cxx" => with_cxx = false,
+            "--arch" => {
+                let v = it.next().expect("--arch requires x86_64 or aarch64");
+                arch = Arch::from_str(&v);
+            }
+            _ => positional.push(arg),
+        }
+    }
+
     let mlibc_root = env::current_dir().unwrap();
     let ws_root = mlibc_root.parent().expect("workshop root").to_path_buf();
-    let out_sysroot = args
+    let llvm_bin = env::var("SILICA_LLVM_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| ws_root.join("target/llvm-silica/bin"));
+    assert!(
+        llvm_bin.join("clang").exists(),
+        "missing Silica Clang at {} (build project-silica/llvm-project first)",
+        llvm_bin.display()
+    );
+
+    let out_sysroot = positional
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ws_root.join(format!("target/sysroot-{}", arch.triple())));
+    let build_dir = positional
         .get(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| ws_root.join("target/sysroot-x86_64-silica"));
-    let build_dir = args
-        .get(2)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| ws_root.join("target/mlibc-build"));
+        .unwrap_or_else(|| ws_root.join(format!("target/mlibc-build-{}", arch.name())));
 
     fs::create_dir_all(&build_dir).unwrap();
     let sysroot_inc = out_sysroot.join("include");
@@ -563,205 +703,184 @@ fn main() {
     fs::create_dir_all(&sysroot_inc).unwrap();
     fs::create_dir_all(&sysroot_lib).unwrap();
 
-    let sub_dir = build_dir.join("subprojects");
-    ensure_subprojects(&sub_dir);
+    // Offline vendored subprojects (zero network clones).
+    let sub_dir = mlibc_root.join("third_party");
+    for req in ["frigg", "freestnd-c-hdrs", "freestnd-cxx-hdrs", "libsmarter"] {
+        assert!(sub_dir.join(req).is_dir(), "missing vendored mlibc/third_party/{req}");
+    }
 
-    let gen_dir = build_dir.join("gen");
-    write_configs(&gen_dir, &sysroot_inc);
+    let gen_static = build_dir.join("gen-static");
+    let gen_dynamic = build_dir.join("gen-dynamic");
+    write_configs(&gen_static, &gen_dynamic, &sysroot_inc);
     install_headers(&mlibc_root, &sysroot_inc);
 
-    let silica_sysdeps_o = build_rust_sysdeps(&mlibc_root, &ws_root, &build_dir);
+    let silica_sysdeps_o = build_rust_sysdeps(arch, &mlibc_root, &ws_root, &build_dir, &llvm_bin);
 
-    let clang_res = run_capture(Command::new("clang").arg("-print-resource-dir"), "clang -print-resource-dir");
-    let include_dirs = vec![
-        gen_dir.clone(),
-        mlibc_root.join("sysdeps/silica/include"),
-        mlibc_root.join("sysdeps/generic-helpers/include"),
-        mlibc_root.join("options/internal/include"),
-        mlibc_root.join("options/internal/x86_64-include"),
-        mlibc_root.join("options/rtld/include"),
-        mlibc_root.join("options/rtld/x86_64"),
-        mlibc_root.join("options/ansi/include"),
-        mlibc_root.join("options/posix/include"),
-        mlibc_root.join("options/elf/include"),
-        mlibc_root.join("options/lsb/include"),
-        mlibc_root.join("options/glibc/include"),
-        sub_dir.join("frigg/include"),
-        sub_dir.join("libsmarter/include"),
-        sub_dir.join("freestnd-cxx-hdrs/x86_64/include"),
-        PathBuf::from(clang_res).join("include"),
-        sub_dir.join("freestnd-c-hdrs/x86_64/include"),
-    ];
+    let clang_res = run_capture(Command::new(llvm_bin.join("clang")).arg("-print-resource-dir"), "clang -print-resource-dir");
+    let make_includes = |gen_dir: &Path| -> Vec<PathBuf> {
+        let a = arch.name();
+        vec![
+            gen_dir.to_path_buf(),
+            mlibc_root.join("sysdeps/silica/include"),
+            mlibc_root.join("sysdeps/generic-helpers/include"),
+            mlibc_root.join("options/internal/include"),
+            mlibc_root.join(format!("options/internal/{a}-include")),
+            mlibc_root.join("options/rtld/include"),
+            mlibc_root.join(format!("options/rtld/{a}")),
+            mlibc_root.join("options/ansi/include"),
+            mlibc_root.join("options/posix/include"),
+            mlibc_root.join("options/elf/include"),
+            mlibc_root.join("options/lsb/include"),
+            sub_dir.join("frigg/include"),
+            sub_dir.join("libsmarter/include"),
+            sub_dir.join(format!("freestnd-cxx-hdrs/{a}/include")),
+            PathBuf::from(&clang_res).join("include"),
+            sub_dir.join(format!("freestnd-c-hdrs/{a}/include")),
+        ]
+    };
+    let incs_static = make_includes(&gen_static);
+    let incs_dynamic = make_includes(&gen_dynamic);
 
     let obj_dir = build_dir.join("objs");
     fs::create_dir_all(&obj_dir).unwrap();
 
-    let (rtld_only, libc_cpp_and_s, c_sources) = collect_meson_sources(&mlibc_root);
-    let mut jobs = Vec::new();
-    let make_obj = |prefix: &str, rel: &Path| -> PathBuf {
+    let (rtld_only, libc_cpp_and_s, c_sources) = collect_sources(arch, &mlibc_root);
+    let make_obj = |prefix: &str, rel: &Path| -> (PathBuf, PathBuf) {
         let flat = rel.to_str().unwrap().replace('/', "_");
-        obj_dir.join(format!("{prefix}_{flat}.o"))
+        (obj_dir.join(format!("{prefix}_{flat}.o")), obj_dir.join(format!("{prefix}_{flat}.d")))
     };
 
-    for rel in rtld_only {
+    let mut jobs = Vec::new();
+    let mut static_objs = Vec::new();
+    let mut dynamic_libc_objs = Vec::new();
+    let mut dynamic_rtld_objs = Vec::new();
+
+    // Static rtld objects (for libc.a / Static PIE).
+    for rel in &rtld_only {
         let is_cpp = rel.extension().is_some_and(|e| e == "cpp");
-        jobs.push(CompileJob {
-            obj: make_obj("rtld", &rel),
-            src: mlibc_root.join(&rel),
-            is_cpp,
-            is_rtld: true,
-            extra_c_flags: false,
-        });
+        let (obj, dep) = make_obj("rtld_s", rel);
+        static_objs.push(obj.clone());
+        jobs.push(CompileJob { src: mlibc_root.join(rel), obj, dep, is_cpp, is_rtld: true, static_mode: true, extra_c_flags: false });
     }
-    for rel in libc_cpp_and_s {
+    // Dynamic rtld objects (for ld-silica.so).
+    let mut dyn_rtld_srcs = rtld_only.clone();
+    dyn_rtld_srcs.push(PathBuf::from(format!("sysdeps/silica/{}/rtld_entry.S", arch.name())));
+    dyn_rtld_srcs.push(PathBuf::from("options/internal/gcc/stack_protector.cpp"));
+    dyn_rtld_srcs.push(PathBuf::from("options/internal/gcc/guard-abi.cpp"));
+    dyn_rtld_srcs.push(PathBuf::from("options/internal/generic/allocator.cpp"));
+    dyn_rtld_srcs.push(PathBuf::from("options/internal/generic/debug.cpp"));
+    dyn_rtld_srcs.push(PathBuf::from("options/internal/generic/ensure.cpp"));
+    dyn_rtld_srcs.push(PathBuf::from("options/internal/generic/essential.cpp"));
+    dyn_rtld_srcs.push(PathBuf::from("options/internal/generic/frigg.cpp"));
+    dyn_rtld_srcs.push(PathBuf::from("options/internal/generic/inline-emitter.cpp"));
+    dyn_rtld_srcs.push(PathBuf::from("sysdeps/silica/generic/sysdeps.cpp"));
+    for rel in &dyn_rtld_srcs {
         let is_cpp = rel.extension().is_some_and(|e| e == "cpp");
-        jobs.push(CompileJob {
-            obj: make_obj("libc", &rel),
-            src: mlibc_root.join(&rel),
-            is_cpp,
-            is_rtld: false,
-            extra_c_flags: false,
-        });
+        let (obj, dep) = make_obj("rtld_d", rel);
+        dynamic_rtld_objs.push(obj.clone());
+        jobs.push(CompileJob { src: mlibc_root.join(rel), obj, dep, is_cpp, is_rtld: true, static_mode: false, extra_c_flags: false });
     }
-    for rel in c_sources {
-        jobs.push(CompileJob {
-            obj: make_obj("c", &rel),
-            src: mlibc_root.join(&rel),
-            is_cpp: false,
-            is_rtld: false,
-            extra_c_flags: true,
-        });
+    // Core libc C++/ASM objects (compiled once for static libc.a, once for dynamic libc.so).
+    for rel in &libc_cpp_and_s {
+        let is_cpp = rel.extension().is_some_and(|e| e == "cpp");
+        let (obj_s, dep_s) = make_obj("libc_s", rel);
+        static_objs.push(obj_s.clone());
+        jobs.push(CompileJob { src: mlibc_root.join(rel), obj: obj_s, dep: dep_s, is_cpp, is_rtld: false, static_mode: true, extra_c_flags: false });
+
+        let (obj_d, dep_d) = make_obj("libc_d", rel);
+        dynamic_libc_objs.push(obj_d.clone());
+        jobs.push(CompileJob { src: mlibc_root.join(rel), obj: obj_d, dep: dep_d, is_cpp, is_rtld: false, static_mode: false, extra_c_flags: false });
+    }
+    // Core libc C objects (shared between static & dynamic since compiled -fPIC without static-only headers).
+    for rel in &c_sources {
+        let (obj, dep) = make_obj("c", rel);
+        static_objs.push(obj.clone());
+        dynamic_libc_objs.push(obj.clone());
+        jobs.push(CompileJob { src: mlibc_root.join(rel), obj, dep, is_cpp: false, is_rtld: false, static_mode: false, extra_c_flags: true });
     }
 
-    eprintln!("[build-sysroot] compiling {} mlibc translation units", jobs.len());
+    eprintln!("[build-sysroot] compiling {} mlibc translation units ({})", jobs.len(), arch.triple());
+    compile_jobs(arch, &llvm_bin, jobs, &incs_static, &incs_dynamic);
 
-    let all_objs: Vec<PathBuf> = jobs.iter().map(|j| j.obj.clone()).collect();
-    let queue = Arc::new(Mutex::new(jobs));
-    let failed = Arc::new(Mutex::new(Vec::<String>::new()));
-    let includes = Arc::new(include_dirs);
-    let nthreads = thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
-
-    let mut handles = Vec::new();
-    for _ in 0..nthreads {
-        let q = Arc::clone(&queue);
-        let f = Arc::clone(&failed);
-        let incs = Arc::clone(&includes);
-        handles.push(thread::spawn(move || loop {
-            let job = {
-                let mut guard = q.lock().unwrap();
-                guard.pop()
-            };
-            let Some(job) = job else { break };
-            if !f.lock().unwrap().is_empty() {
-                break;
-            }
-            // Skip if object is newer than source (incremental rebuild).
-            if let (Ok(om), Ok(sm)) = (fs::metadata(&job.obj), fs::metadata(&job.src)) {
-                if let (Ok(ot), Ok(st)) = (om.modified(), sm.modified()) {
-                    if ot >= st {
-                        continue;
-                    }
-                }
-            }
-            let compiler = if job.is_cpp { "clang++" } else { "clang" };
-            let mut cmd = Command::new(compiler);
-            cmd.args([
-                "--target=x86_64-unknown-none-elf",
-                "-march=x86-64-v3",
-                "-O2",
-                "-ffreestanding",
-                "-nostdinc",
-                "-fno-builtin",
-                "-fno-stack-protector",
-                "-fno-pic",
-                "-ftls-model=local-exec",
-                "-fno-omit-frame-pointer",
-                "-D__silica__=1",
-                "-D_GNU_SOURCE=1",
-                "-DMLIBC_STATIC_BUILD=1",
-                "-D__MLIBC_BUILDING_MLIBC=1",
-                "-DMLIBC_ARCH_HAS_STRCMP=1",
-                "-Wno-unused-function",
-                "-Wno-unknown-pragmas",
-            ]);
-            if job.is_cpp {
-                cmd.args([
-                    "-std=gnu++23",
-                    "-nostdinc++",
-                    "-fno-rtti",
-                    "-fno-exceptions",
-                    "-fno-sanitize=function",
-                    "-Wno-vla-cxx-extension",
-                    "-Wno-extern-c-compat",
-                ]);
-            } else if job.src.extension().is_some_and(|e| e == "c") {
-                cmd.args(["-std=gnu11"]);
-                if job.extra_c_flags {
-                    cmd.args([
-                        "-Wno-unused-parameter",
-                        "-Wno-unused-but-set-variable",
-                        "-Wno-implicit",
-                        "-Wno-parentheses",
-                        "-Wno-sign-compare",
-                        "-Wno-attributes",
-                        "-Wno-implicit-fallthrough",
-                        "-Wno-unused-variable",
-                    ]);
-                }
-            }
-            if job.is_rtld {
-                cmd.args(["-DMLIBC_BUILDING_RTLD=1", "-fvisibility=hidden", "-fvisibility-inlines-hidden"]);
-            } else {
-                cmd.arg("-DFRG_HAVE_LIBC=1");
-            }
-            for inc in incs.iter() {
-                cmd.arg("-isystem");
-                cmd.arg(inc);
-            }
-            cmd.args(["-c", job.src.to_str().unwrap(), "-o", job.obj.to_str().unwrap()]);
-            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-            let out = cmd.output().expect("spawn clang");
-            if !out.status.success() {
-                let msg = format!(
-                    "FAILED {}:\n{}",
-                    job.src.display(),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                f.lock().unwrap().push(msg);
-                break;
-            }
-        }));
-    }
-    for h in handles {
-        h.join().unwrap();
-    }
-    let errs = failed.lock().unwrap();
-    if !errs.is_empty() {
-        for e in errs.iter() {
-            eprintln!("{e}");
-        }
-        std::process::exit(1);
-    }
-
-    // Archive libc.a (all mlibc objects + libsilica_sysdeps.o).
+    // Deterministic archive libc.a (static & Static PIE).
     let libc_a = sysroot_lib.join("libc.a");
     let _ = fs::remove_file(&libc_a);
-    let mut ar = Command::new("llvm-ar");
-    ar.arg("rcs").arg(&libc_a).arg(&silica_sysdeps_o);
-    for o in &all_objs {
+    let mut ar = Command::new(llvm_bin.join("llvm-ar"));
+    ar.arg("rcsD").arg(&libc_a).arg(&silica_sysdeps_o);
+    for o in &static_objs {
         ar.arg(o);
     }
-    run(&mut ar, "llvm-ar libc.a");
+    run(&mut ar, "llvm-ar rcsD libc.a");
 
-    // Build CRT objects (crt1.o, crti.o, crtn.o).
-    for crt in ["crt1", "crti", "crtn"] {
-        let src = mlibc_root.join(format!("sysdeps/silica/x86_64/{crt}.S"));
+    // Link capability-scoped dynamic linker: ld-silica.so.
+    let ld_so = sysroot_lib.join("ld-silica.so");
+    let builtins = PathBuf::from(&clang_res)
+        .join("lib")
+        .join(arch.triple())
+        .join("libclang_rt.builtins.a");
+    let mut ld_cmd = Command::new(llvm_bin.join("ld.lld"));
+    ld_cmd.args([
+        "-shared",
+        "-Bsymbolic",
+        "-z",
+        "defs",
+        "-z",
+        "now",
+        "-z",
+        "max-page-size=4096",
+        "-z",
+        "separate-loadable-segments",
+        "-soname",
+        "ld-silica.so",
+        "-e",
+        "_start",
+        "-o",
+        ld_so.to_str().unwrap(),
+        silica_sysdeps_o.to_str().unwrap(),
+    ]);
+    for o in &dynamic_rtld_objs {
+        ld_cmd.arg(o);
+    }
+    if builtins.exists() {
+        ld_cmd.arg(&builtins);
+    }
+    run(&mut ld_cmd, "ld.lld ld-silica.so");
+
+    // Link shared C library: libc.so (links against ld-silica.so so silica_rt has one instance).
+    let libc_so = sysroot_lib.join("libc.so");
+    let mut libc_so_cmd = Command::new(llvm_bin.join("ld.lld"));
+    libc_so_cmd.args([
+        "-shared",
+        "-z",
+        "now",
+        "-z",
+        "max-page-size=4096",
+        "-z",
+        "separate-loadable-segments",
+        "-soname",
+        "libc.so",
+        "--allow-shlib-undefined",
+        "-o",
+        libc_so.to_str().unwrap(),
+    ]);
+    for o in &dynamic_libc_objs {
+        libc_so_cmd.arg(o);
+    }
+    libc_so_cmd.arg(&ld_so);
+    if builtins.exists() {
+        libc_so_cmd.arg(&builtins);
+    }
+    run(&mut libc_so_cmd, "ld.lld libc.so");
+
+    // Build CRT objects: crt1.o, Scrt1.o, rcrt1.o, crti.o, crtn.o.
+    for crt in ["crt1", "Scrt1", "rcrt1", "crti", "crtn"] {
+        let src = mlibc_root.join(format!("sysdeps/silica/{}/{crt}.S", arch.name()));
         let dst = sysroot_lib.join(format!("{crt}.o"));
         run(
-            Command::new("clang").args([
-                "--target=x86_64-unknown-none-elf",
-                "-march=x86-64-v3",
-                "-fno-pic",
+            Command::new(llvm_bin.join("clang")).args([
+                &format!("--target={}", arch.triple()),
+                arch.march_flag(),
+                "-fPIC",
                 "-c",
                 src.to_str().unwrap(),
                 "-o",
@@ -770,71 +889,26 @@ fn main() {
             crt,
         );
     }
-    // Also provide crt0.o alias for crt1.o.
-    fs::copy(sysroot_lib.join("crt1.o"), sysroot_lib.join("crt0.o")).unwrap();
 
-    // Build dummy archives for -lm, -lpthread, -lrt, -ldl, -lutil, -lresolv, -lssp.
-    let dummy_o = build_dir.join("dummy.o");
-    run(
-        Command::new("clang++").args([
-            "--target=x86_64-unknown-none-elf",
-            "-march=x86-64-v3",
-            "-ffreestanding",
-            "-fno-pic",
-            "-c",
-            mlibc_root.join("dummy-libs/libm/src/dummy.cpp").to_str().unwrap(),
-            "-o",
-            dummy_o.to_str().unwrap(),
-        ]),
-        "compile dummy.o",
-    );
-    for lib in ["m", "pthread", "rt", "dl", "util", "resolv", "ssp", "ssp_nonshared"] {
-        let dst = sysroot_lib.join(format!("lib{lib}.a"));
-        let _ = fs::remove_file(&dst);
-        run(Command::new("llvm-ar").args(["rcs", dst.to_str().unwrap(), dummy_o.to_str().unwrap()]), lib);
+    // Remove any legacy dummy archives from stale sysroots (zero shims!).
+    for stale in ["libm.a", "libpthread.a", "librt.a", "libdl.a", "libutil.a", "libresolv.a", "libssp.a", "libssp_nonshared.a", "libstdc++.a", "crt0.o"] {
+        let p = sysroot_lib.join(stale);
+        if p.exists() {
+            let _ = fs::remove_file(p);
+        }
     }
 
     if with_cxx {
-        build_cxx_runtimes(&out_sysroot, &build_dir);
-    }
-    if sysroot_lib.join("libc++.a").exists() {
-        fs::write(
-            sysroot_lib.join("libstdc++.a"),
-            "GROUP ( libc++.a libc++abi.a libunwind.a )\n",
-        )
-        .unwrap();
+        build_cxx_runtimes(arch, &ws_root, &llvm_bin, &out_sysroot, &build_dir);
     }
 
-    // Keep the local +silica-x86_64 Rust stage1 self-contained sysroot in sync if present.
-    let rust_self_contained = ws_root.join(
-        "target/rust-build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/x86_64-unknown-silica/lib/self-contained",
-    );
-    if rust_self_contained.is_dir() {
-        for name in [
-            "libc.a",
-            "crt0.o",
-            "crt1.o",
-            "crti.o",
-            "crtn.o",
-            "libm.a",
-            "libpthread.a",
-            "librt.a",
-            "libdl.a",
-            "libutil.a",
-            "libresolv.a",
-            "libssp.a",
-            "libssp_nonshared.a",
-        ] {
-            let src = sysroot_lib.join(name);
-            if src.exists() {
-                fs::copy(&src, rust_self_contained.join(name)).unwrap();
-            }
-        }
-        eprintln!(
-            "[build-sysroot] synced self-contained libc into {}",
-            rust_self_contained.display()
-        );
-    }
+    // Install symlink into llvm-silica/sysroot/<triple> so `clang --target=<triple>` finds it automatically!
+    let default_sysroot_dir = llvm_bin.parent().unwrap().join("sysroot");
+    fs::create_dir_all(&default_sysroot_dir).unwrap();
+    let default_link = default_sysroot_dir.join(arch.triple());
+    let _ = fs::remove_file(&default_link);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&out_sysroot, &default_link).unwrap();
 
-    eprintln!("[build-sysroot] SUCCESS: sysroot ready at {}", out_sysroot.display());
+    eprintln!("[build-sysroot] SUCCESS: native {} sysroot ready at {}", arch.triple(), out_sysroot.display());
 }
