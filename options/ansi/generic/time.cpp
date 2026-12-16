@@ -72,13 +72,20 @@ time_t mktime(struct tm *tm) {
 	return timegm(tm);
 }
 
-/* There is no other implemented value than TIME_UTC; all other values
- * are considered erroneous. */
-// Function taken from musl
 int timespec_get(struct timespec *ts, int base) {
-	if(base != TIME_UTC)
-		return 0;
-	int ret = clock_gettime(CLOCK_REALTIME, ts);
+	clockid_t clk;
+	switch (base) {
+		case TIME_UTC:
+			clk = CLOCK_REALTIME;
+			break;
+		case TIME_MONOTONIC:
+		case TIME_MONOTONIC_RAW:
+			clk = CLOCK_MONOTONIC;
+			break;
+		default:
+			return 0;
+	}
+	int ret = clock_gettime(clk, ts);
 	return ret < 0 ? 0 : base;
 }
 

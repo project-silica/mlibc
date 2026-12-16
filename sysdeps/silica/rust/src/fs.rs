@@ -877,18 +877,10 @@ fn read_loader_frame(frame: Cap, len: u64, pos: &mut u64, out: &mut [u8]) -> Res
     let n = out.len().min(avail);
     let info = sys::inspect_slot(slots::SPACE, frame.0).ok().flatten().ok_or(EIO)?;
     let frame_size = 1usize << info.bits;
-    let map_va = silica_rt::mem::reserve(frame_size, 4096).ok_or(ENOMEM)?;
-    // Map read-only temporarily to copy ELF bytes cleanly into caller's buffer.
-    let dup = lend_cap(frame, Rights::READ).ok_or(EMFILE)?;
-    sys::map(slots::ASPACE, dup.cap(), map_va, Rights::READ).map_err(|_| EIO)?;
     let off = *pos as usize;
     let copy_n = n.min(frame_size.saturating_sub(off));
-    // SAFETY: `dup` is mapped read-only at `map_va..map_va+frame_size`.
-    unsafe {
-        core::ptr::copy_nonoverlapping((map_va + off) as *const u8, out.as_mut_ptr(), copy_n);
-        let _ = sys::unmap(dup.cap());
-    }
-    drop(dup);
+    let mapped = silica_rt::mem::Lent::map(frame, info.bits, Rights::READ).map_err(|_| EIO)?;
+    mapped.region().read_bytes(off, &mut out[..copy_n]);
     *pos += copy_n as u64;
     Ok(copy_n)
 }
