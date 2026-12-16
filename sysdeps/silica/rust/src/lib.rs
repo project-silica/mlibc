@@ -17,6 +17,7 @@ extern crate alloc;
 mod dir_grants;
 mod errno;
 mod fs;
+mod loader;
 mod mem;
 mod native;
 mod net;
@@ -31,12 +32,17 @@ use errno::*;
 use silica_rt::ProcessInfo;
 
 static NUM_CPUS: AtomicU64 = AtomicU64::new(1);
+static PID: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(1);
 
-unsafe extern "C" {
-    fn __silica_crt_enter_mlibc(entry_stack: *const usize) -> !;
+#[unsafe(no_mangle)]
+pub extern "C" fn __silica_rt_start(
+    info: &'static ProcessInfo,
+    enter: extern "C" fn(*const usize) -> !,
+) -> ! {
+    silica_rt::init_process(info);
+    let entry_stack = build_entry_stack(info);
+    enter(entry_stack)
 }
-
-silica_rt::main!(start);
 
 fn c_string(bytes: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(bytes.len() + 1);
@@ -45,8 +51,10 @@ fn c_string(bytes: &[u8]) -> Vec<u8> {
     v
 }
 
-fn start(info: &'static ProcessInfo) -> i64 {
+fn build_entry_stack(info: &'static ProcessInfo) -> *const usize {
     NUM_CPUS.store(info.cpus.max(1), Ordering::Relaxed);
+    let pid = i32::try_from(info.pid.max(1)).unwrap_or(1);
+    PID.store(pid, Ordering::Relaxed);
     native::init(info);
     threads::start_main();
     fs::start();
@@ -55,9 +63,14 @@ fn start(info: &'static ProcessInfo) -> i64 {
     let name = silica_rt::option("name").unwrap_or("program");
     owned.push(c_string(name.as_bytes()));
 
+    let mut argv_indices: Vec<usize> = Vec::new();
+    argv_indices.push(0);
     let mut env_indices: Vec<usize> = Vec::new();
     for w in silica_rt::options().split_ascii_whitespace() {
-        if w.contains('=') {
+        if let Some(arg_val) = w.strip_prefix("arg=") {
+            argv_indices.push(owned.len());
+            owned.push(c_string(arg_val.as_bytes()));
+        } else if w.contains('=') {
             env_indices.push(owned.len());
             owned.push(c_string(w.as_bytes()));
         } else if !w.is_empty() {
@@ -74,29 +87,71 @@ fn start(info: &'static ProcessInfo) -> i64 {
     let rand_ptr = alloc::boxed::Box::leak(rand_bytes).as_ptr() as usize;
 
     let owned = owned.leak();
-    let mut stack: Vec<usize> = Vec::with_capacity(16 + env_indices.len());
-    // argc = 1
-    stack.push(1);
-    // argv[0], NULL
-    stack.push(owned[0].as_ptr() as usize);
+    let mut stack: Vec<usize> = Vec::with_capacity(32 + argv_indices.len() + env_indices.len());
+    // argc
+    stack.push(argv_indices.len());
+    // argv[0..argc], NULL
+    for idx in argv_indices {
+        stack.push(owned[idx].as_ptr() as usize);
+    }
     stack.push(0);
     // envp..., NULL
     for idx in env_indices {
         stack.push(owned[idx].as_ptr() as usize);
     }
     stack.push(0);
-    // auxv: AT_PAGESZ (6) = 4096, AT_RANDOM (25) = rand_ptr, AT_NULL (0) = 0
+    // auxv: AT_PHDR (3), AT_PHENT (4), AT_PHNUM (5), AT_PAGESZ (6), AT_BASE (7), AT_ENTRY (9), AT_RANDOM (25), AT_NULL (0)
+    if info.phdr != 0 && info.phnum != 0 {
+        stack.push(3);
+        stack.push(info.phdr as usize);
+        stack.push(4);
+        stack.push(info.phent as usize);
+        stack.push(5);
+        stack.push(info.phnum as usize);
+    }
     stack.push(6);
     stack.push(4096);
+    if info.interp_base != 0 {
+        stack.push(7);
+        stack.push(info.interp_base as usize);
+    }
+    if info.entry != 0 {
+        stack.push(9);
+        stack.push(info.entry as usize);
+    }
     stack.push(25);
     stack.push(rand_ptr);
     stack.push(0);
     stack.push(0);
 
-    let entry_stack = stack.leak();
-    // SAFETY: `entry_stack` is leaked for the lifetime of the process and matches
-    // the exact SysV stack layout expected by `__dlapi_enter` / `mlibc::parse_exec_stack`.
-    unsafe { __silica_crt_enter_mlibc(entry_stack.as_ptr()) }
+    stack.leak().as_ptr()
+}
+
+/// Bootstrap entry for `ld-silica.so` (dynamic PIE): initializes `silica_rt`,
+/// builds the SysV startup stack, and returns it to `rtld_entry.S` -> `interpreterMain`.
+#[unsafe(no_mangle)]
+pub extern "C" fn __silica_rtld_bootstrap(info: &'static ProcessInfo) -> *const usize {
+    // Initialize silica_rt core state (clock, random, IPC, Untyped) without exiting.
+    silica_rt::init_process(info);
+    build_entry_stack(info)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_loader_open(soname: *const c_char, len: usize, fd_out: *mut i32) -> i32 {
+    if soname.is_null() || fd_out.is_null() {
+        return EFAULT;
+    }
+    // SAFETY: caller's UTF-8 buffer of `len` bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(soname as *const u8, len) };
+    let Ok(name) = core::str::from_utf8(bytes) else { return EINVAL };
+    match loader::open(name) {
+        Ok(fd) => {
+            // SAFETY: caller's output pointer.
+            unsafe { fd_out.write(fd) };
+            0
+        }
+        Err(e) => e,
+    }
 }
 
 unsafe fn c_bytes<'a>(p: *const c_char) -> Result<&'a [u8], i32> {
@@ -131,7 +186,7 @@ pub extern "C" fn __silica_sys_yield() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_getpid() -> i32 {
-    1
+    PID.load(Ordering::Relaxed)
 }
 
 #[unsafe(no_mangle)]
@@ -165,12 +220,11 @@ pub unsafe extern "C" fn __silica_sys_clock_get(clock: i32, secs: *mut i64, nano
     }
     let ns = match clock {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE => silica_rt::time::now().map_or_else(threads::now, |w| w.ns),
-        CLOCK_MONOTONIC
-        | CLOCK_MONOTONIC_RAW
-        | CLOCK_MONOTONIC_COARSE
-        | CLOCK_BOOTTIME
-        | CLOCK_PROCESS_CPUTIME_ID
-        | CLOCK_THREAD_CPUTIME_ID => threads::now(),
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => threads::now(),
+        CLOCK_PROCESS_CPUTIME_ID => {
+            silica_rt::sys::inspect_sched(silica_rt::slots::SCHED).map_or_else(|_| threads::thread_cpu_ns(), |s| s.consumed)
+        }
+        CLOCK_THREAD_CPUTIME_ID => threads::thread_cpu_ns(),
         _ => return EINVAL,
     };
     // SAFETY: caller's output pointers.
@@ -334,6 +388,22 @@ pub extern "C" fn __silica_sys_futex_wake(word: *mut i32, all: i32) -> i32 {
     threads::futex_wake(word as usize, all != 0)
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_thread_setname(tid: i32, name: *const c_char) -> i32 {
+    let Ok(bytes) = (unsafe { c_bytes(name) }) else { return EFAULT };
+    threads::set_name(tid, bytes)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_thread_getname(tid: i32, buf: *mut c_char, len: usize) -> i32 {
+    if buf.is_null() || len == 0 {
+        return EINVAL;
+    }
+    // SAFETY: caller's writable buffer of `len` bytes.
+    let out = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) };
+    threads::get_name(tid, out)
+}
+
 // ---- Capability-scoped filesystem -------------------------------------------
 
 #[repr(C)]
@@ -341,8 +411,8 @@ pub struct SilicaStatAbi {
     pub id: u64,
     pub size: u64,
     pub modified_ns: u64,
-    pub is_dir: i32,
-    pub is_file: i32,
+    pub kind: i32,
+    pub readonly: i32,
 }
 
 #[unsafe(no_mangle)]
@@ -481,8 +551,8 @@ pub unsafe extern "C" fn __silica_sys_stat(
                     id: s.id,
                     size: s.size,
                     modified_ns: s.modified_ns,
-                    is_dir: i32::from(s.is_dir),
-                    is_file: i32::from(s.is_file),
+                    kind: s.kind,
+                    readonly: i32::from(s.readonly),
                 });
             }
             0

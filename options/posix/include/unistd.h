@@ -318,9 +318,9 @@ int execv(const char *__path, char *const __argv[]);
 int execve(const char *__path, char *const __argv[], char *const __envp[]);
 int execvp(const char *__file, char *const __argv[]);
 
-#if defined(_GNU_SOURCE)
+#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
 int execvpe(const char *__path, char *const __argv[], char *const __envp[]);
-#endif /* defined(_GNU_SOURCE) */
+#endif
 
 int faccessat(int __fd, const char *__path, int __mode, int __flags);
 int fchdir(int __fd);
@@ -446,9 +446,9 @@ int daemon(int __nochdir, int __noclose);
 
 #endif /* defined(_DEFAULT_SOURCE) */
 
-#if defined(_GNU_SOURCE)
+#if defined(_GNU_SOURCE) || __MLIBC_POSIX2024 || defined(__MLIBC_BUILDING_MLIBC)
 extern char **environ;
-#endif /* defined(_GNU_SOURCE) */
+#endif /* defined(_GNU_SOURCE) || __MLIBC_POSIX2024 || defined(__MLIBC_BUILDING_MLIBC) */
 
 extern char *optarg;
 extern int optind;

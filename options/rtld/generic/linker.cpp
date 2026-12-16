@@ -24,6 +24,10 @@ enum {
 #include "elf.hpp"
 #include "linker.hpp"
 
+#if defined(__silica__)
+extern "C" int __silica_sys_loader_open(const char *soname, size_t len, int *fd_out);
+#endif
+
 #if !MLIBC_MMAP_ALLOCATE_DSO
 uintptr_t libraryBase = 0x41000000;
 #endif
@@ -342,6 +346,17 @@ frg::expected<LinkerError, SharedObject *> ObjectRepository::requestObjectWithNa
 		return object;
 	};
 
+#if defined(__silica__)
+	// Capability-scoped dynamic linking: resolve DT_NEEDED strictly through
+	// the process's silica.pkg.Loader capability (zero ambient /lib or /usr/lib).
+	{
+		int capFd = -1;
+		if (__silica_sys_loader_open(name.data(), name.size(), &capFd) == 0) {
+			frg::string<MemoryAllocator> capPath{getAllocator(), name};
+			res = trySharedObjectSetup(std::move(capPath), capFd);
+		}
+	}
+#else
 	if (origin && origin->runPath) {
 		size_t start = 0;
 		size_t idx = 0;
@@ -392,6 +407,7 @@ frg::expected<LinkerError, SharedObject *> ObjectRepository::requestObjectWithNa
 			// be present.
 		}
 	}
+#endif
 
 	if(!res)
 		return res.error();

@@ -122,6 +122,7 @@ int Sysdeps<Sysconf>::operator()(int num, long *ret) {
 	}
 }
 
+#ifndef MLIBC_BUILDING_RTLD
 int Sysdeps<Uname>::operator()(struct utsname *buf) {
 	if (!buf)
 		return EFAULT;
@@ -130,9 +131,16 @@ int Sysdeps<Uname>::operator()(struct utsname *buf) {
 	strcpy(buf->nodename, "silica");
 	strcpy(buf->release, "0.1");
 	strcpy(buf->version, "Silica");
+#if defined(__aarch64__)
+	strcpy(buf->machine, "aarch64");
+#elif defined(__riscv)
+	strcpy(buf->machine, "riscv64");
+#else
 	strcpy(buf->machine, "x86_64");
+#endif
 	return 0;
 }
+#endif
 
 int Sysdeps<AnonAllocate>::operator()(size_t size, void **pointer) {
 	return __silica_sys_anon_alloc(size, pointer);
@@ -265,7 +273,23 @@ int Sysdeps<Stat>::operator()(mlibc::fsfd_target fsfdt, int fd, const char *path
 	memset(statbuf, 0, sizeof(*statbuf));
 	statbuf->st_ino = s.id;
 	statbuf->st_nlink = 1;
-	statbuf->st_mode = s.is_dir ? (S_IFDIR | 0755) : (s.is_file ? (S_IFREG | 0644) : (S_IFCHR | 0600));
+	switch (s.kind) {
+		case 1:
+			statbuf->st_mode = S_IFREG | (s.readonly ? 0444 : 0644);
+			break;
+		case 2:
+			statbuf->st_mode = S_IFDIR | (s.readonly ? 0555 : 0755);
+			break;
+		case 3:
+			statbuf->st_mode = S_IFIFO | 0600;
+			break;
+		case 4:
+			statbuf->st_mode = S_IFSOCK | 0600;
+			break;
+		default:
+			statbuf->st_mode = S_IFCHR | 0600;
+			break;
+	}
 	statbuf->st_size = static_cast<off_t>(s.size);
 	statbuf->st_blksize = 4096;
 	statbuf->st_blocks = static_cast<blkcnt_t>((s.size + 511) / 512);
@@ -281,10 +305,14 @@ int Sysdeps<Access>::operator()(const char *path, int mode) {
 }
 
 int Sysdeps<Faccessat>::operator()(int dirfd, const char *pathname, int mode, int flags) {
-	(void)mode;
 	struct silica_stat_abi s{};
 	int32_t target = (dirfd == AT_FDCWD) ? 1 : 3;
-	return __silica_sys_stat(target, dirfd, pathname, flags, &s);
+	int err = __silica_sys_stat(target, dirfd, pathname, flags, &s);
+	if (err)
+		return err;
+	if ((mode & W_OK) && s.readonly)
+		return EACCES;
+	return 0;
 }
 
 int Sysdeps<Dup>::operator()(int fd, int flags, int *newfd) {
@@ -504,11 +532,14 @@ int Sysdeps<Ppoll>::operator()(struct pollfd *fds, nfds_t count, const struct ti
 	return __silica_sys_poll(reinterpret_cast<struct silica_pollfd_abi *>(fds), count, timeout_ns, num_events);
 }
 
+#ifndef MLIBC_BUILDING_RTLD
 int Sysdeps<Pselect>::operator()(int num_fds, fd_set *read_set, fd_set *write_set, fd_set *except_set, const struct timespec *timeout, const sigset_t *sigmask, int *num_events) {
 	(void)sigmask;
 	if (num_fds < 0 || num_fds > FD_SETSIZE)
 		return EINVAL;
-	struct silica_pollfd_abi pfds[64];
+	struct silica_pollfd_abi stack_pfds[64];
+	struct silica_pollfd_abi *pfds = stack_pfds;
+	size_t cap = 64;
 	size_t n = 0;
 	for (int fd = 0; fd < num_fds; fd++) {
 		int16_t ev = 0;
@@ -516,21 +547,39 @@ int Sysdeps<Pselect>::operator()(int num_fds, fd_set *read_set, fd_set *write_se
 		if (write_set && FD_ISSET(fd, write_set)) ev |= POLLOUT;
 		if (except_set && FD_ISSET(fd, except_set)) ev |= POLLPRI;
 		if (ev != 0) {
-			if (n >= 64)
-				return EINVAL;
+			if (n == cap) {
+				size_t new_cap = cap * 2;
+				auto *grown = static_cast<struct silica_pollfd_abi *>(__silica_sys_malloc(new_cap * sizeof(*pfds)));
+				if (!grown) {
+					if (pfds != stack_pfds)
+						__silica_sys_free(pfds);
+					return ENOMEM;
+				}
+				memcpy(grown, pfds, n * sizeof(*pfds));
+				if (pfds != stack_pfds)
+					__silica_sys_free(pfds);
+				pfds = grown;
+				cap = new_cap;
+			}
 			pfds[n++] = {fd, ev, 0};
 		}
 	}
 	int64_t timeout_ns = -1;
 	if (timeout) {
-		if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000L)
+		if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000L) {
+			if (pfds != stack_pfds)
+				__silica_sys_free(pfds);
 			return EINVAL;
+		}
 		timeout_ns = static_cast<int64_t>(timeout->tv_sec) * 1000000000LL + static_cast<int64_t>(timeout->tv_nsec);
 	}
 	int32_t ready = 0;
 	int err = __silica_sys_poll(pfds, n, timeout_ns, &ready);
-	if (err)
+	if (err) {
+		if (pfds != stack_pfds)
+			__silica_sys_free(pfds);
 		return err;
+	}
 	if (read_set) FD_ZERO(read_set);
 	if (write_set) FD_ZERO(write_set);
 	if (except_set) FD_ZERO(except_set);
@@ -549,9 +598,12 @@ int Sysdeps<Pselect>::operator()(int num_fds, fd_set *read_set, fd_set *write_se
 			total++;
 		}
 	}
+	if (pfds != stack_pfds)
+		__silica_sys_free(pfds);
 	*num_events = total;
 	return 0;
 }
+#endif
 
 int Sysdeps<Ioctl>::operator()(int fd, unsigned long request, void *arg, int *result) {
 	return __silica_sys_ioctl(fd, request, arg, result);

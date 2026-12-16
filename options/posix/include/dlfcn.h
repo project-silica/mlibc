@@ -37,7 +37,7 @@ void *dlvsym(void *__restrict __handle, const char *__restrict __name, const cha
 
 #endif /* !__MLIBC_ABI_ONLY */
 
-#if (defined(_GNU_SOURCE) && __MLIBC_GLIBC_OPTION) || defined(__MLIBC_POSIX2024)
+#if (defined(_GNU_SOURCE) && __MLIBC_GLIBC_OPTION) || defined(__MLIBC_POSIX2024) || defined(__silica__)
 
 typedef struct {
 	const char *dli_fname;

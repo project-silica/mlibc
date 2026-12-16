@@ -101,7 +101,13 @@ int Sysdeps<Clone>::operator()(void *tcb, pid_t *pid_out, void *stack) {
 
 int Sysdeps<GetCurrentStackInfo>::operator()(void **stack_base, size_t *stack_size) {
 	uintptr_t sp = 0;
+#if defined(__x86_64__)
 	asm volatile("mov %%rsp, %0" : "=r"(sp));
+#elif defined(__aarch64__)
+	asm volatile("mov %0, sp" : "=r"(sp));
+#else
+#error "unsupported Silica architecture"
+#endif
 	uintptr_t top = (sp + page_size - 1) & ~(page_size - 1);
 	size_t sz = default_stack_size();
 	*stack_size = sz;
@@ -110,21 +116,13 @@ int Sysdeps<GetCurrentStackInfo>::operator()(void **stack_base, size_t *stack_si
 }
 
 int Sysdeps<ThreadSetname>::operator()(void *tcb, const char *name) {
-	(void)tcb;
-	(void)name;
-	return 0;
+	int32_t tid = tcb ? static_cast<int32_t>(reinterpret_cast<Tcb *>(tcb)->tid) : 0;
+	return __silica_sys_thread_setname(tid, name);
 }
 
 int Sysdeps<ThreadGetname>::operator()(void *tcb, char *name, size_t size) {
-	(void)tcb;
-	if (!name || size == 0)
-		return EINVAL;
-	const char *fallback = "silica-thread";
-	size_t n = strlen(fallback);
-	if (n + 1 > size)
-		return ERANGE;
-	memcpy(name, fallback, n + 1);
-	return 0;
+	int32_t tid = tcb ? static_cast<int32_t>(reinterpret_cast<Tcb *>(tcb)->tid) : 0;
+	return __silica_sys_thread_getname(tid, name, size);
 }
 
 } // namespace mlibc

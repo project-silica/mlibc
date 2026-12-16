@@ -1,11 +1,11 @@
-//! Threads, TLS/TCB handoff, futexes, and monotonic sleeping on Silica.
+//! Threads, TLS/TCB handoff, hashed zero-alloc futexes, and CPU/monotonic clocks on Silica.
 
 use crate::errno::*;
-use crate::sync::Lock;
+use crate::sync::{Lock, SpinLock};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use silica_rt::mem::Object;
 use silica_rt::sys::{self, Cap, ObjectType, Wait, block};
 use silica_rt::thread::Thread;
@@ -17,14 +17,18 @@ pub struct Record {
     note: Object,
     woken: AtomicBool,
     exited: AtomicBool,
+    ready_to_reap: AtomicBool,
+    start_ns: u64,
+    blocked_ns: AtomicU64,
     enter: Option<EnterFn>,
     entry: usize,
     user_arg: usize,
     tcb: usize,
     thread: Option<Thread>,
+    name: SpinLock<[u8; 16]>,
 }
 
-// SAFETY: `Record` is shared between the thread and the reaper/wakers using atomics.
+// SAFETY: `Record` is shared between the thread and the reaper/wakers using atomics and locks.
 unsafe impl Send for Record {}
 // SAFETY: `Record` is synchronized via atomics and `WAITERS` / `DEAD` locks.
 unsafe impl Sync for Record {}
@@ -34,12 +38,25 @@ struct Ptr(*const Record);
 unsafe impl Send for Ptr {}
 
 struct OwnedRec(*mut Record);
-// SAFETY: exclusively owned by `DEAD` for reaping once parked in `THREAD_RECEIVING`.
+// SAFETY: exclusively owned by `DEAD` for reaping once `ready_to_reap` is true and parked.
 unsafe impl Send for OwnedRec {}
 
+const FUTEX_BUCKETS: usize = 64;
+
 static NEXT_TID: AtomicI32 = AtomicI32::new(2);
-static WAITERS: Lock<Vec<(usize, Ptr)>> = Lock::new(Vec::new());
+static WAITERS: [SpinLock<Vec<(usize, Ptr)>>; FUTEX_BUCKETS] = [const { SpinLock::new(Vec::new()) }; FUTEX_BUCKETS];
 static DEAD: Lock<Vec<OwnedRec>> = Lock::new(Vec::new());
+
+#[inline]
+fn bucket_for(addr: usize) -> &'static SpinLock<Vec<(usize, Ptr)>> {
+    let h = (addr >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15usize);
+    &WAITERS[(h >> 58) & (FUTEX_BUCKETS - 1)]
+}
+
+#[inline]
+pub fn is_ready() -> bool {
+    silica_rt::thread::runtime_word() != 0
+}
 
 pub fn me() -> &'static Record {
     let w = silica_rt::thread::runtime_word();
@@ -60,6 +77,48 @@ pub fn now() -> u64 {
     silica_rt::clock().now()
 }
 
+pub fn thread_cpu_ns() -> u64 {
+    if !is_ready() {
+        return 0;
+    }
+    let rec = me();
+    let elapsed = now().saturating_sub(rec.start_ns);
+    elapsed.saturating_sub(rec.blocked_ns.load(Ordering::Relaxed))
+}
+
+pub fn set_name(tid: i32, bytes: &[u8]) -> i32 {
+    if !is_ready() {
+        return 0;
+    }
+    let rec = me();
+    if tid != 0 && tid != rec.tid {
+        return ESRCH;
+    }
+    let mut name = [0u8; 16];
+    let n = bytes.len().min(15);
+    name[..n].copy_from_slice(&bytes[..n]);
+    *rec.name.lock() = name;
+    0
+}
+
+pub fn get_name(tid: i32, out: &mut [u8]) -> i32 {
+    if !is_ready() {
+        return ESRCH;
+    }
+    let rec = me();
+    if tid != 0 && tid != rec.tid {
+        return ESRCH;
+    }
+    let name = *rec.name.lock();
+    let len = name.iter().position(|&b| b == 0).unwrap_or(15);
+    if out.len() <= len {
+        return ERANGE;
+    }
+    out[..len].copy_from_slice(&name[..len]);
+    out[len] = 0;
+    0
+}
+
 fn new_record(
     tid: i32,
     enter: Option<EnterFn>,
@@ -73,11 +132,15 @@ fn new_record(
         note,
         woken: AtomicBool::new(false),
         exited: AtomicBool::new(false),
+        ready_to_reap: AtomicBool::new(false),
+        start_ns: now(),
+        blocked_ns: AtomicU64::new(0),
         enter,
         entry,
         user_arg,
         tcb,
         thread: None,
+        name: SpinLock::new([0u8; 16]),
     }))
 }
 
@@ -91,8 +154,8 @@ pub fn start_main() {
     }
 }
 
-/// Install an mlibc `Tcb` as the current thread's FS base (`WRFSBASE`),
-/// preserving `libsys`'s `IPC_BUFFER` (fs:[8]) and `RUNTIME` (fs:[16]) words.
+/// Install an mlibc `Tcb` as the current thread's thread pointer,
+/// preserving `libsys`'s `IPC_BUFFER` and `RUNTIME` words.
 pub fn tcb_set(tcb: *mut c_void) -> i32 {
     if tcb.is_null() {
         return EINVAL;
@@ -100,9 +163,7 @@ pub fn tcb_set(tcb: *mut c_void) -> i32 {
     let ipc = block::word(block::IPC_BUFFER);
     let rt = block::word(block::RUNTIME);
     let tp = tcb as usize;
-    // SAFETY: `tcb` points to a valid `mlibc::Tcb` whose x86_64 Silica layout
-    // reserves offset 0 for `selfPointer`, offset 8 for `silicaIpcBuffer`,
-    // and offset 16 for `silicaRuntime`.
+    // SAFETY: `tcb` points to a valid `mlibc::Tcb` reserving the Silica runtime words.
     unsafe {
         block::init(tp, [ipc, rt]);
         block::set(tp);
@@ -110,14 +171,18 @@ pub fn tcb_set(tcb: *mut c_void) -> i32 {
     0
 }
 
-fn reap_dead() {
+pub fn reap_dead() {
     let mut ready = Vec::new();
     {
         let mut dead = DEAD.lock();
         let mut i = 0;
         while i < dead.len() {
-            // SAFETY: records in `DEAD` are exclusively owned by `DEAD`.
+            // SAFETY: records in `DEAD` are kept alive until `ready_to_reap` is true and thread is parked.
             let rec = unsafe { &*dead[i].0 };
+            if !rec.ready_to_reap.load(Ordering::Acquire) {
+                i += 1;
+                continue;
+            }
             let parked = rec
                 .thread
                 .as_ref()
@@ -130,7 +195,7 @@ fn reap_dead() {
         }
     }
     for OwnedRec(ptr) in ready {
-        // SAFETY: the thread is parked in `THREAD_RECEIVING` on its private notification.
+        // SAFETY: `ready_to_reap` was set after parent finished writing `thread`, and child is parked in `THREAD_RECEIVING`.
         let mut rec = unsafe { Box::from_raw(ptr) };
         drop(rec.thread.take());
         let Record { note, .. } = *rec;
@@ -165,16 +230,18 @@ pub fn spawn(
     let rec_ptr = Box::into_raw(rec);
     let tp = tcb as usize;
     let top = (stack_top as usize) & !15;
-    // SAFETY: `tcb` has the Silica x86_64 `Tcb` layout reserving +8/+16;
-    // `Thread::start` populates +8 (`IPC_BUFFER`) before starting the thread.
+    // SAFETY: `tcb` reserves the Silica runtime words; `Thread::start` populates `IPC_BUFFER` before starting.
     let started = unsafe {
         block::init(tp, [0, rec_ptr as usize]);
         Thread::start(thread_trampoline, rec_ptr as usize, top, tp)
     };
     match started {
         Ok(thread) => {
-            // SAFETY: the thread only reads `enter/entry/user_arg/tcb/note/tid`, never `thread`.
-            unsafe { (*rec_ptr).thread = Some(thread) };
+            // SAFETY: `ready_to_reap` is still false so `reap_dead` will not free `rec_ptr` until we release below.
+            unsafe {
+                (*rec_ptr).thread = Some(thread);
+                (*rec_ptr).ready_to_reap.store(true, Ordering::Release);
+            }
             Ok(tid)
         }
         Err(_) => {
@@ -204,8 +271,9 @@ pub fn futex_wait(addr: usize, expected: u32, timeout_ns: Option<u64>) -> i32 {
         return EINVAL;
     }
     let me = me();
+    let bucket = bucket_for(addr);
     {
-        let mut w = WAITERS.lock();
+        let mut w = bucket.lock();
         // SAFETY: caller's aligned atomic futex word.
         if unsafe { (*(addr as *const AtomicU32)).load(Ordering::SeqCst) } != expected {
             return EAGAIN;
@@ -216,12 +284,14 @@ pub fn futex_wait(addr: usize, expected: u32, timeout_ns: Option<u64>) -> i32 {
     let deadline = timeout_ns.map(|t| now().saturating_add(t));
     loop {
         let wait = deadline.map_or(Wait::Forever, |d| Wait::Until(d.max(2)));
+        let t0 = now();
         let r = sys::recv(me.note.cap(), wait);
+        me.blocked_ns.fetch_add(now().saturating_sub(t0), Ordering::Relaxed);
         if me.woken.load(Ordering::Acquire) {
             return 0;
         }
         if matches!(r, Err(sys::Error::Timeout)) || deadline.is_some_and(|d| now() >= d) {
-            let mut w = WAITERS.lock();
+            let mut w = bucket.lock();
             if let Some(i) = w.iter().position(|e| core::ptr::eq(e.1.0, me)) {
                 w.swap_remove(i);
                 return ETIMEDOUT;
@@ -232,33 +302,45 @@ pub fn futex_wait(addr: usize, expected: u32, timeout_ns: Option<u64>) -> i32 {
 }
 
 pub fn futex_wake(addr: usize, all: bool) -> i32 {
-    let limit = if all { usize::MAX } else { 1 };
-    let mut woke: Vec<Cap> = Vec::new();
-    {
-        let mut w = WAITERS.lock();
-        let mut i = 0;
-        while i < w.len() && woke.len() < limit {
-            if w[i].0 == addr {
-                let (_, p) = w.swap_remove(i);
-                // SAFETY: waiting thread's record stays alive while parked in `WAITERS`.
-                let r = unsafe { &*p.0 };
-                r.woken.store(true, Ordering::Release);
-                woke.push(r.note.cap());
-            } else {
-                i += 1;
+    let bucket = bucket_for(addr);
+    let mut remaining = if all { usize::MAX } else { 1 };
+    let mut batch = [Cap::NONE; 16];
+    loop {
+        let mut count = 0usize;
+        {
+            let mut w = bucket.lock();
+            let mut i = 0;
+            while i < w.len() && count < batch.len() && remaining > 0 {
+                if w[i].0 == addr {
+                    let (_, p) = w.swap_remove(i);
+                    // SAFETY: waiting thread's record stays alive while parked in `WAITERS`.
+                    let r = unsafe { &*p.0 };
+                    r.woken.store(true, Ordering::Release);
+                    batch[count] = r.note.cap();
+                    count += 1;
+                    remaining -= 1;
+                } else {
+                    i += 1;
+                }
             }
         }
-    }
-    for c in woke {
-        let _ = sys::signal(c);
+        for &c in &batch[..count] {
+            let _ = sys::signal(c);
+        }
+        if count < batch.len() || remaining == 0 {
+            break;
+        }
     }
     0
 }
 
 pub fn sleep_ns(ns: u64) {
     let until = now().saturating_add(ns);
-    let note = me().note.cap();
+    let rec = me();
+    let note = rec.note.cap();
     while now() < until {
+        let t0 = now();
         let _ = sys::recv(note, Wait::Until(until.max(2)));
+        rec.blocked_ns.fetch_add(now().saturating_sub(t0), Ordering::Relaxed);
     }
 }
