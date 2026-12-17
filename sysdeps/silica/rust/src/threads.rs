@@ -79,6 +79,14 @@ pub fn now() -> u64 {
     silica_rt::clock().now()
 }
 
+/// Processor time the program has used: that of all its scheduling contexts.
+pub fn program_cpu_ns() -> u64 {
+    (0..silica_rt::thread::sched_count())
+        .filter_map(silica_rt::thread::sched_cap)
+        .filter_map(|c| silica_rt::sys::inspect_sched(c).ok())
+        .fold(0, |ns, s| ns.saturating_add(s.consumed))
+}
+
 pub fn thread_cpu_ns() -> u64 {
     if !is_ready() {
         return 0;

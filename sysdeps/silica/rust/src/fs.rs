@@ -96,7 +96,9 @@ pub enum Obj {
         done: bool,
         pending: VecDeque<Entry>,
     },
+    /// A directory of names only: the root, or the holder of a received object.
     Names {
+        path: String,
         next: usize,
         pending: VecDeque<Entry>,
     },
@@ -178,7 +180,16 @@ impl FdTable {
 }
 
 static FDS: Lock<FdTable> = Lock::new(FdTable::new());
-static DIRS: Lock<Vec<(String, Cap, bool)>> = Lock::new(Vec::new());
+static ROOTS: Lock<Vec<(String, Root)>> = Lock::new(Vec::new());
+
+/// What a top-level name of this program's file tree stands for.
+#[derive(Clone)]
+enum Root {
+    /// A directory granted at launch.
+    Dir { cap: Cap, readonly: bool },
+    /// A directory holding the one file or directory received while running.
+    Holder { name: String, cap: Cap, is_dir: bool, readonly: bool },
+}
 static CWD_PATH: Lock<String> = Lock::new(String::new());
 
 /// Initialize fds 0/1/2 and discover granted directory capabilities from
@@ -190,24 +201,24 @@ pub fn start() {
         fds.alloc(FdEntry { obj: Arc::new(Lock::new(Obj::Log)), cloexec: false });
         fds.alloc(FdEntry { obj: Arc::new(Lock::new(Obj::Log)), cloexec: false });
     }
-    let mut dirs = DIRS.lock();
+    let mut dirs = ROOTS.lock();
     let list = silica_rt::option("dirs").unwrap_or_default();
     let endpoint = |n| sys::inspect_slot(slots::SPACE, slots::FIRST_GRANT + n).ok().flatten().is_some_and(|i| i.ty == ObjectType::Endpoint);
     for (name, n) in crate::dir_grants::directories(list, endpoint) {
         let cap = Cap(slots::FIRST_GRANT + n);
         // Probe read-only status once at startup: `bundle:ro` and `:r` grants have no write scope.
         let readonly = name == "bundle" || probe_dir_readonly(cap);
-        dirs.push((String::from(name), cap, readonly));
+        dirs.push((String::from(name), Root::Dir { cap, readonly }));
     }
     let cwd = if let Some(c) = silica_rt::option("cwd") {
-        if dirs.iter().any(|(n, _, _)| n == c) {
+        if dirs.iter().any(|(n, _)| n == c) {
             let mut s = String::from("/");
             s.push_str(c);
             s
         } else {
             String::from("/")
         }
-    } else if let Some((first, _, _)) = dirs.first() {
+    } else if let Some((first, _)) = dirs.first() {
         let mut s = String::from("/");
         s.push_str(first);
         s
@@ -215,6 +226,34 @@ pub fn start() {
         String::from("/")
     };
     *CWD_PATH.lock() = cwd;
+}
+
+/// Give the file or directory capability `cap`, received while running, a path
+/// in this program's file tree for as long as the program runs.
+///
+/// The object sits alone in a directory of its own (`/picked-1/photo.png`), so
+/// its name is kept and two objects with the same name do not collide.
+pub fn name_cap(cap: Cap, name: &str, is_dir: bool) -> Result<String, i32> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+        return Err(EINVAL);
+    }
+    let readonly = if is_dir { probe_dir_readonly(cap) } else { probe_file_readonly(cap) };
+    let mut roots = ROOTS.lock();
+    let holder = (1u32..)
+        .map(|n| alloc::format!("picked-{n}"))
+        .find(|h| roots.iter().all(|(r, _)| r != h))
+        .ok_or(EMFILE)?;
+    let path = alloc::format!("/{holder}/{name}");
+    roots.push((holder, Root::Holder { name: String::from(name), cap, is_dir, readonly }));
+    Ok(path)
+}
+
+/// `sync` needs the write right and changes nothing in the file.
+fn probe_file_readonly(cap: Cap) -> bool {
+    matches!(
+        File::from(Channel::new(cap)).sync(),
+        Err(CallError::Transport(TransportError::PermissionDenied | TransportError::Revoked))
+    )
 }
 
 fn probe_dir_readonly(cap: Cap) -> bool {
@@ -389,6 +428,10 @@ fn transport_error(t: TransportError) -> i32 {
 
 enum Resolved {
     RootList,
+    /// The directory a received object sits in, holding that one entry.
+    Holder { path: String, entry: String, is_dir: bool },
+    /// A received file.
+    File { cap: Cap, readonly: bool },
     /// Relative walk anchored directly at an open `dirfd` capability (immune to parent rename).
     DirCap {
         base_fd: Fd,
@@ -422,10 +465,30 @@ fn resolve_abs_str(raw: &str) -> Result<Resolved, i32> {
     if parts.is_empty() {
         return Ok(Resolved::RootList);
     }
-    let grant = parts.remove(0);
-    let dirs = DIRS.lock();
-    let (cap, readonly) = dirs.iter().find(|(n, _, _)| n == &grant).map(|(_, c, ro)| (*c, *ro)).ok_or(ENOENT)?;
-    Ok(Resolved::Path { grant, root: cap, readonly, parts })
+    resolve_parts(parts)
+}
+
+/// Resolve a normalized, non-empty absolute path.
+fn resolve_parts(mut parts: Vec<String>) -> Result<Resolved, i32> {
+    let mut grant = parts.remove(0);
+    let root = ROOTS.lock().iter().find(|(n, _)| n == &grant).map(|(_, r)| r.clone()).ok_or(ENOENT)?;
+    match root {
+        Root::Dir { cap, readonly } => Ok(Resolved::Path { grant, root: cap, readonly, parts }),
+        Root::Holder { name, is_dir, .. } if parts.is_empty() => {
+            Ok(Resolved::Holder { path: format_path(&grant, &[]), entry: name, is_dir })
+        }
+        Root::Holder { name, cap, is_dir, readonly } => {
+            if parts.remove(0) != name {
+                return Err(ENOENT);
+            }
+            if is_dir {
+                grant.push('/');
+                grant.push_str(&name);
+                return Ok(Resolved::Path { grant, root: cap, readonly, parts });
+            }
+            if parts.is_empty() { Ok(Resolved::File { cap, readonly }) } else { Err(ENOTDIR) }
+        }
+    }
 }
 
 fn resolve_at(dirfd: i32, raw_bytes: &[u8]) -> Result<Resolved, i32> {
@@ -435,16 +498,17 @@ fn resolve_at(dirfd: i32, raw_bytes: &[u8]) -> Result<Resolved, i32> {
     }
     if dirfd != AT_FDCWD {
         let f = get(dirfd)?;
-        let (is_names, base_path, readonly) = {
+        let (names_at, base_path, readonly) = {
             let o = f.lock();
             match &*o {
                 Obj::Dir { path, readonly, .. } => (false, path.clone(), *readonly),
-                Obj::Names { .. } => (true, String::from("/"), true),
+                Obj::Names { path, .. } => (true, path.clone(), true),
                 _ => return Err(ENOTDIR),
             }
         };
-        if is_names {
-            let mut combined = String::from("/");
+        if names_at {
+            let mut combined = base_path;
+            combined.push('/');
             combined.push_str(raw);
             return resolve_abs_str(&combined);
         }
@@ -485,10 +549,7 @@ fn resolve_at(dirfd: i32, raw_bytes: &[u8]) -> Result<Resolved, i32> {
                 s => abs_parts.push(String::from(s)),
             }
         }
-        let grant = abs_parts.remove(0);
-        let dirs = DIRS.lock();
-        let (cap, ro) = dirs.iter().find(|(n, _, _)| n == &grant).map(|(_, c, ro)| (*c, *ro)).ok_or(ENOENT)?;
-        return Ok(Resolved::Path { grant, root: cap, readonly: ro, parts: abs_parts });
+        return resolve_parts(abs_parts);
     }
     let base_path = CWD_PATH.lock().clone();
     if base_path == "/" {
@@ -515,14 +576,10 @@ fn resolve_at(dirfd: i32, raw_bytes: &[u8]) -> Result<Resolved, i32> {
             s => parts.push(String::from(s)),
         }
     }
-    let grant = parts.remove(0);
-    let dirs = DIRS.lock();
-    let (cap, readonly) = dirs.iter().find(|(n, _, _)| n == &grant).map(|(_, c, ro)| (*c, *ro)).ok_or(ENOENT)?;
-    Ok(Resolved::Path { grant, root: cap, readonly, parts })
+    resolve_parts(parts)
 }
 
 enum Base {
-    Names,
     Granted(Cap),
     Opened(Handle),
 }
@@ -530,7 +587,6 @@ enum Base {
 impl Base {
     fn client(&self) -> Option<Dir> {
         match self {
-            Base::Names => None,
             Base::Granted(c) => Some(Dir::from(Channel::new(*c))),
             Base::Opened(h) => Some(Dir::from(Channel::new(h.cap()))),
         }
@@ -538,7 +594,6 @@ impl Base {
 
     fn into_obj(self, path: String, readonly: bool) -> Obj {
         match self {
-            Base::Names => Obj::Names { next: 0, pending: VecDeque::new() },
             Base::Granted(c) => {
                 Obj::Dir { d: Dir::from(Channel::new(c)), cap: c, path, readonly, cursor: 0, done: false, pending: VecDeque::new() }
             }
@@ -649,6 +704,20 @@ fn open_in_parent(mut d: Dir, last: &str, full: String, readonly: bool, flags: i
     Ok(add_with_flags(Obj::File { f, pos: 0, flags, bulk: None }, cloexec))
 }
 
+fn open_names(path: String, cloexec: bool) -> i32 {
+    add_with_flags(Obj::Names { path, next: 0, pending: VecDeque::new() }, cloexec)
+}
+
+/// Open a file that is reached by its own capability, not through a directory.
+fn open_received(cap: Cap, rights: u32, flags: i32, cloexec: bool) -> Result<i32, i32> {
+    let opened = File::from(Channel::new(cap)).restrict(rights).map_err(file_error)?.file;
+    let mut f = File::from(Channel::owned(opened));
+    if flags & O_TRUNC != 0 && rights & WRITE != 0 {
+        f.truncate(0).map_err(file_error)?;
+    }
+    Ok(add_with_flags(Obj::File { f, pos: 0, flags, bulk: None }, cloexec))
+}
+
 pub fn openat(dirfd: i32, path: &[u8], flags: i32) -> Result<i32, i32> {
     let cloexec = (flags & O_CLOEXEC) != 0;
     let acc = flags & O_ACCMODE;
@@ -657,7 +726,27 @@ pub fn openat(dirfd: i32, path: &[u8], flags: i32) -> Result<i32, i32> {
             if acc != O_RDONLY {
                 return Err(EISDIR);
             }
-            Ok(add_with_flags(Base::Names.into_obj(String::from("/"), true), cloexec))
+            Ok(open_names(String::from("/"), cloexec))
+        }
+        Resolved::Holder { path, .. } => {
+            if acc != O_RDONLY {
+                return Err(EISDIR);
+            }
+            Ok(open_names(path, cloexec))
+        }
+        Resolved::File { cap, .. } => {
+            if flags & O_DIRECTORY != 0 {
+                return Err(ENOTDIR);
+            }
+            if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+                return Err(EEXIST);
+            }
+            let rights = match acc {
+                O_RDONLY => READ,
+                O_WRONLY => WRITE,
+                _ => READ | WRITE,
+            };
+            open_received(cap, rights, flags, cloexec)
         }
         Resolved::DirCap { base_fd, base_path, readonly, mut parts } => {
             let full = format_rel_path(&base_path, &parts);
@@ -902,7 +991,8 @@ pub fn fsync(fd: i32) -> Result<(), i32> {
     let mut o = f.lock();
     match &mut *o {
         Obj::File { f, .. } => f.sync().map(drop).map_err(file_error),
-        _ => Ok(()),
+        Obj::Dir { d, .. } => d.sync().map(drop).map_err(dir_error),
+        _ => Err(EINVAL),
     }
 }
 
@@ -928,6 +1018,19 @@ fn stat_file(f: &mut File, readonly: bool) -> Result<StatInfo, i32> {
     Ok(StatInfo { id: s.id, size: s.size, modified_ns: s.modified_ns, kind: KIND_REG, readonly })
 }
 
+/// Names directories have no object of their own: their id is made from the
+/// path, so that two of them are not taken for the same directory.
+fn stat_names(path: &str) -> StatInfo {
+    let (id, size) = if path == "/" {
+        (0, ROOTS.lock().len() as u64)
+    } else {
+        // FNV-1a, with the top bit set: the ids file services give start at 1.
+        let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+        (hash | 1 << 63, 1)
+    };
+    StatInfo { id, size, modified_ns: 0, kind: KIND_DIR, readonly: true }
+}
+
 fn stat_dir(d: &mut Dir, readonly: bool) -> Result<StatInfo, i32> {
     let s = d.stat().map_err(dir_error)?.stat;
     Ok(StatInfo { id: s.id, size: s.size, modified_ns: s.modified_ns, kind: KIND_DIR, readonly })
@@ -942,7 +1045,7 @@ pub fn stat_fd(fd: i32) -> Result<StatInfo, i32> {
             stat_file(f, ro)
         }
         Obj::Dir { d, readonly, .. } => stat_dir(d, *readonly),
-        Obj::Names { .. } => Ok(StatInfo { id: 0, size: DIRS.lock().len() as u64, modified_ns: 0, kind: KIND_DIR, readonly: true }),
+        Obj::Names { path, .. } => Ok(stat_names(path)),
         Obj::PipeRead { .. } | Obj::PipeWrite { .. } => {
             Ok(StatInfo { id: 0, size: 0, modified_ns: 0, kind: KIND_FIFO, readonly: false })
         }
@@ -967,7 +1070,9 @@ fn stat_in_parent(mut d: Dir, last: &str, readonly: bool) -> Result<StatInfo, i3
 
 pub fn stat_path(dirfd: i32, path: &[u8]) -> Result<StatInfo, i32> {
     match resolve_at(dirfd, path)? {
-        Resolved::RootList => Ok(StatInfo { id: 0, size: DIRS.lock().len() as u64, modified_ns: 0, kind: KIND_DIR, readonly: true }),
+        Resolved::RootList => Ok(stat_names("/")),
+        Resolved::Holder { path, .. } => Ok(stat_names(&path)),
+        Resolved::File { cap, readonly } => stat_file(&mut File::from(Channel::new(cap)), readonly),
         Resolved::DirCap { base_fd, readonly, mut parts, .. } => {
             let Some(last) = parts.pop() else {
                 let base = walk_from_dirfd(&base_fd, &[])?;
@@ -1012,10 +1117,17 @@ pub fn read_entries(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
                 }
                 pending
             }
-            Obj::Names { next, pending } => {
-                let dirs = DIRS.lock();
-                pending.extend(dirs.iter().skip(*next).map(|d| Entry { name: d.0.clone(), id: 0, dir: true }));
-                *next = dirs.len();
+            Obj::Names { path, next, pending } => {
+                if path == "/" {
+                    let roots = ROOTS.lock();
+                    pending.extend(roots.iter().skip(*next).map(|(name, _)| Entry { name: name.clone(), id: 0, dir: true }));
+                    *next = roots.len();
+                } else if *next == 0
+                    && let Resolved::Holder { entry, is_dir, .. } = resolve_abs_str(path)?
+                {
+                    pending.push_back(Entry { name: entry, id: 0, dir: is_dir });
+                    *next = 1;
+                }
                 pending
             }
             _ => return Err(ENOTDIR),
@@ -1042,7 +1154,7 @@ pub fn read_entries(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
 
 pub fn mkdirat(dirfd: i32, path: &[u8]) -> Result<(), i32> {
     match resolve_at(dirfd, path)? {
-        Resolved::RootList => Err(EEXIST),
+        Resolved::RootList | Resolved::Holder { .. } | Resolved::File { .. } => Err(EEXIST),
         Resolved::DirCap { base_fd, mut parts, .. } => {
             let Some(last) = parts.pop() else { return Err(EEXIST) };
             let base = walk_from_dirfd(&base_fd, &parts)?;
@@ -1080,7 +1192,7 @@ fn unlink_in_parent(mut d: Dir, last: &str, flags: i32) -> Result<(), i32> {
 
 pub fn unlinkat(dirfd: i32, path: &[u8], flags: i32) -> Result<(), i32> {
     match resolve_at(dirfd, path)? {
-        Resolved::RootList => Err(EACCES),
+        Resolved::RootList | Resolved::Holder { .. } | Resolved::File { .. } => Err(EACCES),
         Resolved::DirCap { base_fd, mut parts, .. } => {
             let Some(last) = parts.pop() else { return Err(EACCES) };
             let base = walk_from_dirfd(&base_fd, &parts)?;
@@ -1098,7 +1210,7 @@ pub fn unlinkat(dirfd: i32, path: &[u8], flags: i32) -> Result<(), i32> {
 
 fn resolve_parent_and_name(dirfd: i32, path: &[u8]) -> Result<(Base, Option<Cap>, String), i32> {
     match resolve_at(dirfd, path)? {
-        Resolved::RootList => Err(EACCES),
+        Resolved::RootList | Resolved::Holder { .. } | Resolved::File { .. } => Err(EACCES),
         Resolved::DirCap { base_fd, mut parts, .. } => {
             let Some(name) = parts.pop() else { return Err(EACCES) };
             let parent = walk_from_dirfd(&base_fd, &parts)?;
@@ -1123,7 +1235,6 @@ pub fn renameat(olddirfd: i32, old_path: &[u8], newdirfd: i32, new_path: &[u8]) 
     let to_handle = match new_parent {
         Base::Opened(h) => h,
         Base::Granted(cap) => lend_cap(cap, Rights(Rights::WRITE.0 | Rights::GRANT.0)).ok_or(EMFILE)?,
-        Base::Names => return Err(EACCES),
     };
     let Some(mut old_dir) = old_parent.client() else { return Err(EACCES) };
     old_dir.rename_to(&old_name, to_handle, &new_name).map(drop).map_err(dir_error)
@@ -1145,6 +1256,11 @@ pub fn chdir(path: &[u8]) -> Result<(), i32> {
             *CWD_PATH.lock() = String::from("/");
             Ok(())
         }
+        Resolved::Holder { path, .. } => {
+            *CWD_PATH.lock() = path;
+            Ok(())
+        }
+        Resolved::File { .. } => Err(ENOTDIR),
         Resolved::DirCap { base_fd, base_path, parts, .. } => {
             let _ = walk_from_dirfd(&base_fd, &parts)?;
             *CWD_PATH.lock() = format_rel_path(&base_path, &parts);

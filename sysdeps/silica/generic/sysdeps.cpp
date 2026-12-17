@@ -145,6 +145,23 @@ int Sysdeps<ClockGet>::operator()(int clock, time_t *secs, long *nanos) {
 	return 0;
 }
 
+// What the kernel accounts to a program is its processor time. Its memory is
+// all there from the start, so it has no faults to count, and a child is the
+// business of the program that holds it.
+int Sysdeps<GetRusage>::operator()(int scope, struct rusage *usage) {
+	if (scope != RUSAGE_SELF && scope != RUSAGE_CHILDREN)
+		return EINVAL;
+	memset(usage, 0, sizeof(*usage));
+	if (scope == RUSAGE_CHILDREN)
+		return 0;
+	int64_t s = 0, n = 0;
+	if (int err = __silica_sys_clock_get(CLOCK_PROCESS_CPUTIME_ID, &s, &n))
+		return err;
+	usage->ru_utime.tv_sec = s;
+	usage->ru_utime.tv_usec = n / 1000;
+	return 0;
+}
+
 int Sysdeps<ClockGetres>::operator()(int clock, time_t *secs, long *nanos) {
 	(void)clock;
 	if (secs)

@@ -863,7 +863,7 @@ fn poll_connect_progress(s: &mut Socket) -> Result<bool, i32> {
         };
         return Ok(true);
     }
-    let _ = stream.sleep_write();
+    // The stack signals once when the connection is made, or ends.
     Ok(false)
 }
 

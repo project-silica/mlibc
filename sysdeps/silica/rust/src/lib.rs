@@ -235,8 +235,7 @@ pub unsafe extern "C" fn __silica_sys_clock_get(
         CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
             threads::now()
         }
-        CLOCK_PROCESS_CPUTIME_ID => silica_rt::sys::inspect_sched(silica_rt::slots::SCHED)
-            .map_or_else(|_| threads::thread_cpu_ns(), |s| s.consumed),
+        CLOCK_PROCESS_CPUTIME_ID => threads::program_cpu_ns(),
         CLOCK_THREAD_CPUTIME_ID => threads::thread_cpu_ns(),
         _ => return EINVAL,
     };

@@ -213,6 +213,38 @@ pub unsafe extern "C" fn __silica_sys_native_option(
     bytes.len() as isize
 }
 
+/// Give the file or directory capability in `slot`, received while running, a
+/// path in this program's file tree, and take the slot over. Writes the path to
+/// `out_ptr` and returns its length, or a negative error (the slot then stays
+/// the caller's).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_name_cap(
+    slot: u64,
+    name_ptr: *const u8,
+    name_len: usize,
+    is_dir: bool,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> isize {
+    /// `/picked-` and a 32-bit number and `/`, before the name.
+    const PREFIX: usize = 19;
+    if slot == 0 || name_ptr.is_null() || out_ptr.is_null() || out_cap < name_len.saturating_add(PREFIX) {
+        return -(EINVAL as isize);
+    }
+    // SAFETY: caller's name bytes.
+    let Ok(name) = core::str::from_utf8(unsafe { core::slice::from_raw_parts(name_ptr, name_len) }) else {
+        return -(EINVAL as isize);
+    };
+    match crate::fs::name_cap(Cap(slot), name, is_dir) {
+        Ok(path) => {
+            // SAFETY: caller's writable buffer of at least `out_cap` bytes, which the check above found large enough.
+            unsafe { core::ptr::copy_nonoverlapping(path.as_ptr(), out_ptr, path.len()) };
+            path.len() as isize
+        }
+        Err(e) => -(e as isize),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __silica_sys_native_cap_inspect(
     slot: u64,
