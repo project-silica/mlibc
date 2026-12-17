@@ -9,11 +9,17 @@
 extern "C" {
 #endif
 
+/* What __silica_sys_stat is asked about. */
+#define STAT_TARGET_PATH    1
+#define STAT_TARGET_FD      2
+#define STAT_TARGET_FD_PATH 3
+
 struct silica_stat_abi {
-	uint64_t id;
+	uint64_t volume; /* st_dev */
+	uint64_t id;     /* st_ino */
 	uint64_t size;
 	uint64_t modified_ns;
-	int32_t kind; /* 0=chr, 1=reg, 2=dir, 3=fifo, 4=sock */
+	uint32_t kind;   /* S_IF* */
 	int32_t readonly;
 };
 
@@ -85,7 +91,8 @@ int32_t __silica_sys_truncate(const char *path, uint64_t size);
 int32_t __silica_sys_ftruncate(int32_t fd, uint64_t size);
 int32_t __silica_sys_mkdirat(int32_t dirfd, const char *path, uint32_t mode);
 int32_t __silica_sys_unlinkat(int32_t dirfd, const char *path, int32_t flags);
-int32_t __silica_sys_renameat(int32_t olddirfd, const char *old_path, int32_t newdirfd, const char *new_path);
+int32_t __silica_sys_renameat(int32_t olddirfd, const char *old_path, int32_t newdirfd, const char *new_path, int32_t replace);
+int32_t __silica_sys_flock(int32_t fd, int32_t operation);
 int32_t __silica_sys_getcwd(char *buf, size_t size);
 int32_t __silica_sys_chdir(const char *path);
 int32_t __silica_sys_pipe(int32_t fds[2], int32_t flags);

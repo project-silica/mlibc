@@ -415,8 +415,10 @@ void swab(const void *__restrict __from, void *__restrict __to, ssize_t __size);
 int symlink(const char *__target, const char *__linkpath);
 int symlinkat(const char *__target, int __newdirfd, const char *__linkpath);
 long sysconf(int __name);
+#if __has_include(<abi-bits/termios.h>)
 pid_t tcgetpgrp(int __fd);
 int tcsetpgrp(int __fd, pid_t __pgrp);
+#endif
 int truncate(const char *__path, off_t __size);
 char *ttyname(int __fd);
 int ttyname_r(int __fd, char *__buf, size_t __size);
@@ -463,7 +465,9 @@ extern int optopt;
 #if defined(_DEFAULT_SOURCE) || (defined(__MLIBC_XOPEN) && __MLIBC_XOPEN < 600)
 int getdtablesize(void);
 int getpagesize(void);
+#if __has_include(<abi-bits/termios.h>)
 char *getpass(const char *__prompt);
+#endif
 int chroot(const char *__path);
 void *sbrk(intptr_t __increment);
 #endif /* defined(_DEFAULT_SOURCE) || (defined(__MLIBC_XOPEN) && __MLIBC_XOPEN < 600) */

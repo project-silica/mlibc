@@ -1,6 +1,6 @@
 //! In-process capability-scoped byte pipe with heap ring buffer, atomic PIPE_BUF, and futex/poll wakeups.
 
-use crate::errno::*;
+use libc::*;
 use crate::sync::Lock;
 use crate::threads;
 use alloc::boxed::Box;

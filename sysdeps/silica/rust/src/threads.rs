@@ -1,6 +1,6 @@
 //! Threads, TLS/TCB handoff, hashed zero-alloc futexes, and CPU/monotonic clocks on Silica.
 
-use crate::errno::*;
+use libc::*;
 use crate::sync::{Lock, SpinLock};
 use alloc::boxed::Box;
 use alloc::vec::Vec;

@@ -72,26 +72,13 @@ fn run_capture(cmd: &mut Command, label: &str) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-fn copy_tree_headers(src: &Path, dst: &Path) {
-    if !src.exists() {
-        return;
-    }
-    fs::create_dir_all(dst).unwrap();
-    for entry in fs::read_dir(src).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        let target = dst.join(entry.file_name());
-        let meta = fs::metadata(&path).unwrap();
-        if meta.is_dir() {
-            copy_tree_headers(&path, &target);
+fn for_each_header(dir: &Path, f: &mut dyn FnMut(&Path)) {
+    for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            for_each_header(&path, f);
         } else if path.extension().is_some_and(|e| e == "h") {
-            let needs_copy = match (fs::read(&path), fs::read(&target)) {
-                (Ok(a), Ok(b)) => a != b,
-                _ => true,
-            };
-            if needs_copy {
-                fs::copy(&path, &target).unwrap();
-            }
+            f(&path);
         }
     }
 }
@@ -186,21 +173,208 @@ fn write_configs(gen_static: &Path, gen_dynamic: &Path, sysroot_inc: &Path) {
     write_if_changed(&sysroot_inc.join("mlibc-config.h"), &cfg);
 }
 
+/// What POSIX has and Silica does not: System V and POSIX message queues,
+/// shared memory and semaphores, terminals, login records, asynchronous file
+/// I/O, saved machine contexts, device control, sockets in the file system, a
+/// system log beside standard error and raw network frames. Neither header nor function is there to call, so a
+/// program finds out when it is configured and not when it runs.
+const ABSENT_HEADERS: [&str; 20] = [
+    "aio.h",
+    "devctl.h",
+    "mqueue.h",
+    "net/if_arp.h",
+    "netinet/icmp6.h",
+    "netinet/if_ether.h",
+    "netinet/ip_icmp.h",
+    "sys/auxv.h",
+    "sys/ipc.h",
+    "sys/msg.h",
+    "sys/sem.h",
+    "sys/shm.h",
+    "sys/termios.h",
+    "sys/ttydefaults.h",
+    "sys/un.h",
+    "sys/syslog.h",
+    "syslog.h",
+    "termios.h",
+    "ucontext.h",
+    "utmpx.h",
+];
+const ABSENT_SOURCES: [&str; 11] = [
+    "aio.cpp",
+    "mqueue.cpp",
+    "posix_devctl.cpp",
+    "sys-ipc.cpp",
+    "sys-msg.cpp",
+    "sys-sem.cpp",
+    "sys-shm.cpp",
+    "syslog.cpp",
+    "termios.cpp",
+    "ucontext.cpp",
+    "utmpx.cpp",
+];
+
+/// The headers the C++ runtimes install beside these (`build_cxx_runtimes`).
+fn is_runtimes_header(rel: &Path) -> bool {
+    let first = rel.components().next().and_then(|c| c.as_os_str().to_str()).unwrap_or_default();
+    ["c++", "mach-o"].contains(&first) || ["unwind", "libunwind", "__libunwind"].iter().any(|p| first.starts_with(p))
+}
+
+/// Delete the headers below `dir` that are not in `want`: an include directory
+/// says what there is, and one left from an earlier build says it wrongly.
+fn sweep_headers(dir: &Path, root: &Path, want: &BTreeSet<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let rel = path.strip_prefix(root).unwrap();
+        if is_runtimes_header(rel) {
+            continue;
+        }
+        if path.is_dir() {
+            sweep_headers(&path, root, want);
+            let _ = fs::remove_dir(&path);
+        } else if !want.contains(rel) {
+            fs::remove_file(&path).unwrap();
+        }
+    }
+}
+
 fn install_headers(mlibc_root: &Path, sysroot_inc: &Path) {
-    fs::create_dir_all(sysroot_inc.join("bits")).unwrap();
-    fs::copy(mlibc_root.join("options/internal/include/stdint.h"), sysroot_inc.join("stdint.h")).unwrap();
-    copy_tree_headers(&mlibc_root.join("options/internal/include/bits"), &sysroot_inc.join("bits"));
+    let options = ["options/ansi/include", "options/posix/include", "options/elf/include", "options/lsb/include"];
+    let mut want = BTreeSet::from([PathBuf::from("mlibc-config.h")]);
+    let mut install = |from: PathBuf, rel: &Path| {
+        if !want.insert(rel.to_path_buf()) {
+            return;
+        }
+        let to = sysroot_inc.join(rel);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        let text = fs::read(&from).unwrap();
+        if fs::read(&to).ok().as_ref() != Some(&text) {
+            fs::write(&to, text).unwrap();
+        }
+    };
+    // Silica's own first: where it has a header, that is the one.
+    for dir in ["abi-bits", "sys"] {
+        let from = mlibc_root.join("sysdeps/silica/include").join(dir);
+        for_each_header(&from, &mut |p| install(p.to_path_buf(), &Path::new(dir).join(p.strip_prefix(&from).unwrap())));
+    }
+    install(mlibc_root.join("options/internal/include/stdint.h"), Path::new("stdint.h"));
+    let bits = mlibc_root.join("options/internal/include/bits");
+    for_each_header(&bits, &mut |p| install(p.to_path_buf(), &Path::new("bits").join(p.strip_prefix(&bits).unwrap())));
+    for option in options {
+        let from = mlibc_root.join(option);
+        for_each_header(&from, &mut |p| {
+            let rel = p.strip_prefix(&from).unwrap();
+            if !ABSENT_HEADERS.iter().any(|a| rel == Path::new(a)) {
+                install(p.to_path_buf(), rel);
+            }
+        });
+    }
+    sweep_headers(sysroot_inc, sysroot_inc, &want);
+}
 
-    copy_tree_headers(&mlibc_root.join("options/ansi/include"), sysroot_inc);
-    copy_tree_headers(&mlibc_root.join("options/posix/include"), sysroot_inc);
-    copy_tree_headers(&mlibc_root.join("options/elf/include"), sysroot_inc);
-    copy_tree_headers(&mlibc_root.join("options/lsb/include"), sysroot_inc);
-    copy_tree_headers(&mlibc_root.join("sysdeps/silica/include/abi-bits"), &sysroot_inc.join("abi-bits"));
+/// The C type of a field of Rust type `ty` named `name`, as a declaration.
+fn c_field(ty: &str, name: &str) -> String {
+    if let Some((elem, len)) = ty.strip_prefix('[').and_then(|t| t.strip_suffix(']')).and_then(|t| t.split_once(';')) {
+        return c_field(elem.trim(), &format!("{name}[{}]", len.trim()));
+    }
+    if let Some(to) = ty.strip_prefix("*mut ").or_else(|| ty.strip_prefix("*const ")) {
+        return c_field(to, &format!("*{name}"));
+    }
+    let c = match ty {
+        "c_void" => "void",
+        "c_char" => "char",
+        "c_short" | "i16" => "short",
+        "c_int" | "i32" => "int",
+        "c_uint" | "u32" => "unsigned",
+        "c_long" | "i64" => "long",
+        "c_ulong" | "u64" | "usize" => "unsigned long",
+        "u16" => "unsigned short",
+        "u8" => "unsigned char",
+        "timespec" | "iovec" | "in_addr" | "in6_addr" => return format!("struct {ty} {name}"),
+        other => other,
+    };
+    format!("{c} {name}")
+}
 
-    // Native Silica sys/ headers (zero host/glibc copies).
-    fs::create_dir_all(sysroot_inc.join("sys")).unwrap();
-    fs::copy(mlibc_root.join("sysdeps/silica/include/sys/ioctl.h"), sysroot_inc.join("sys/ioctl.h")).unwrap();
-    fs::copy(mlibc_root.join("sysdeps/silica/include/sys/random.h"), sysroot_inc.join("sys/random.h")).unwrap();
+/// `SockaddrIn6` as C spells it: `sockaddr_in6`.
+fn c_name(name: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c.is_ascii_uppercase() && i != 0 {
+            out.push('_');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+/// The Rust source `file` declares the C library's constants and structures
+/// for programs that cannot include its headers: have the compiler compare
+/// each with the header's.
+fn check_rust_abi(arch: Arch, file: &Path, llvm_bin: &Path, sysroot_inc: &Path, abi_inc: &Path, build_dir: &Path) {
+    let text = fs::read_to_string(file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+    let mut c = String::from("#define _GNU_SOURCE 1\n");
+    for header in [
+        "dirent.h", "dlfcn.h", "elf.h", "errno.h", "fcntl.h", "limits.h", "netinet/in.h", "netinet/tcp.h", "poll.h", "pthread.h",
+        "signal.h", "stddef.h", "stdio.h", "stdlib.h", "sys/file.h", "sys/ioctl.h", "sys/mman.h", "sys/socket.h", "sys/stat.h",
+        "sys/time.h", "sys/uio.h", "time.h", "unistd.h", "silica/sysdeps_abi.h",
+    ] {
+        c.push_str(&format!("#include <{header}>\n"));
+    }
+    let (mut constants, mut structs) = (0, 0);
+    for line in text.lines() {
+        let Some((name, rest)) = line.trim().strip_prefix("pub const ").and_then(|l| l.split_once(':')) else { continue };
+        let Some((_, value)) = rest.split_once('=') else { continue };
+        let value = value.split(';').next().unwrap().trim();
+        if value.contains(" as ") {
+            continue;
+        }
+        c.push_str(&format!(
+            "#ifndef {name}\n#error \"no {name} in C\"\n#else\n_Static_assert({name} == {value}, \"{name}\");\n#endif\n"
+        ));
+        constants += 1;
+    }
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("pub struct ") {
+        rest = &rest[at + "pub struct ".len()..];
+        let Some((name, after)) = rest.split_once(" {") else { break };
+        let body = after.split('}').next().unwrap();
+        let (rust, name) = (name.to_string(), if name.contains(|c: char| c.is_ascii_uppercase()) { c_name(name) } else { name.into() });
+        // Opaque here, or only the start of what C has.
+        if name == "dirent_header" || name.contains("_t") {
+            continue;
+        }
+        let fields: Vec<(&str, &str)> = body
+            .lines()
+            .filter_map(|l| l.trim().trim_end_matches(',').split_once(": "))
+            .map(|(f, t)| (f.trim_start_matches("pub "), t))
+            .collect();
+        let decl: String = fields.iter().map(|(f, t)| format!("{}; ", c_field(t, &format!("r_{f}")))).collect();
+        c.push_str(&format!("struct rust_{rust} {{ {decl}}};\n"));
+        c.push_str(&format!("_Static_assert(sizeof(struct rust_{rust}) <= sizeof(struct {name}), \"size of {name}\");\n"));
+        for (f, _) in fields.iter().filter(|(f, _)| !["s6_addr", "raw"].contains(f) && !f.starts_with('_')) {
+            c.push_str(&format!(
+                "_Static_assert(offsetof(struct rust_{rust}, r_{f}) == offsetof(struct {name}, {f}) && sizeof(((struct rust_{rust} *)0)->r_{f}) == sizeof(((struct {name} *)0)->{f}), \"{name}.{f}\");\n"
+            ));
+        }
+        structs += 1;
+    }
+    let src = build_dir.join("rust-abi.c");
+    fs::write(&src, c).unwrap();
+    run(
+        Command::new(llvm_bin.join("clang")).args([
+            &format!("--target={}", arch.triple()),
+            "-fsyntax-only",
+            "-ferror-limit=0",
+            "-isystem",
+            sysroot_inc.to_str().unwrap(),
+            "-I",
+            abi_inc.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ]),
+        &format!("{}: not what the C headers say", file.display()),
+    );
+    eprintln!("[build-sysroot] {}: {constants} constants and {structs} structures are the C headers'", file.display());
 }
 
 fn build_rust_sysdeps(arch: Arch, mlibc_root: &Path, ws_root: &Path, build_dir: &Path, llvm_bin: &Path) -> PathBuf {
@@ -372,7 +546,6 @@ fn collect_sources(arch: Arch, mlibc_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>
         PathBuf::from(format!("options/internal/{a}/fenv.S")),
         PathBuf::from("options/elf/generic/startup.cpp"),
         PathBuf::from("options/elf/generic/phdr.cpp"),
-        PathBuf::from("options/lsb/generic/auxv.cpp"),
         PathBuf::from("options/lsb/generic/dso_exit.cpp"),
         PathBuf::from("options/lsb/generic/tls.cpp"),
         PathBuf::from("sysdeps/silica/generic/entry.cpp"),
@@ -413,7 +586,7 @@ fn collect_sources(arch: Arch, mlibc_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>
     }
     for entry in fs::read_dir(mlibc_root.join("options/posix/generic")).unwrap() {
         let p = entry.unwrap().path();
-        if p.extension().is_some_and(|e| e == "cpp") {
+        if p.extension().is_some_and(|e| e == "cpp") && !ABSENT_SOURCES.iter().any(|a| p.ends_with(a)) {
             libc_cpp_and_s.push(p.strip_prefix(mlibc_root).unwrap().to_path_buf());
         }
     }
@@ -578,7 +751,10 @@ fn build_cxx_runtimes(arch: Arch, ws_root: &Path, llvm_bin: &Path, out_sysroot: 
 
     eprintln!("[build-sysroot] building libunwind, libc++abi, and libc++ natively for {}", arch.triple());
     run(
+        // What an earlier build found the C library to have says nothing of
+        // this one.
         Command::new("cmake").args([
+            "--fresh",
             "-G",
             "Ninja",
             "-S",
@@ -663,6 +839,7 @@ fn build_cxx_runtimes(arch: Arch, ws_root: &Path, llvm_bin: &Path, out_sysroot: 
 fn main() {
     let mut with_cxx = true;
     let mut headers_only = false;
+    let mut check_abi = Vec::new();
     let mut arch = Arch::X86_64;
     let mut positional = Vec::new();
     let mut it = env::args().skip(1);
@@ -671,6 +848,7 @@ fn main() {
             "--with-cxx" => with_cxx = true,
             "--no-cxx" => with_cxx = false,
             "--headers-only" => headers_only = true,
+            "--check-abi" => check_abi.push(PathBuf::from(it.next().expect("--check-abi requires a Rust file"))),
             "--arch" => {
                 let v = it.next().expect("--arch requires x86_64 or aarch64");
                 arch = Arch::from_str(&v);
@@ -715,6 +893,11 @@ fn main() {
     let gen_dynamic = build_dir.join("gen-dynamic");
     write_configs(&gen_static, &gen_dynamic, &sysroot_inc);
     install_headers(&mlibc_root, &sysroot_inc);
+
+    check_abi.push(mlibc_root.join("crates/libc/src/silica.rs"));
+    for file in &check_abi {
+        check_rust_abi(arch, file, &llvm_bin, &sysroot_inc, &mlibc_root.join("sysdeps/silica/include"), &build_dir);
+    }
 
     // The compiler's own runtime is built against these headers, and libc links that runtime.
     if headers_only {

@@ -499,7 +499,6 @@ int pthread_getschedparam(pthread_t thread, int *policy, struct sched_param *par
 namespace {
 
 	void sigcancel_handler(int signal, siginfo_t *info, void *ucontext) {
-		ucontext_t *uctx = static_cast<ucontext_t*>(ucontext);
 		// The function could be called from other signals, or from another
 		// process, in which case we should do nothing.
 		if (signal != SIGCANCEL || info->si_pid != getpid() ||
@@ -526,9 +525,14 @@ namespace {
 		 * The mlibc::sys_before_cancellable_syscall sysdep should return 1 when the
 		 * program counter is between the 'canellable_syscall' and 'end_cancellable_syscall' label.
 		 */
+#if !__MLIBC_NO_UCONTEXT
 		if (!(old_value & tcbCancelAsyncBit) &&
-				mlibc::IsImplemented<BeforeCancellableSyscall> && !mlibc::sysdep_or_enosys<BeforeCancellableSyscall>(uctx))
+				mlibc::IsImplemented<BeforeCancellableSyscall>
+				&& !mlibc::sysdep_or_enosys<BeforeCancellableSyscall>(static_cast<ucontext_t *>(ucontext)))
 			return;
+#else
+		(void)ucontext;
+#endif
 
 		int bitmask = tcbCancelTriggerBit | tcbCancelingBit;
 		while (1) {

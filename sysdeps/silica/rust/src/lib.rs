@@ -15,7 +15,7 @@
 extern crate alloc;
 
 mod dir_grants;
-mod errno;
+mod flock;
 mod fs;
 mod loader;
 mod mem;
@@ -28,7 +28,7 @@ mod threads;
 use alloc::vec::Vec;
 use core::ffi::{CStr, c_char, c_void};
 use core::sync::atomic::{AtomicU64, Ordering};
-use errno::*;
+use libc::*;
 use silica_rt::ProcessInfo;
 
 static NUM_CPUS: AtomicU64 = AtomicU64::new(1);
@@ -100,29 +100,21 @@ fn build_entry_stack(info: &'static ProcessInfo) -> *const usize {
         stack.push(owned[idx].as_ptr() as usize);
     }
     stack.push(0);
-    // auxv: AT_PHDR (3), AT_PHENT (4), AT_PHNUM (5), AT_PAGESZ (6), AT_BASE (7), AT_ENTRY (9), AT_RANDOM (25), AT_NULL (0)
+    let mut aux = |tag: c_ulong, value: usize| stack.extend([tag as usize, value]);
     if info.phdr != 0 && info.phnum != 0 {
-        stack.push(3);
-        stack.push(info.phdr as usize);
-        stack.push(4);
-        stack.push(info.phent as usize);
-        stack.push(5);
-        stack.push(info.phnum as usize);
+        aux(AT_PHDR, info.phdr as usize);
+        aux(AT_PHENT, info.phent as usize);
+        aux(AT_PHNUM, info.phnum as usize);
     }
-    stack.push(6);
-    stack.push(4096);
+    aux(AT_PAGESZ, 4096);
     if info.interp_base != 0 {
-        stack.push(7);
-        stack.push(info.interp_base as usize);
+        aux(AT_BASE, info.interp_base as usize);
     }
     if info.entry != 0 {
-        stack.push(9);
-        stack.push(info.entry as usize);
+        aux(AT_ENTRY, info.entry as usize);
     }
-    stack.push(25);
-    stack.push(rand_ptr);
-    stack.push(0);
-    stack.push(0);
+    aux(AT_RANDOM, rand_ptr);
+    aux(AT_NULL, 0);
 
     stack.leak().as_ptr()
 }
@@ -210,14 +202,6 @@ pub extern "C" fn __silica_sys_mem_available() -> u64 {
     silica_rt::mem::available()
 }
 
-const CLOCK_REALTIME: i32 = 0;
-const CLOCK_MONOTONIC: i32 = 1;
-const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
-const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
-const CLOCK_MONOTONIC_RAW: i32 = 4;
-const CLOCK_REALTIME_COARSE: i32 = 5;
-const CLOCK_MONOTONIC_COARSE: i32 = 6;
-const CLOCK_BOOTTIME: i32 = 7;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __silica_sys_clock_get(
@@ -478,10 +462,11 @@ pub unsafe extern "C" fn __silica_sys_thread_getname(
 
 #[repr(C)]
 pub struct SilicaStatAbi {
+    pub volume: u64,
     pub id: u64,
     pub size: u64,
     pub modified_ns: u64,
-    pub kind: i32,
+    pub kind: u32,
     pub readonly: i32,
 }
 
@@ -659,7 +644,7 @@ pub unsafe extern "C" fn __silica_sys_stat(
         return EFAULT;
     }
     let r = match target {
-        1 => unsafe { c_bytes(path) }.and_then(|p| fs::stat_path(fs::AT_FDCWD, p)),
+        1 => unsafe { c_bytes(path) }.and_then(|p| fs::stat_path(AT_FDCWD, p)),
         2 => fs::stat_fd(fd),
         3 => unsafe { c_bytes(path) }.and_then(|p| fs::stat_path(fd, p)),
         _ => Err(EINVAL),
@@ -669,6 +654,7 @@ pub unsafe extern "C" fn __silica_sys_stat(
             // SAFETY: caller's output struct.
             unsafe {
                 out.write(SilicaStatAbi {
+                    volume: s.volume,
                     id: s.id,
                     size: s.size,
                     modified_ns: s.modified_ns,
@@ -786,6 +772,7 @@ pub unsafe extern "C" fn __silica_sys_renameat(
     old_path: *const c_char,
     newdirfd: i32,
     new_path: *const c_char,
+    replace: i32,
 ) -> i32 {
     // SAFETY: caller's C strings.
     let Ok(old) = (unsafe { c_bytes(old_path) }) else {
@@ -794,9 +781,12 @@ pub unsafe extern "C" fn __silica_sys_renameat(
     let Ok(new) = (unsafe { c_bytes(new_path) }) else {
         return EFAULT;
     };
-    fs::renameat(olddirfd, old, newdirfd, new)
-        .err()
-        .unwrap_or(0)
+    fs::renameat(olddirfd, old, newdirfd, new, replace != 0).err().unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __silica_sys_flock(fd: i32, operation: i32) -> i32 {
+    flock::flock(fd, operation).err().unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -1010,7 +1000,7 @@ pub unsafe extern "C" fn __silica_sys_setsockopt(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __silica_sys_poll(
-    fds: *mut net::PollFd,
+    fds: *mut libc::pollfd,
     count: usize,
     timeout_ns: i64,
     num_events: *mut i32,

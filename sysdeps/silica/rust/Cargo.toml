@@ -9,6 +9,7 @@ description = "Silica native mlibc sysdeps backend over libsys, silica-rt, and S
 crate-type = ["staticlib"]
 
 [dependencies]
+libc = { path = "../../../crates/libc", default-features = false }
 silica-rt = { path = "../../../../system/rt" }
 silica-proc = { path = "../../../../system/proc" }
 silica-idl-rt = { path = "../../../../idl/rt" }

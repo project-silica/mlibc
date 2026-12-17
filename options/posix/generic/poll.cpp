@@ -1,6 +1,7 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <signal.h>
 
 #include <bits/ensure.h>
 #include <mlibc/all-sysdeps.hpp>

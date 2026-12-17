@@ -6,13 +6,13 @@
 //! Any `..` escape or revoked capability fails closed with `EACCES`.
 #![allow(dead_code)]
 
-use crate::errno::*;
 use crate::pipe::{self, ReadEnd, WriteEnd};
 use crate::sync::Lock;
 use alloc::collections::{BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use libc::*;
 use silica_idl_rt::{CallError, TransportError};
 use silica_protocols::fs::directory::{self as dir, EntryKind, Error as DirError};
 use silica_protocols::fs::file::{self as file, Error as FileError};
@@ -31,50 +31,21 @@ const ALL: u32 = 0x0f;
 const CHUNK: usize = 4096;
 const BULK_BITS: u8 = 16;
 
-pub const O_ACCMODE: i32 = 0o3;
-pub const O_RDONLY: i32 = 0;
-pub const O_WRONLY: i32 = 1;
-pub const O_RDWR: i32 = 2;
-pub const O_CREAT: i32 = 0o100;
-pub const O_EXCL: i32 = 0o200;
-pub const O_TRUNC: i32 = 0o1000;
-pub const O_APPEND: i32 = 0o2000;
-pub const O_NONBLOCK: i32 = 0o4000;
-pub const O_DIRECTORY: i32 = 0o200000;
-pub const O_CLOEXEC: i32 = 0o2000000;
-
-pub const AT_FDCWD: i32 = -100;
-pub const AT_REMOVEDIR: i32 = 0x200;
-
-pub const SEEK_SET: i32 = 0;
-pub const SEEK_CUR: i32 = 1;
-pub const SEEK_END: i32 = 2;
-
-pub const F_DUPFD: i32 = 0;
-pub const F_GETFD: i32 = 1;
-pub const F_SETFD: i32 = 2;
-pub const F_GETFL: i32 = 3;
-pub const F_SETFL: i32 = 4;
-pub const F_DUPFD_CLOEXEC: i32 = 1030;
-pub const FD_CLOEXEC: i32 = 1;
-
 pub struct Entry {
     pub name: String,
     pub id: u64,
     pub dir: bool,
 }
 
-pub const KIND_CHR: i32 = 0;
-pub const KIND_REG: i32 = 1;
-pub const KIND_DIR: i32 = 2;
-pub const KIND_FIFO: i32 = 3;
-pub const KIND_SOCK: i32 = 4;
-
 pub struct StatInfo {
+    /// The volume: the kernel's number for the endpoint of the service that
+    /// holds it, which every capability to the volume's objects is one to.
+    pub volume: u64,
     pub id: u64,
     pub size: u64,
     pub modified_ns: u64,
-    pub kind: i32,
+    /// One of the `S_IF*`.
+    pub kind: mode_t,
     pub readonly: bool,
 }
 
@@ -83,9 +54,11 @@ pub enum Obj {
     Log,
     File {
         f: File,
+        cap: Cap,
         pos: u64,
         flags: i32,
         bulk: Option<Memory>,
+        lock: Arc<crate::flock::FileLock>,
     },
     Dir {
         d: Dir,
@@ -136,21 +109,15 @@ impl FdTable {
         Self { slots: Vec::new(), free: BTreeSet::new() }
     }
 
-    fn alloc(&mut self, entry: FdEntry) -> i32 {
-        if let Some(i) = self.free.pop_first() {
-            self.slots[i] = Some(entry);
-            return i as i32;
-        }
-        let i = self.slots.len();
-        self.slots.push(Some(entry));
-        i as i32
-    }
-
-    fn alloc_from(&mut self, min_idx: usize, entry: FdEntry) -> i32 {
+    /// The lowest free descriptor from `min_idx` up.
+    fn alloc_from(&mut self, min_idx: usize, entry: FdEntry) -> Result<i32, i32> {
         if let Some(&i) = self.free.range(min_idx..).next() {
             self.free.remove(&i);
             self.slots[i] = Some(entry);
-            return i as i32;
+            return Ok(i as i32);
+        }
+        if self.slots.len().max(min_idx) >= OPEN_MAX as usize {
+            return Err(EMFILE);
         }
         while self.slots.len() < min_idx {
             let idx = self.slots.len();
@@ -159,7 +126,7 @@ impl FdTable {
         }
         let i = self.slots.len();
         self.slots.push(Some(entry));
-        i as i32
+        Ok(i as i32)
     }
 
     fn set(&mut self, idx: usize, entry: FdEntry) -> Option<FdEntry> {
@@ -197,9 +164,9 @@ static CWD_PATH: Lock<String> = Lock::new(String::new());
 pub fn start() {
     {
         let mut fds = FDS.lock();
-        fds.alloc(FdEntry { obj: Arc::new(Lock::new(Obj::Empty)), cloexec: false });
-        fds.alloc(FdEntry { obj: Arc::new(Lock::new(Obj::Log)), cloexec: false });
-        fds.alloc(FdEntry { obj: Arc::new(Lock::new(Obj::Log)), cloexec: false });
+        for (fd, obj) in [Obj::Empty, Obj::Log, Obj::Log].into_iter().enumerate() {
+            fds.set(fd, FdEntry { obj: Arc::new(Lock::new(obj)), cloexec: false });
+        }
     }
     let mut dirs = ROOTS.lock();
     let list = silica_rt::option("dirs").unwrap_or_default();
@@ -277,25 +244,24 @@ pub fn get(fd: i32) -> Result<Fd, i32> {
         .ok_or(EBADF)
 }
 
-pub fn add_with_flags(obj: Obj, cloexec: bool) -> i32 {
+pub fn add(obj: Obj, cloexec: bool) -> Result<i32, i32> {
     let entry = FdEntry { obj: Arc::new(Lock::new(obj)), cloexec };
-    FDS.lock().alloc(entry)
-}
-
-pub fn add(obj: Obj) -> i32 {
-    add_with_flags(obj, false)
+    FDS.lock().alloc_from(0, entry)
 }
 
 pub fn dup(fd: i32, flags: i32, min_fd: i32) -> Result<i32, i32> {
     let min_idx = usize::try_from(min_fd).map_err(|_| EINVAL)?;
     let obj = get(fd)?;
     let cloexec = (flags & O_CLOEXEC) != 0;
-    Ok(FDS.lock().alloc_from(min_idx, FdEntry { obj, cloexec }))
+    if min_idx >= OPEN_MAX as usize {
+        return Err(EINVAL);
+    }
+    FDS.lock().alloc_from(min_idx, FdEntry { obj, cloexec })
 }
 
 pub fn dup2(fd: i32, flags: i32, newfd: i32) -> Result<(), i32> {
     let idx = usize::try_from(newfd).map_err(|_| EBADF)?;
-    if idx > 4096 {
+    if idx >= OPEN_MAX as usize {
         return Err(EBADF);
     }
     let obj = get(fd)?;
@@ -365,7 +331,7 @@ pub fn fcntl(fd: i32, cmd: i32, arg: i64) -> Result<i32, i32> {
                 _ => Ok(0),
             }
         }
-        _ => Err(ENOSYS),
+        _ => Err(EINVAL),
     }
 }
 
@@ -373,8 +339,10 @@ pub fn pipe(flags: i32) -> Result<(i32, i32), i32> {
     let nb = (flags & O_NONBLOCK) != 0;
     let ce = (flags & O_CLOEXEC) != 0;
     let (r, w) = pipe::pair();
-    let rfd = add_with_flags(Obj::PipeRead { end: r, nonblocking: nb }, ce);
-    let wfd = add_with_flags(Obj::PipeWrite { end: w, nonblocking: nb }, ce);
+    let rfd = add(Obj::PipeRead { end: r, nonblocking: nb }, ce)?;
+    let wfd = add(Obj::PipeWrite { end: w, nonblocking: nb }, ce).inspect_err(|_| {
+        let _ = close(rfd);
+    })?;
     Ok((rfd, wfd))
 }
 
@@ -395,10 +363,13 @@ fn dir_error(e: CallError<DirError>) -> i32 {
             DirError::NotADirectory => ENOTDIR,
             DirError::NotAFile => EISDIR,
             DirError::NotEmpty => ENOTEMPTY,
-            DirError::InvalidName | DirError::Invalid => EINVAL,
+            DirError::InvalidName => EINVAL,
+            DirError::Invalid => EXDEV,
+            DirError::Corrupt => EBADMSG,
+            DirError::NoVolume => ENODEV,
             DirError::NoSpace => ENOSPC,
             DirError::ReadOnly => EROFS,
-            DirError::NoRoom => EMFILE,
+            DirError::NoRoom => ENFILE,
             DirError::WrongKey => EACCES,
             _ => EIO,
         },
@@ -406,13 +377,16 @@ fn dir_error(e: CallError<DirError>) -> i32 {
     }
 }
 
-fn file_error(e: CallError<FileError>) -> i32 {
+pub fn file_error(e: CallError<FileError>) -> i32 {
     match e {
         CallError::Error(e) => match e {
             FileError::Invalid => EINVAL,
             FileError::NoSpace => ENOSPC,
             FileError::ReadOnly => EROFS,
-            FileError::NoRoom => EMFILE,
+            FileError::NoRoom => ENFILE,
+            FileError::Corrupt => EBADMSG,
+            FileError::NoVolume => ENODEV,
+            FileError::Gone => ESTALE,
             _ => EIO,
         },
         CallError::Transport(t) => transport_error(t),
@@ -585,6 +559,13 @@ enum Base {
 }
 
 impl Base {
+    fn cap(&self) -> Cap {
+        match self {
+            Base::Granted(c) => *c,
+            Base::Opened(h) => h.cap(),
+        }
+    }
+
     fn client(&self) -> Option<Dir> {
         match self {
             Base::Granted(c) => Some(Dir::from(Channel::new(*c))),
@@ -675,13 +656,10 @@ fn open_in_parent(mut d: Dir, last: &str, full: String, readonly: bool, flags: i
     let acc = flags & O_ACCMODE;
     if flags & O_DIRECTORY != 0 {
         let h = d.open_dir(last, ALL).map_err(dir_error)?.dir;
-        return Ok(add_with_flags(Base::Opened(h).into_obj(full, readonly), cloexec));
+        return add(Base::Opened(h).into_obj(full, readonly), cloexec);
     }
-    let rights = match acc {
-        O_RDONLY => READ,
-        O_WRONLY if (flags & O_APPEND) == 0 => WRITE,
-        _ => READ | WRITE,
-    };
+    // The modes are the rights; appending also reads where the file ends.
+    let rights = acc as u32 | if flags & O_APPEND != 0 { READ } else { 0 };
     let opened = if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
         d.create_file(last).map(|r| r.file)
     } else {
@@ -692,47 +670,50 @@ fn open_in_parent(mut d: Dir, last: &str, full: String, readonly: bool, flags: i
             Err(CallError::Error(DirError::NotFound)) if flags & O_CREAT != 0 => d.create_file(last).map(|r| r.file),
             Err(CallError::Error(DirError::NotAFile)) if acc == O_RDONLY => {
                 let h = d.open_dir(last, ALL).map_err(dir_error)?.dir;
-                return Ok(add_with_flags(Base::Opened(h).into_obj(full, readonly), cloexec));
+                return add(Base::Opened(h).into_obj(full, readonly), cloexec);
             }
             r => r.map(|r| r.file),
         }
     };
-    let mut f = File::from(Channel::owned(opened.map_err(dir_error)?));
-    if flags & O_TRUNC != 0 && acc != O_RDONLY {
-        f.truncate(0).map_err(file_error)?;
-    }
-    Ok(add_with_flags(Obj::File { f, pos: 0, flags, bulk: None }, cloexec))
+    add_file(opened.map_err(dir_error)?, flags, cloexec)
 }
 
-fn open_names(path: String, cloexec: bool) -> i32 {
-    add_with_flags(Obj::Names { path, next: 0, pending: VecDeque::new() }, cloexec)
+fn add_file(file: Handle, flags: i32, cloexec: bool) -> Result<i32, i32> {
+    let cap = file.cap();
+    let mut f = File::from(Channel::owned(file));
+    if flags & O_TRUNC != 0 && flags & O_ACCMODE != O_RDONLY {
+        f.truncate(0).map_err(file_error)?;
+    }
+    add(Obj::File { f, cap, pos: 0, flags, bulk: None, lock: Arc::default() }, cloexec)
+}
+
+fn open_names(path: String, cloexec: bool) -> Result<i32, i32> {
+    add(Obj::Names { path, next: 0, pending: VecDeque::new() }, cloexec)
 }
 
 /// Open a file that is reached by its own capability, not through a directory.
 fn open_received(cap: Cap, rights: u32, flags: i32, cloexec: bool) -> Result<i32, i32> {
-    let opened = File::from(Channel::new(cap)).restrict(rights).map_err(file_error)?.file;
-    let mut f = File::from(Channel::owned(opened));
-    if flags & O_TRUNC != 0 && rights & WRITE != 0 {
-        f.truncate(0).map_err(file_error)?;
-    }
-    Ok(add_with_flags(Obj::File { f, pos: 0, flags, bulk: None }, cloexec))
+    add_file(File::from(Channel::new(cap)).restrict(rights).map_err(file_error)?.file, flags, cloexec)
 }
 
 pub fn openat(dirfd: i32, path: &[u8], flags: i32) -> Result<i32, i32> {
     let cloexec = (flags & O_CLOEXEC) != 0;
     let acc = flags & O_ACCMODE;
+    if acc == 0 {
+        return Err(EINVAL);
+    }
     match resolve_at(dirfd, path)? {
         Resolved::RootList => {
             if acc != O_RDONLY {
                 return Err(EISDIR);
             }
-            Ok(open_names(String::from("/"), cloexec))
+            open_names(String::from("/"), cloexec)
         }
         Resolved::Holder { path, .. } => {
             if acc != O_RDONLY {
                 return Err(EISDIR);
             }
-            Ok(open_names(path, cloexec))
+            open_names(path, cloexec)
         }
         Resolved::File { cap, .. } => {
             if flags & O_DIRECTORY != 0 {
@@ -741,12 +722,7 @@ pub fn openat(dirfd: i32, path: &[u8], flags: i32) -> Result<i32, i32> {
             if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
                 return Err(EEXIST);
             }
-            let rights = match acc {
-                O_RDONLY => READ,
-                O_WRONLY => WRITE,
-                _ => READ | WRITE,
-            };
-            open_received(cap, rights, flags, cloexec)
+            open_received(cap, acc as u32, flags, cloexec)
         }
         Resolved::DirCap { base_fd, base_path, readonly, mut parts } => {
             let full = format_rel_path(&base_path, &parts);
@@ -755,7 +731,7 @@ pub fn openat(dirfd: i32, path: &[u8], flags: i32) -> Result<i32, i32> {
                     return Err(EISDIR);
                 }
                 let base = walk_from_dirfd(&base_fd, &[])?;
-                return Ok(add_with_flags(base.into_obj(full, readonly), cloexec));
+                return add(base.into_obj(full, readonly), cloexec);
             };
             let base = walk_from_dirfd(&base_fd, &parts)?;
             let Some(d) = base.client() else { return Err(ENOENT) };
@@ -767,7 +743,7 @@ pub fn openat(dirfd: i32, path: &[u8], flags: i32) -> Result<i32, i32> {
                 if acc != O_RDONLY {
                     return Err(EISDIR);
                 }
-                return Ok(add_with_flags(Base::Granted(root).into_obj(full, readonly), cloexec));
+                return add(Base::Granted(root).into_obj(full, readonly), cloexec);
             };
             let base = walk_from(root, &parts)?;
             let Some(d) = base.client() else { return Err(ENOENT) };
@@ -820,9 +796,9 @@ fn read_file_at(f: &mut File, pos: &mut u64, bulk: &mut Option<Memory>, out: &mu
     Ok(done)
 }
 
-fn write_file_at(f: &mut File, pos: &mut u64, append: bool, bulk: &mut Option<Memory>, bytes: &[u8]) -> Result<usize, i32> {
-    if append {
-        *pos = stat_file(f, false)?.size;
+fn write_file_at(f: &mut File, pos: &mut u64, flags: i32, bulk: &mut Option<Memory>, bytes: &[u8]) -> Result<usize, i32> {
+    if flags & O_APPEND != 0 {
+        *pos = file_size(f)?;
     }
     if bytes.is_empty() {
         return Ok(0);
@@ -856,6 +832,9 @@ fn write_file_at(f: &mut File, pos: &mut u64, append: bool, bulk: &mut Option<Me
             break;
         }
     }
+    if flags & O_SYNC != 0 {
+        f.sync().map_err(file_error)?;
+    }
     Ok(done)
 }
 
@@ -882,11 +861,12 @@ pub fn read(fd: i32, out: &mut [u8]) -> Result<usize, i32> {
         }
         Obj::PipeWrite { .. } => Err(EBADF),
         Obj::Empty | Obj::Log => Ok(0),
-        Obj::File { f, pos, flags, bulk } => {
+        Obj::File { f, pos, flags, bulk, lock, .. } => {
             if (*flags & O_ACCMODE) == O_WRONLY {
                 return Err(EBADF);
             }
-            read_file_at(f, pos, bulk, out)
+            let n = read_file_at(f, pos, bulk, out)?;
+            lock.kept().map(|()| n)
         }
         Obj::LoaderFrame { frame, len, pos } => read_loader_frame(frame.cap(), *len, pos, out),
         Obj::Dir { .. } | Obj::Names { .. } => Err(EISDIR),
@@ -897,9 +877,10 @@ pub fn pread(fd: i32, out: &mut [u8], offset: u64) -> Result<usize, i32> {
     let f = get(fd)?;
     let mut o = f.lock();
     match &mut *o {
-        Obj::File { f, bulk, .. } => {
+        Obj::File { f, bulk, lock, .. } => {
             let mut tmp = offset;
-            read_file_at(f, &mut tmp, bulk, out)
+            let n = read_file_at(f, &mut tmp, bulk, out)?;
+            lock.kept().map(|()| n)
         }
         Obj::LoaderFrame { frame, len, .. } => {
             let mut tmp = offset;
@@ -929,7 +910,7 @@ pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, i32> {
             write_log(bytes);
             Ok(bytes.len())
         }
-        Obj::File { f, pos, flags, bulk } => write_file_at(f, pos, (*flags & O_APPEND) != 0, bulk, bytes),
+        Obj::File { f, pos, flags, bulk, lock, .. } => lock.during(|| write_file_at(f, pos, *flags, bulk, bytes)),
         Obj::LoaderFrame { .. } => Err(EBADF),
         Obj::Dir { .. } | Obj::Names { .. } => Err(EISDIR),
     }
@@ -939,9 +920,9 @@ pub fn pwrite(fd: i32, bytes: &[u8], offset: u64) -> Result<usize, i32> {
     let f = get(fd)?;
     let mut o = f.lock();
     match &mut *o {
-        Obj::File { f, bulk, .. } => {
+        Obj::File { f, flags, bulk, lock, .. } => {
             let mut tmp = offset;
-            write_file_at(f, &mut tmp, false, bulk, bytes)
+            lock.during(|| write_file_at(f, &mut tmp, *flags & !O_APPEND, bulk, bytes))
         }
         Obj::Dir { .. } | Obj::Names { .. } => Err(EISDIR),
         _ => Err(ESPIPE),
@@ -953,7 +934,7 @@ pub fn seek(fd: i32, offset: i64, whence: i32) -> Result<i64, i32> {
     let mut o = f.lock();
     let (pos, end_size) = match &mut *o {
         Obj::File { f, pos, .. } => {
-            let end = if whence == SEEK_END { stat_file(f, false)?.size } else { 0 };
+            let end = if whence == SEEK_END { file_size(f)? } else { 0 };
             (pos, end)
         }
         Obj::LoaderFrame { len, pos, .. } => (pos, *len),
@@ -990,7 +971,7 @@ pub fn fsync(fd: i32) -> Result<(), i32> {
     let f = get(fd)?;
     let mut o = f.lock();
     match &mut *o {
-        Obj::File { f, .. } => f.sync().map(drop).map_err(file_error),
+        Obj::File { f, lock, .. } => lock.during(|| f.sync().map(drop).map_err(file_error)),
         Obj::Dir { d, .. } => d.sync().map(drop).map_err(dir_error),
         _ => Err(EINVAL),
     }
@@ -1000,7 +981,7 @@ pub fn ftruncate(fd: i32, size: u64) -> Result<(), i32> {
     let f = get(fd)?;
     let mut o = f.lock();
     match &mut *o {
-        Obj::File { f, .. } => f.truncate(size).map(drop).map_err(file_error),
+        Obj::File { f, lock, .. } => lock.during(|| f.truncate(size).map(drop).map_err(file_error)),
         Obj::Dir { .. } | Obj::Names { .. } => Err(EISDIR),
         _ => Err(EINVAL),
     }
@@ -1013,9 +994,19 @@ pub fn truncate(path: &[u8], size: u64) -> Result<(), i32> {
     r
 }
 
-fn stat_file(f: &mut File, readonly: bool) -> Result<StatInfo, i32> {
+fn file_size(f: &mut File) -> Result<u64, i32> {
+    Ok(f.stat().map_err(file_error)?.stat.size)
+}
+
+/// The kernel's number for the object `cap` is to: the same through every
+/// capability to it, and no other's.
+fn object(cap: Cap) -> Result<u64, i32> {
+    sys::inspect_slot(slots::SPACE, cap.0).ok().flatten().map(|s| s.object).ok_or(EBADF)
+}
+
+fn stat_file(f: &mut File, cap: Cap, readonly: bool) -> Result<StatInfo, i32> {
     let s = f.stat().map_err(file_error)?.stat;
-    Ok(StatInfo { id: s.id, size: s.size, modified_ns: s.modified_ns, kind: KIND_REG, readonly })
+    Ok(StatInfo { volume: object(cap)?, id: s.id, size: s.size, modified_ns: s.modified_ns, kind: S_IFREG, readonly })
 }
 
 /// Names directories have no object of their own: their id is made from the
@@ -1028,41 +1019,42 @@ fn stat_names(path: &str) -> StatInfo {
         let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
         (hash | 1 << 63, 1)
     };
-    StatInfo { id, size, modified_ns: 0, kind: KIND_DIR, readonly: true }
+    StatInfo { volume: 0, id, size, modified_ns: 0, kind: S_IFDIR, readonly: true }
 }
 
-fn stat_dir(d: &mut Dir, readonly: bool) -> Result<StatInfo, i32> {
+fn stat_dir(d: &mut Dir, cap: Cap, readonly: bool) -> Result<StatInfo, i32> {
     let s = d.stat().map_err(dir_error)?.stat;
-    Ok(StatInfo { id: s.id, size: s.size, modified_ns: s.modified_ns, kind: KIND_DIR, readonly })
+    Ok(StatInfo { volume: object(cap)?, id: s.id, size: s.size, modified_ns: s.modified_ns, kind: S_IFDIR, readonly })
 }
 
 pub fn stat_fd(fd: i32) -> Result<StatInfo, i32> {
     let f = get(fd)?;
+    // What is only this program's own is told apart by where its state is.
+    let own = |kind| StatInfo { volume: 0, id: Arc::as_ptr(&f) as u64, size: 0, modified_ns: 0, kind, readonly: false };
     let mut o = f.lock();
     match &mut *o {
-        Obj::File { f, flags, .. } => {
-            let ro = (*flags & O_ACCMODE) == O_RDONLY;
-            stat_file(f, ro)
-        }
-        Obj::Dir { d, readonly, .. } => stat_dir(d, *readonly),
+        Obj::File { f, cap, flags, .. } => stat_file(f, *cap, (*flags & O_ACCMODE) == O_RDONLY),
+        Obj::Dir { d, cap, readonly, .. } => stat_dir(d, *cap, *readonly),
         Obj::Names { path, .. } => Ok(stat_names(path)),
-        Obj::PipeRead { .. } | Obj::PipeWrite { .. } => {
-            Ok(StatInfo { id: 0, size: 0, modified_ns: 0, kind: KIND_FIFO, readonly: false })
-        }
-        Obj::Socket(_) => Ok(StatInfo { id: 0, size: 0, modified_ns: 0, kind: KIND_SOCK, readonly: false }),
+        Obj::PipeRead { .. } | Obj::PipeWrite { .. } => Ok(own(S_IFIFO)),
+        Obj::Socket(_) => Ok(own(S_IFSOCK)),
         Obj::LoaderFrame { frame, len, .. } => {
-            Ok(StatInfo { id: frame.cap().0, size: *len, modified_ns: 0, kind: KIND_REG, readonly: true })
+            Ok(StatInfo { volume: 0, id: object(frame.cap())?, size: *len, modified_ns: 0, kind: S_IFREG, readonly: true })
         }
-        Obj::Empty | Obj::Log => Ok(StatInfo { id: 0, size: 0, modified_ns: 0, kind: KIND_CHR, readonly: false }),
+        Obj::Empty | Obj::Log => Ok(own(S_IFCHR)),
     }
 }
 
 fn stat_in_parent(mut d: Dir, last: &str, readonly: bool) -> Result<StatInfo, i32> {
     match d.open_file(last, READ) {
-        Ok(r) => stat_file(&mut File::from(Channel::owned(r.file)), readonly),
+        Ok(r) => {
+            let cap = r.file.cap();
+            stat_file(&mut File::from(Channel::owned(r.file)), cap, readonly)
+        }
         Err(CallError::Error(DirError::NotAFile)) => {
             let h = d.open_dir(last, READ).map_err(dir_error)?.dir;
-            stat_dir(&mut Dir::from(Channel::owned(h)), readonly)
+            let cap = h.cap();
+            stat_dir(&mut Dir::from(Channel::owned(h)), cap, readonly)
         }
         Err(e) => Err(dir_error(e)),
     }
@@ -1072,12 +1064,12 @@ pub fn stat_path(dirfd: i32, path: &[u8]) -> Result<StatInfo, i32> {
     match resolve_at(dirfd, path)? {
         Resolved::RootList => Ok(stat_names("/")),
         Resolved::Holder { path, .. } => Ok(stat_names(&path)),
-        Resolved::File { cap, readonly } => stat_file(&mut File::from(Channel::new(cap)), readonly),
+        Resolved::File { cap, readonly } => stat_file(&mut File::from(Channel::new(cap)), cap, readonly),
         Resolved::DirCap { base_fd, readonly, mut parts, .. } => {
             let Some(last) = parts.pop() else {
                 let base = walk_from_dirfd(&base_fd, &[])?;
                 let Some(mut d) = base.client() else { return Err(ENOENT) };
-                return stat_dir(&mut d, readonly);
+                return stat_dir(&mut d, base.cap(), readonly);
             };
             let base = walk_from_dirfd(&base_fd, &parts)?;
             let Some(d) = base.client() else { return Err(ENOENT) };
@@ -1086,7 +1078,7 @@ pub fn stat_path(dirfd: i32, path: &[u8]) -> Result<StatInfo, i32> {
         Resolved::Path { root, readonly, mut parts, .. } => {
             let Some(last) = parts.pop() else {
                 let mut d = Dir::from(Channel::new(root));
-                return stat_dir(&mut d, readonly);
+                return stat_dir(&mut d, root, readonly);
             };
             let base = walk_from(root, &parts)?;
             let Some(d) = base.client() else { return Err(ENOENT) };
@@ -1144,7 +1136,7 @@ pub fn read_entries(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
         buf[used..used + 8].copy_from_slice(&e.id.to_ne_bytes());
         buf[used + 8..used + 16].copy_from_slice(&((used + len) as i64).to_ne_bytes());
         buf[used + 16..used + 18].copy_from_slice(&(len as u16).to_ne_bytes());
-        buf[used + 18] = if e.dir { 4 } else { 8 }; // DT_DIR=4, DT_REG=8
+        buf[used + 18] = if e.dir { DT_DIR } else { DT_REG };
         buf[used + NAME_AT..used + NAME_AT + e.name.len()].copy_from_slice(e.name.as_bytes());
         used += len;
         pending.pop_front();
@@ -1224,7 +1216,8 @@ fn resolve_parent_and_name(dirfd: i32, path: &[u8]) -> Result<(Base, Option<Cap>
     }
 }
 
-pub fn renameat(olddirfd: i32, old_path: &[u8], newdirfd: i32, new_path: &[u8]) -> Result<(), i32> {
+/// `replace`: what has the new name gives way, else it is `EEXIST`.
+pub fn renameat(olddirfd: i32, old_path: &[u8], newdirfd: i32, new_path: &[u8], replace: bool) -> Result<(), i32> {
     let (old_parent, old_root, old_name) = resolve_parent_and_name(olddirfd, old_path)?;
     let (new_parent, new_root, new_name) = resolve_parent_and_name(newdirfd, new_path)?;
     if let (Some(a), Some(b)) = (old_root, new_root)
@@ -1237,7 +1230,11 @@ pub fn renameat(olddirfd: i32, old_path: &[u8], newdirfd: i32, new_path: &[u8]) 
         Base::Granted(cap) => lend_cap(cap, Rights(Rights::WRITE.0 | Rights::GRANT.0)).ok_or(EMFILE)?,
     };
     let Some(mut old_dir) = old_parent.client() else { return Err(EACCES) };
-    old_dir.rename_to(&old_name, to_handle, &new_name).map(drop).map_err(dir_error)
+    if replace {
+        old_dir.rename_to(&old_name, to_handle, &new_name).map(drop).map_err(dir_error)
+    } else {
+        old_dir.move_new(&old_name, to_handle, &new_name).map(drop).map_err(dir_error)
+    }
 }
 
 pub fn getcwd(out: &mut [u8]) -> Result<(), i32> {

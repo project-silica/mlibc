@@ -61,6 +61,7 @@ struct SilicaSysdepTags :
 	Dup,
 	Dup2,
 	Fcntl,
+	Flock,
 	Fsync,
 	Fdatasync,
 	Truncate,

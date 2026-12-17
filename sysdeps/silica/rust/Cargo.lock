@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "libc"
+version = "0.2.191"
+
+[[package]]
 name = "libsys"
 version = "0.0.0"
 dependencies = [
@@ -102,6 +106,7 @@ version = "0.0.0"
 name = "silica-sysdeps"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "silica-idl-rt",
  "silica-net",
  "silica-pkg",

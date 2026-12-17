@@ -8,7 +8,7 @@
 //! wait on `Notification`s, and spawn isolated children via `silica_proc::spawn`
 //! without linking a second conflicting `silica_rt`.
 
-use crate::errno::*;
+use libc::*;
 use crate::sync::Lock;
 use crate::threads;
 use alloc::vec::Vec;

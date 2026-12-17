@@ -190,8 +190,12 @@ int sig2str(int signum, char *str) {
 		CASE_FOR(VTALRM)
 		CASE_FOR(PROF)
 		CASE_FOR(WINCH)
+#ifdef SIGPOLL
 		CASE_FOR(POLL)
+#endif
+#ifdef SIGPWR
 		CASE_FOR(PWR)
+#endif
 		CASE_FOR(SYS)
 		CASE_FOR(CANCEL)
 #ifdef SIGTIMER
@@ -245,8 +249,12 @@ int str2sig(const char *__restrict str, int *__restrict pnum) {
 	CASE_FOR(VTALRM)
 	CASE_FOR(PROF)
 	CASE_FOR(WINCH)
+#ifdef SIGPOLL
 	CASE_FOR(POLL)
+#endif
+#ifdef SIGPWR
 	CASE_FOR(PWR)
+#endif
 	CASE_FOR(SYS)
 	CASE_FOR(CANCEL)
 #ifdef SIGTIMER
