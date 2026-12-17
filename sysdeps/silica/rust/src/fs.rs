@@ -26,7 +26,8 @@ pub type File = file::Client<Channel, Handle>;
 
 const READ: u32 = 1;
 const WRITE: u32 = 2;
-const ALL: u32 = 0x1f;
+const RW_RIGHTS: u32 = 0x0f;
+const ALL: u32 = 0x0f;
 const CHUNK: usize = 4096;
 const BULK_BITS: u8 = 16;
 
@@ -549,11 +550,22 @@ impl Base {
     }
 }
 
+fn open_dir_best(d: &mut Dir, name: &str) -> Result<Handle, i32> {
+    match d.open_dir(name, RW_RIGHTS) {
+        Ok(rep) => Ok(rep.dir),
+        Err(CallError::Error(DirError::ReadOnly))
+        | Err(CallError::Transport(TransportError::PermissionDenied)) => {
+            d.open_dir(name, READ).map(|r| r.dir).map_err(dir_error)
+        }
+        Err(e) => Err(dir_error(e)),
+    }
+}
+
 fn walk_from(root: Cap, parents: &[String]) -> Result<Base, i32> {
     let mut base = Base::Granted(root);
     for p in parents {
         let Some(mut d) = base.client() else { return Err(ENOENT) };
-        let next = d.open_dir(p, ALL).map_err(dir_error)?.dir;
+        let next = open_dir_best(&mut d, p)?;
         base = Base::Opened(next);
     }
     Ok(base)
@@ -574,7 +586,7 @@ fn walk_from_dirfd(fd: &Fd, parents: &[String]) -> Result<Base, i32> {
     let mut base = Base::Opened(dup);
     for p in parents {
         let Some(mut d) = base.client() else { return Err(ENOENT) };
-        let next = d.open_dir(p, ALL).map_err(dir_error)?.dir;
+        let next = open_dir_best(&mut d, p)?;
         base = Base::Opened(next);
     }
     Ok(base)

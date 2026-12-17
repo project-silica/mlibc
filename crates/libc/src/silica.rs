@@ -84,12 +84,32 @@ pub const MAP_ANONYMOUS: c_int = 0x20;
 pub const MAP_ANON: c_int = MAP_ANONYMOUS;
 pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 
+pub const MADV_NORMAL: c_int = 0;
+pub const MADV_RANDOM: c_int = 1;
+pub const MADV_SEQUENTIAL: c_int = 2;
+pub const MADV_WILLNEED: c_int = 3;
+pub const MADV_DONTNEED: c_int = 4;
+pub const MADV_FREE: c_int = 8;
+
+pub const RTLD_LOCAL: c_int = 0;
+pub const RTLD_LAZY: c_int = 1;
+pub const RTLD_NOW: c_int = 2;
+pub const RTLD_NOLOAD: c_int = 4;
+pub const RTLD_DEEPBIND: c_int = 8;
+pub const RTLD_GLOBAL: c_int = 256;
+pub const RTLD_NODELETE: c_int = 4096;
+pub const RTLD_NEXT: *mut c_void = -1isize as *mut c_void;
+pub const RTLD_DEFAULT: *mut c_void = 0usize as *mut c_void;
+
 pub const AF_UNSPEC: c_int = 0;
 pub const AF_UNIX: c_int = 1;
 pub const AF_INET: c_int = 2;
 pub const AF_INET6: c_int = 10;
 pub const SOCK_STREAM: c_int = 1;
 pub const SOCK_DGRAM: c_int = 2;
+pub const SOCK_RAW: c_int = 3;
+pub const SOCK_RDM: c_int = 4;
+pub const SOCK_SEQPACKET: c_int = 5;
 pub const SOCK_NONBLOCK: c_int = 0o4000;
 pub const SOCK_CLOEXEC: c_int = 0o2000000;
 pub const SOL_SOCKET: c_int = 1;
@@ -116,11 +136,15 @@ pub const IPPROTO_IPV6: c_int = 41;
 pub const IPPROTO_ICMPV6: c_int = 58;
 pub const IP_TOS: c_int = 1;
 pub const IP_TTL: c_int = 2;
+pub const IP_HDRINCL: c_int = 3;
+pub const IP_RECVTOS: c_int = 13;
 pub const IP_MULTICAST_IF: c_int = 32;
 pub const IP_MULTICAST_TTL: c_int = 33;
 pub const IP_MULTICAST_LOOP: c_int = 34;
 pub const IP_ADD_MEMBERSHIP: c_int = 35;
 pub const IP_DROP_MEMBERSHIP: c_int = 36;
+pub const IP_ADD_SOURCE_MEMBERSHIP: c_int = 39;
+pub const IP_DROP_SOURCE_MEMBERSHIP: c_int = 40;
 pub const IPV6_UNICAST_HOPS: c_int = 16;
 pub const IPV6_MULTICAST_IF: c_int = 17;
 pub const IPV6_MULTICAST_HOPS: c_int = 18;
@@ -128,19 +152,24 @@ pub const IPV6_MULTICAST_LOOP: c_int = 19;
 pub const IPV6_JOIN_GROUP: c_int = 20;
 pub const IPV6_LEAVE_GROUP: c_int = 21;
 pub const IPV6_V6ONLY: c_int = 26;
+pub const IPV6_RECVHOPLIMIT: c_int = 51;
+pub const IPV6_RECVTCLASS: c_int = 66;
 pub const IPV6_TCLASS: c_int = 67;
 pub const IPV6_ADD_MEMBERSHIP: c_int = IPV6_JOIN_GROUP;
 pub const IPV6_DROP_MEMBERSHIP: c_int = IPV6_LEAVE_GROUP;
 pub const TCP_NODELAY: c_int = 1;
+pub const TCP_MAXSEG: c_int = 2;
 pub const TCP_KEEPIDLE: c_int = 4;
 pub const TCP_KEEPINTVL: c_int = 5;
 pub const TCP_KEEPCNT: c_int = 6;
 pub const SHUT_RD: c_int = 0;
 pub const SHUT_WR: c_int = 1;
 pub const SHUT_RDWR: c_int = 2;
+pub const MSG_OOB: c_int = 0x0001;
 pub const MSG_PEEK: c_int = 0x0002;
 pub const MSG_TRUNC: c_int = 0x0020;
 pub const MSG_DONTWAIT: c_int = 0x0040;
+pub const MSG_EOR: c_int = 0x0080;
 pub const POLLIN: c_short = 0x0001;
 pub const POLLPRI: c_short = 0x0002;
 pub const POLLOUT: c_short = 0x0004;
@@ -210,6 +239,16 @@ pub const EINPROGRESS: c_int = 115;
 pub const EXIT_SUCCESS: c_int = 0;
 pub const EXIT_FAILURE: c_int = 1;
 
+pub const SIGINT: c_int = 2;
+pub const SIGILL: c_int = 4;
+pub const SIGABRT: c_int = 6;
+pub const SIGBUS: c_int = 7;
+pub const SIGFPE: c_int = 8;
+pub const SIGKILL: c_int = 9;
+pub const SIGSEGV: c_int = 11;
+pub const SIGPIPE: c_int = 13;
+pub const SIGTERM: c_int = 15;
+
 s! {
     pub struct timespec {
         pub tv_sec: time_t,
@@ -255,9 +294,26 @@ s! {
         pub sin6_scope_id: u32,
     }
 
+    pub struct sockaddr_un {
+        pub sun_family: sa_family_t,
+        pub sun_path: [c_char; 108],
+    }
+
     pub struct ip_mreq {
         pub imr_multiaddr: in_addr,
         pub imr_interface: in_addr,
+    }
+
+    pub struct ip_mreq_source {
+        pub imr_multiaddr: in_addr,
+        pub imr_interface: in_addr,
+        pub imr_sourceaddr: in_addr,
+    }
+
+    pub struct ip_mreqn {
+        pub imr_multiaddr: in_addr,
+        pub imr_address: in_addr,
+        pub imr_ifindex: c_int,
     }
 
     pub struct ipv6_mreq {
@@ -273,6 +329,18 @@ s! {
     pub struct iovec {
         pub iov_base: *mut c_void,
         pub iov_len: size_t,
+    }
+
+    pub struct msghdr {
+        pub msg_name: *mut c_void,
+        pub msg_namelen: socklen_t,
+        pub msg_iov: *mut iovec,
+        pub msg_iovlen: c_int,
+        __pad0: c_int,
+        pub msg_control: *mut c_void,
+        pub msg_controllen: socklen_t,
+        __pad1: c_int,
+        pub msg_flags: c_int,
     }
 
     pub struct pollfd {
@@ -313,6 +381,11 @@ extern "C" {
     pub fn mmap(addr: *mut c_void, len: size_t, prot: c_int, flags: c_int, fd: c_int, offset: off_t) -> *mut c_void;
     pub fn munmap(addr: *mut c_void, len: size_t) -> c_int;
     pub fn mprotect(addr: *mut c_void, len: size_t, prot: c_int) -> c_int;
+    pub fn madvise(addr: *mut c_void, len: size_t, advice: c_int) -> c_int;
+    pub fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+    pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    pub fn dlclose(handle: *mut c_void) -> c_int;
+    pub fn dlerror() -> *mut c_char;
     pub fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
     pub fn close(fd: c_int) -> c_int;
     pub fn dup(oldfd: c_int) -> c_int;
@@ -358,6 +431,8 @@ extern "C" {
         addr: *mut sockaddr,
         addrlen: *mut socklen_t,
     ) -> ssize_t;
+    pub fn sendmsg(fd: c_int, msg: *const msghdr, flags: c_int) -> ssize_t;
+    pub fn recvmsg(fd: c_int, msg: *mut msghdr, flags: c_int) -> ssize_t;
     pub fn shutdown(socket: c_int, how: c_int) -> c_int;
     pub fn setsockopt(socket: c_int, level: c_int, name: c_int, value: *const c_void, option_len: socklen_t) -> c_int;
     pub fn getsockopt(socket: c_int, level: c_int, name: c_int, value: *mut c_void, option_len: *mut socklen_t) -> c_int;
