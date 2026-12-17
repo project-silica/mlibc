@@ -92,7 +92,8 @@ struct SilicaSysdepTags :
 	Ppoll,
 	Pselect,
 	Ioctl,
-	InetConfigured
+	InetConfigured,
+	GetRlimit
 {};
 
 template<typename Tag>

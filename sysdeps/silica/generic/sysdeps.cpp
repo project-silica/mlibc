@@ -14,6 +14,7 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -700,6 +701,33 @@ int Sysdeps<InetConfigured>::operator()(bool *ipv4, bool *ipv6) {
 	if (ipv4) *ipv4 = (v4 != 0);
 	if (ipv6) *ipv6 = (v6 != 0);
 	return 0;
+}
+
+int Sysdeps<GetRlimit>::operator()(int resource, struct rlimit *limit) {
+	if (!limit)
+		return EFAULT;
+	switch (resource) {
+	case RLIMIT_NOFILE:
+		limit->rlim_cur = 4096;
+		limit->rlim_max = 4096;
+		return 0;
+	case RLIMIT_STACK:
+		limit->rlim_cur = 8 * 1024 * 1024;
+		limit->rlim_max = RLIM_INFINITY;
+		return 0;
+	case RLIMIT_AS:
+	case RLIMIT_DATA:
+	case RLIMIT_FSIZE:
+	case RLIMIT_CPU:
+	case RLIMIT_CORE:
+		limit->rlim_cur = RLIM_INFINITY;
+		limit->rlim_max = RLIM_INFINITY;
+		return 0;
+	default:
+		limit->rlim_cur = RLIM_INFINITY;
+		limit->rlim_max = RLIM_INFINITY;
+		return 0;
+	}
 }
 
 } // namespace mlibc
