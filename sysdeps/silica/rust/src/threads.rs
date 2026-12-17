@@ -57,6 +57,14 @@ const FUTEX_BUCKETS: usize = 64;
 static NEXT_TID: AtomicI32 = AtomicI32::new(2);
 static WAITERS: [SpinLock<Vec<(usize, Ptr)>>; FUTEX_BUCKETS] = [const { SpinLock::new(Vec::new()) }; FUTEX_BUCKETS];
 static DEAD: Lock<Vec<OwnedRec>> = Lock::new(Vec::new());
+/// Control blocks of threads that are gone and not joined yet.
+static UNJOINED: Lock<Vec<usize>> = Lock::new(Vec::new());
+
+unsafe extern "C" {
+    /// Frees the control block of a thread that is gone, with its thread-local
+    /// data, unless it may still be joined: whether it did.
+    fn __rtld_freeTcb(tcb: *mut c_void) -> i32;
+}
 
 #[inline]
 fn bucket_for(addr: usize) -> &'static SpinLock<Vec<(usize, Ptr)>> {
@@ -195,6 +203,8 @@ pub fn tcb_set(tcb: *mut c_void) -> i32 {
     0
 }
 
+/// Take back the memory of the threads that have ended. Before one is started:
+/// its own comes from there.
 pub fn reap_dead() {
     let mut ready = Vec::new();
     {
@@ -207,26 +217,33 @@ pub fn reap_dead() {
                 i += 1;
                 continue;
             }
-            let parked = rec
-                .thread
-                .as_ref()
-                .map_or(true, |t| sys::inspect_thread(t.cap()).is_ok_and(|info| info.state == sys::THREAD_RECEIVING));
-            if parked {
-                ready.push(dead.swap_remove(i));
-            } else {
-                i += 1;
+            // It put itself here on its last steps before it parks.
+            while let Some(t) = &rec.thread
+                && sys::inspect_thread(t.cap()).is_ok_and(|info| info.state != sys::THREAD_RECEIVING)
+            {
+                sys::yield_now();
             }
+            ready.push(dead.swap_remove(i));
         }
     }
+    let mut unjoined = UNJOINED.lock();
+    // SAFETY: the threads of these are gone, and each is taken off the list
+    // with its block.
+    unjoined.retain(|&tcb| unsafe { __rtld_freeTcb(tcb as *mut c_void) } == 0);
     for OwnedRec(ptr) in ready {
         // SAFETY: `ready_to_reap` was set after parent finished writing `thread`, and child is parked in `THREAD_RECEIVING`.
         let mut rec = unsafe { Box::from_raw(ptr) };
         let stack_base = rec.stack_alloc_base;
         let stack_len = rec.stack_alloc_len;
         drop(rec.thread.take());
-        let Record { note, .. } = *rec;
+        let Record { note, tcb, .. } = *rec;
         // SAFETY: thread is destroyed and no waiters reference this notification.
         unsafe { note.destroy() };
+        // SAFETY: the thread, the only one to use its block but whoever joins
+        // it, is gone.
+        if unsafe { __rtld_freeTcb(tcb as *mut c_void) } == 0 {
+            unjoined.push(tcb);
+        }
         if stack_base != 0 && stack_len != 0 {
             let _ = crate::mem::vm_unmap(stack_base as *mut u8, stack_len);
         }
@@ -252,7 +269,6 @@ pub fn spawn(
     stack_alloc_base: *mut c_void,
     stack_alloc_len: usize,
 ) -> Result<i32, i32> {
-    reap_dead();
     if tcb.is_null() || stack_top.is_null() {
         if !stack_alloc_base.is_null() && stack_alloc_len != 0 {
             let _ = crate::mem::vm_unmap(stack_alloc_base as *mut u8, stack_alloc_len);
@@ -315,7 +331,10 @@ pub fn thread_exit() -> ! {
     let rec = me();
     rec.exited.store(true, Ordering::Release);
     let note = rec.note.cap();
-    DEAD.lock().push(OwnedRec(rec as *const Record as *mut Record));
+    // The main thread's record, stack and block are the program's own.
+    if rec.thread.is_some() {
+        DEAD.lock().push(OwnedRec(rec as *const Record as *mut Record));
+    }
     // Park permanently in `THREAD_RECEIVING` so `reap_dead` can verify
     // via `inspect_thread` and reclaim the kernel `Thread` + IPC buffer.
     loop {

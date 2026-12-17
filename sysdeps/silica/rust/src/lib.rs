@@ -384,6 +384,11 @@ pub unsafe extern "C" fn __silica_sys_thread_spawn(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn __silica_sys_threads_reap() {
+    threads::reap_dead()
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_thread_exit() -> ! {
     threads::thread_exit()
 }

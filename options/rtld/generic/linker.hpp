@@ -354,14 +354,21 @@ struct RuntimeTlsMap {
 	// TLS indices.
 	frg::vector<SharedObject *, MemoryAllocator> indices;
 
-	// Track all allocated TCBs.
-	frg::vector<Tcb *, MemoryAllocator> tcbs;
+	// Track all allocated TCBs, and the memory each was placed in.
+	struct AllocatedTcb {
+		Tcb *tcb;
+		void *memory;
+	};
+	frg::vector<AllocatedTcb, MemoryAllocator> tcbs;
 };
 
 extern frg::manual_box<FutexLock> runtimeTlsMapLock;
 extern frg::manual_box<RuntimeTlsMap> runtimeTlsMap;
 
+// A TCB with its TLS, or nullptr when there is no memory for one.
 Tcb *allocateTcb();
+// Frees a TCB with its TLS. No thread may be using it, nor use it again.
+void freeTcb(Tcb *tcb);
 void initTlsObjects(Tcb *tcb, const frg::vector<SharedObject *, MemoryAllocator> &objects, bool checkInitialized);
 void *accessDtv(SharedObject *object);
 // Tries to access the DTV, if not allocated, or object doesn't have

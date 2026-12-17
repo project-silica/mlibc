@@ -18,6 +18,9 @@
 #include <abi-bits/auxv.h>
 
 #include "elf.hpp"
+#if defined(__silica__)
+#include <silica/sysdeps_abi.h>
+#endif
 #include "linker.hpp"
 
 #if __MLIBC_POSIX_OPTION
@@ -229,9 +232,25 @@ extern "C" void *lazyRelocate(SharedObject *object, unsigned int rel_index) {
 }
 
 extern "C" [[ gnu::visibility("default") ]] void *__rtld_allocateTcb() {
+#if defined(__silica__)
+	// The memory for the thread this is for comes first from those that ended.
+	__silica_sys_threads_reap();
+#endif
 	auto tcb = allocateTcb();
+	if (!tcb)
+		return nullptr;
 	initTlsObjects(tcb, globalScope->_objects, false);
 	return tcb;
+}
+
+// Frees the TCB of a thread that no longer runs, unless somebody may still join
+// it: whether it did.
+extern "C" [[ gnu::visibility("default") ]] int __rtld_freeTcb(void *tcb) {
+	auto self = reinterpret_cast<Tcb *>(tcb);
+	if (__atomic_load_n(&self->isJoinable, __ATOMIC_ACQUIRE))
+		return 0;
+	freeTcb(self);
+	return 1;
 }
 
 extern "C" {

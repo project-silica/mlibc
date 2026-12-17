@@ -331,18 +331,29 @@ impl VaSpace {
 
     /// Allocate and map fresh zeroed Frames covering `[start, end)` with `rights`.
     fn map_fresh_frames(&mut self, start: usize, end: usize, rights: Rights) -> Result<(), i32> {
+        let there: usize = self.chunks.range(start..end).map(|(_, c)| c.size()).sum();
+        if (end - start).saturating_sub(there) as u64 > silica_rt::mem::available() {
+            return Err(ENOMEM);
+        }
         let mut cur = start;
         let mut created: Vec<usize> = Vec::new();
+        // The largest frame there is memory for, unbroken: smaller ones serve
+        // where the program's free memory is in pieces.
+        let mut most = LARGE_BITS;
         while cur < end {
             if self.chunks.contains_key(&cur) {
                 let sz = self.chunks[&cur].size();
                 cur += sz;
                 continue;
             }
-            let bits = best_chunk_bits(cur, end - cur);
+            let bits = best_chunk_bits(cur, end - cur).min(most);
             let sz = 1usize << bits;
             let obj = match Object::new(ObjectType::Frame, bits) {
                 Ok(o) => o,
+                Err(_) if bits > PAGE_BITS => {
+                    most = bits - 1;
+                    continue;
+                }
                 Err(_) => {
                     for k in created {
                         if let Some(c) = self.chunks.remove(&k) {

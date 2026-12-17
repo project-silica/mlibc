@@ -1446,6 +1446,20 @@ void initTlsObjects(Tcb *tcb, const frg::vector<SharedObject *, MemoryAllocator>
 	}
 }
 
+// Frees what allocateTcb() made so far of the TCB in `memory`. The caller holds
+// runtimeTlsMapLock.
+static void releaseTcb(Tcb *tcb, void *memory) {
+	for (size_t i = 0; i < tcb->dtvSize; i++) {
+		if (runtimeTlsMap->indices[i]->tlsModel == TlsModel::dynamic && tcb->dtvPointers[i])
+			getAllocator().free(tcb->dtvPointers[i]);
+	}
+	if (tcb->dtvPointers)
+		getAllocator().free(tcb->dtvPointers);
+	if (tcb->localKeys)
+		getAllocator().free(tcb->localKeys);
+	getAllocator().free(memory);
+}
+
 Tcb *allocateTcb() {
 	frg::unique_lock lock{*runtimeTlsMapLock};
 	size_t tlsInitialSize = runtimeTlsMap->initialLimit;
@@ -1454,8 +1468,11 @@ Tcb *allocateTcb() {
 	// slightly more than necessary and adjust alignment afterwards.
 	size_t alignOverhead = frg::max(alignof(Tcb), tlsMaxAlignment);
 	size_t allocSize = tlsInitialSize + sizeof(Tcb) + alignOverhead;
-	auto allocation = reinterpret_cast<uintptr_t>(getAllocator().allocate(allocSize));
-	memset(reinterpret_cast<void *>(allocation), 0, allocSize);
+	auto memory = getAllocator().allocate(allocSize);
+	if (!memory)
+		return nullptr;
+	auto allocation = reinterpret_cast<uintptr_t>(memory);
+	memset(memory, 0, allocSize);
 
 	uintptr_t tlsAddress, tcbAddress;
 	if constexpr (tlsAboveTp) {
@@ -1497,10 +1514,18 @@ Tcb *allocateTcb() {
 	tcb_ptr->isJoinable = 1;
 	memset(&tcb_ptr->returnValue, 0, sizeof(tcb_ptr->returnValue));
 	tcb_ptr->cxaThreadExitHandlers = nullptr;
-	tcb_ptr->localKeys = frg::construct<frg::array<Tcb::LocalKey, PTHREAD_KEYS_MAX>>(getAllocator());
+	using LocalKeys = frg::array<Tcb::LocalKey, PTHREAD_KEYS_MAX>;
+	auto localKeys = getAllocator().allocate(sizeof(LocalKeys));
+	auto dtvBytes = sizeof(void *) * runtimeTlsMap->indices.size();
+	auto dtvPointers = getAllocator().allocate(dtvBytes);
+	tcb_ptr->localKeys = localKeys ? new (localKeys) LocalKeys{} : nullptr;
+	tcb_ptr->dtvPointers = reinterpret_cast<void **>(dtvPointers);
+	if (!localKeys || !dtvPointers) {
+		releaseTcb(tcb_ptr, memory);
+		return nullptr;
+	}
+	memset(dtvPointers, 0, dtvBytes);
 	tcb_ptr->dtvSize = runtimeTlsMap->indices.size();
-	tcb_ptr->dtvPointers = frg::construct_n<void *>(getAllocator(), runtimeTlsMap->indices.size());
-	memset(tcb_ptr->dtvPointers, 0, sizeof(void *) * runtimeTlsMap->indices.size());
 	for(size_t i = 0; i < runtimeTlsMap->indices.size(); ++i) {
 		auto object = runtimeTlsMap->indices[i];
 		if(object->tlsModel == TlsModel::initial) {
@@ -1511,6 +1536,10 @@ Tcb *allocateTcb() {
 			}
 		} else if(object->tlsModel == TlsModel::dynamic) {
 			auto buffer = getAllocator().allocate(object->tlsSegmentSize);
+			if (!buffer) {
+				releaseTcb(tcb_ptr, memory);
+				return nullptr;
+			}
 			__ensure(!(reinterpret_cast<uintptr_t>(buffer) & (object->tlsAlignment - 1)));
 			memset(buffer, 0, object->tlsSegmentSize);
 			memcpy(buffer, object->tlsImagePtr, object->tlsImageSize);
@@ -1518,9 +1547,24 @@ Tcb *allocateTcb() {
 		}
 	}
 
-	runtimeTlsMap->tcbs.push_back(tcb_ptr);
+	runtimeTlsMap->tcbs.push_back({tcb_ptr, memory});
 
 	return tcb_ptr;
+}
+
+void freeTcb(Tcb *tcb) {
+	frg::unique_lock lock{*runtimeTlsMapLock};
+	auto &tcbs = runtimeTlsMap->tcbs;
+	for (size_t i = 0; i < tcbs.size(); i++) {
+		if (tcbs[i].tcb != tcb)
+			continue;
+		auto memory = tcbs[i].memory;
+		tcbs[i] = tcbs[tcbs.size() - 1];
+		tcbs.pop();
+		releaseTcb(tcb, memory);
+		return;
+	}
+	__ensure(!"freeTcb() of a TCB that allocateTcb() did not make");
 }
 
 void *accessDtv(SharedObject *object) {
@@ -2020,7 +2064,7 @@ void Loader::_publishTlsMaps(size_t previousSize) {
 	frg::unique_lock lock{*runtimeTlsMapLock};
 	size_t newSize = runtimeTlsMap->indices.size();
 
-	for (auto tcb : runtimeTlsMap->tcbs) {
+	for (auto [tcb, memory] : runtimeTlsMap->tcbs) {
 		if (tcb->didExit)
 			continue;
 
