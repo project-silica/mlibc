@@ -225,12 +225,29 @@ impl Drop for Socket {
 static NET_NOTE: Lock<Option<Object>> = Lock::new(None);
 static TCP: Lock<Option<Tcp>> = Lock::new(None);
 static EPOCH: AtomicU32 = AtomicU32::new(0);
-static POLLERS_WAITING: AtomicU32 = AtomicU32::new(0);
+/// Threads in [`poll`]. Each is counted before it looks at anything: what
+/// changes after it looked has to be told to it.
+static POLLERS: AtomicU32 = AtomicU32::new(0);
 static POLLER: AtomicBool = AtomicBool::new(false);
 static DNS_INFLIGHT: AtomicU32 = AtomicU32::new(0);
 
 pub fn has_pollers() -> bool {
-    POLLERS_WAITING.load(Ordering::Acquire) > 0
+    POLLERS.load(Ordering::Acquire) > 0
+}
+
+struct Poller;
+
+impl Poller {
+    fn new() -> Self {
+        POLLERS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for Poller {
+    fn drop(&mut self) {
+        POLLERS.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn net_note_cap() -> Result<Cap, i32> {
@@ -1591,6 +1608,7 @@ pub fn poll(fds: &mut [pollfd], timeout_ns: i64) -> Result<i32, i32> {
             }
         }
     }
+    let _poller = Poller::new();
     loop {
         let epoch = EPOCH.load(Ordering::Acquire);
         let mut ready = 0i32;
@@ -1611,7 +1629,6 @@ pub fn poll(fds: &mut [pollfd], timeout_ns: i64) -> Result<i32, i32> {
         if end > 1 && threads::now() >= end {
             return Ok(0);
         }
-        POLLERS_WAITING.fetch_add(1, Ordering::AcqRel);
         if has_net && existing_net_note().is_some() {
             block_net(epoch, if end > 1 { end } else { 0 });
         } else {
@@ -1622,7 +1639,6 @@ pub fn poll(fds: &mut [pollfd], timeout_ns: i64) -> Result<i32, i32> {
             };
             let _ = threads::futex_wait(EPOCH.as_ptr() as usize, epoch, left);
         }
-        POLLERS_WAITING.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
