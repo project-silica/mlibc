@@ -228,7 +228,7 @@ size_t fread_unlocked(void *__restrict __buffer, size_t __size, size_t __count, 
 size_t fwrite_unlocked(const void *__restrict __buffer, size_t __size, size_t __count, FILE *__restrict __stream);
 #endif
 
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 char *fgets_unlocked(char *__restrict __buffer, int __size, FILE *__restrict __stream);
 int fputs_unlocked(const char *__restrict __buffer, FILE *__restrict __stream);
 #endif

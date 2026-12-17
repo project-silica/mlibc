@@ -18,7 +18,7 @@
 //! - **Zero lock recursion:** `anon_alloc`/`anon_free` (used by `mlibc`'s internal
 //!   allocator) stay on `silica_rt::HEAP`, completely decoupled from `VMA_STATE`.
 
-use crate::errno::*;
+use libc::*;
 use crate::sync::Lock;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -31,17 +31,8 @@ const PAGE_BITS: u8 = 12;
 const PAGE_SIZE: usize = 1 << PAGE_BITS;
 const LARGE_BITS: u8 = sys::LARGE_BITS; // 21 (2 MiB)
 
-const PROT_READ: i32 = 0x1;
-const PROT_WRITE: i32 = 0x2;
-const PROT_EXEC: i32 = 0x4;
 
-const MAP_SHARED: i32 = 0x01;
-const MAP_PRIVATE: i32 = 0x02;
-const MAP_FIXED: i32 = 0x10;
-const MAP_ANONYMOUS: i32 = 0x20;
-const MAP_FIXED_NOREPLACE: i32 = 0x100000;
 
-const MADV_DONTNEED: i32 = 4;
 
 /// Dedicated 48 TiB VA arena for `mmap` (disjoint from `silica_rt::mem` 64..512 GiB,
 /// `PEER` 512 GiB..1 TiB, PIE `0x5500..0x5600`, and `rtld` `0x7E00..0x7EE0`).
@@ -636,8 +627,7 @@ pub fn vm_protect(ptr: *mut u8, size: usize, prot: i32) -> Result<(), i32> {
         // Lazily materialize any `PROT_NONE` holes in `[start, end)` now becoming accessible.
         vm.map_fresh_frames(start, end, r)?;
     } else {
-        // Downgrading to `PROT_NONE`: unmap all chunks in `[start, end)` (keep or drop?
-        // Unmapping makes accesses hardware-fault while preserving data if re-protected later!).
+        // `PROT_NONE`: the frames stay, with what is in them, and are not mapped.
         let keys: Vec<usize> = vm.chunks.range(start..end).map(|(&k, _)| k).collect();
         for k in keys {
             if let Some(c) = vm.chunks.get_mut(&k) {
@@ -662,7 +652,7 @@ pub fn vm_madvise(ptr: *mut u8, size: usize, advice: i32) -> Result<(), i32> {
         return Err(EINVAL);
     }
     if advice != MADV_DONTNEED {
-        return Ok(());
+        return Err(EINVAL);
     }
     let aligned_len = size.checked_add(PAGE_SIZE - 1).ok_or(EINVAL)? & !(PAGE_SIZE - 1);
     let end = start.checked_add(aligned_len).ok_or(EINVAL)?;
@@ -673,28 +663,16 @@ pub fn vm_madvise(ptr: *mut u8, size: usize, advice: i32) -> Result<(), i32> {
     vm.split_chunk_at(start, p_start)?;
     vm.split_chunk_at(end, p_end)?;
 
-    // Discard physical frames in `[start, end)` and return Untyped memory immediately.
-    // If the VMA is still accessible (non-PROT_NONE), zero-backed fresh frames will be
-    // mapped on demand or re-mapped cleanly; for POSIX MADV_DONTNEED semantics on Silica
-    // (where userspace has no self-fault handler), we immediately release the old frames
-    // and, for PROT_NONE regions leave 0 frames, or for accessible regions release and
-    // re-allocate only on next access if unmapped—wait: since Silica has no demand-zero
-    // page fault handler for private anonymous pages, zero-filling or freeing+remapping
-    // preserves crash-free POSIX MADV_DONTNEED while returning frames on PROT_NONE!
+    // The frames go back to the program's memory at once. What may be read
+    // gets new ones in their place, which are zeros; `PROT_NONE` gets none.
     let keys: Vec<usize> = vm.chunks.range(start..end).map(|(&k, _)| k).collect();
     for k in keys {
         let prot = vm.vma_prot_at(k);
         if let Some(chunk) = vm.chunks.remove(&k) {
-            let sz = chunk.size();
+            let size = chunk.size();
             chunk.destroy();
-            // Return physical frames to the process Untyped pool immediately.
-            // If the region is mapped accessible (not PROT_NONE), re-zero via a fresh
-            // clean mapping only if needed — wait: releasing the frame and leaving it
-            // unmapped for PROT_NONE gives true 0-RAM reclamation; for active RW pages,
-            // Linux MADV_DONTNEED guarantees reading returns zeros without SIGSEGV,
-            // so we remap zeroed frames after trimming the Untyped pool!
             if let Some(r) = prot_to_rights(prot) {
-                let _ = vm.map_fresh_frames(k, k + sz, r);
+                vm.map_fresh_frames(k, k + size, r)?;
             }
         }
     }

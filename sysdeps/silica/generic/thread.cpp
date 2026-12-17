@@ -4,6 +4,7 @@
 #include <mlibc/arch-defs.hpp>
 #include <mlibc/tcb.hpp>
 #include <pthread.h>
+#include <silica/fault.h>
 #include <silica/sysdeps_abi.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -191,4 +192,13 @@ extern "C" int pthread_getattr_np(pthread_t thread, pthread_attr_t *attr) {
 		);
 	}
 	return 0;
+}
+
+extern "C" int silica_fault_handle(silica_fault_handler handler) {
+	return __silica_sys_fault_handle(handler, [](void *(*entry)(void *), void *arg) -> int32_t {
+		pthread_t thread;
+		if (int err = pthread_create(&thread, nullptr, entry, arg))
+			return err;
+		return pthread_detach(thread);
+	});
 }

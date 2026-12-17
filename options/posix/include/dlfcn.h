@@ -31,7 +31,7 @@ char *dlerror(void);
 void *dlopen(const char *__name, int __flags);
 void *dlsym(void *__restrict __handle, const char *__restrict __name);
 
-#if defined(_GNU_SOURCE)
+#if defined(__MLIBC_EXTENSIONS)
 void *dlvsym(void *__restrict __handle, const char *__restrict __name, const char *__restrict __version);
 #endif
 

@@ -105,19 +105,19 @@ enum { /* NOLINT(readability-enum-initial-value) */
 	_NL_NUM_LC_CTYPE,
 
 	__DECIMAL_POINT = __NL_ITEM(__LC_NUMERIC, 0),
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define DECIMAL_POINT __DECIMAL_POINT
 #endif
 	RADIXCHAR = __DECIMAL_POINT,
 #define RADIXCHAR RADIXCHAR
 	__THOUSANDS_SEP,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define THOUSANDS_SEP __THOUSANDS_SEP
 #endif
 	THOUSEP = __THOUSANDS_SEP,
 #define THOUSEP THOUSEP
 	__GROUPING,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define GROUPING __GROUPING
 #endif
 	_NL_NUMERIC_DECIMAL_POINT_WC,
@@ -218,7 +218,7 @@ enum { /* NOLINT(readability-enum-initial-value) */
 	ERA,
 #define ERA ERA
 	__ERA_YEAR,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define ERA_YEAR __ERA_YEAR
 #endif
 	ERA_D_FMT,
@@ -314,7 +314,7 @@ enum { /* NOLINT(readability-enum-initial-value) */
 	__ALTMON_10,
 	__ALTMON_11,
 	__ALTMON_12,
-#if defined(_GNU_SOURCE) || __MLIBC_POSIX2024
+#if defined(__MLIBC_EXTENSIONS) || __MLIBC_POSIX2024
 #define ALTMON_1 __ALTMON_1
 #define ALTMON_2 __ALTMON_2
 #define ALTMON_3 __ALTMON_3
@@ -354,7 +354,7 @@ enum { /* NOLINT(readability-enum-initial-value) */
 	_NL_ABALTMON_10,
 	_NL_ABALTMON_11,
 	_NL_ABALTMON_12,
-#if defined(_GNU_SOURCE) || __MLIBC_POSIX2024
+#if defined(__MLIBC_EXTENSIONS) || __MLIBC_POSIX2024
 #define ABALTMON_1 _NL_ABALTMON_1
 #define ABALTMON_2 _NL_ABALTMON_2
 #define ABALTMON_3 _NL_ABALTMON_3
@@ -406,89 +406,89 @@ enum { /* NOLINT(readability-enum-initial-value) */
 	_NL_NUM_LC_COLLATE,
 
 	__INT_CURR_SYMBOL = __NL_ITEM(__LC_MONETARY, 0),
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define INT_CURR_SYMBOL __INT_CURR_SYMBOL
 #endif
 	__CURRENCY_SYMBOL,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define CURRENCY_SYMBOL __CURRENCY_SYMBOL
 #endif
 	__MON_DECIMAL_POINT,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define MON_DECIMAL_POINT __MON_DECIMAL_POINT
 #endif
 	__MON_THOUSANDS_SEP,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define MON_THOUSANDS_SEP __MON_THOUSANDS_SEP
 #endif
 	__MON_GROUPING,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define MON_GROUPING __MON_GROUPING
 #endif
 	__POSITIVE_SIGN,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define POSITIVE_SIGN __POSITIVE_SIGN
 #endif
 	__NEGATIVE_SIGN,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define NEGATIVE_SIGN __NEGATIVE_SIGN
 #endif
 	__INT_FRAC_DIGITS,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define INT_FRAC_DIGITS __INT_FRAC_DIGITS
 #endif
 	__FRAC_DIGITS,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define FRAC_DIGITS __FRAC_DIGITS
 #endif
 	__P_CS_PRECEDES,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define P_CS_PRECEDES __P_CS_PRECEDES
 #endif
 	__P_SEP_BY_SPACE,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define P_SEP_BY_SPACE __P_SEP_BY_SPACE
 #endif
 	__N_CS_PRECEDES,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define N_CS_PRECEDES __N_CS_PRECEDES
 #endif
 	__N_SEP_BY_SPACE,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define N_SEP_BY_SPACE __N_SEP_BY_SPACE
 #endif
 	__P_SIGN_POSN,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define P_SIGN_POSN __P_SIGN_POSN
 #endif
 	__N_SIGN_POSN,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define N_SIGN_POSN __N_SIGN_POSN
 #endif
 	_NL_MONETARY_CRNCYSTR,
 #define CRNCYSTR _NL_MONETARY_CRNCYSTR
 	__INT_P_CS_PRECEDES,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define INT_P_CS_PRECEDES __INT_P_CS_PRECEDES
 #endif
 	__INT_P_SEP_BY_SPACE,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define INT_P_SEP_BY_SPACE __INT_P_SEP_BY_SPACE
 #endif
 	__INT_N_CS_PRECEDES,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define INT_N_CS_PRECEDES __INT_N_CS_PRECEDES
 #endif
 	__INT_N_SEP_BY_SPACE,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define INT_N_SEP_BY_SPACE __INT_N_SEP_BY_SPACE
 #endif
 	__INT_P_SIGN_POSN,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define INT_P_SIGN_POSN __INT_P_SIGN_POSN
 #endif
 	__INT_N_SIGN_POSN,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define INT_N_SIGN_POSN __INT_N_SIGN_POSN
 #endif
 	_NL_MONETARY_DUO_INT_CURR_SYMBOL,
@@ -522,11 +522,11 @@ enum { /* NOLINT(readability-enum-initial-value) */
 	__NOEXPR,
 #define NOEXPR __NOEXPR
 	__YESSTR,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define YESSTR __YESSTR
 #endif
 	__NOSTR,
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define NOSTR __NOSTR
 #endif
 	_NL_MESSAGES_CODESET,

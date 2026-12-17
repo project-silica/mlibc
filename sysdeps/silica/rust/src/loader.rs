@@ -3,7 +3,7 @@
 //! Resolves `DT_NEEDED` and `dlopen` SONAMEs strictly through the process's
 //! `SLOT_LOADER` capability (never ambient `/lib` or `/usr/lib`).
 
-use crate::errno::*;
+use libc::*;
 use crate::fs::{self, Obj};
 use silica_idl_rt::{CallError, TransportError};
 use silica_pkg::app::SLOT_LOADER;
@@ -37,8 +37,5 @@ pub fn open(soname: &str) -> Result<i32, i32> {
         CallError::Transport(_) => EIO,
         _ => EIO,
     })?;
-    Ok(fs::add_with_flags(
-        Obj::LoaderFrame { frame: reply.frame, len: reply.len, pos: 0 },
-        true,
-    ))
+    fs::add(Obj::LoaderFrame { frame: reply.frame, len: reply.len, pos: 0 }, true)
 }

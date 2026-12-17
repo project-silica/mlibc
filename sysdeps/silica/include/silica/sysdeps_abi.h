@@ -9,13 +9,21 @@
 extern "C" {
 #endif
 
+/* What __silica_sys_stat is asked about. */
+#define STAT_TARGET_PATH    1
+#define STAT_TARGET_FD      2
+#define STAT_TARGET_FD_PATH 3
+
 struct silica_stat_abi {
-	uint64_t id;
+	uint64_t volume; /* st_dev */
+	uint64_t id;     /* st_ino */
 	uint64_t size;
 	uint64_t modified_ns;
-	int32_t kind; /* 0=chr, 1=reg, 2=dir, 3=fifo, 4=sock */
+	uint32_t kind;   /* S_IF* */
 	int32_t readonly;
 };
+
+struct silica_fault;
 
 struct silica_pollfd_abi {
 	int32_t fd;
@@ -64,6 +72,10 @@ _Noreturn void __silica_sys_thread_exit(void);
 int32_t __silica_sys_main_stack_info(void **stack_base_out, size_t *stack_size_out);
 int32_t __silica_sys_futex_wait(int32_t *word, int32_t expected, int32_t has_timeout, int64_t secs, int64_t nanos);
 int32_t __silica_sys_futex_wake(int32_t *word, int32_t all);
+int32_t __silica_sys_fault_handle(
+	uintptr_t (*handler)(const struct silica_fault *),
+	int32_t (*spawn)(void *(*entry)(void *), void *arg)
+);
 int32_t __silica_sys_thread_setname(int32_t tid, const char *name);
 int32_t __silica_sys_thread_getname(int32_t tid, char *buf, size_t len);
 
@@ -85,7 +97,8 @@ int32_t __silica_sys_truncate(const char *path, uint64_t size);
 int32_t __silica_sys_ftruncate(int32_t fd, uint64_t size);
 int32_t __silica_sys_mkdirat(int32_t dirfd, const char *path, uint32_t mode);
 int32_t __silica_sys_unlinkat(int32_t dirfd, const char *path, int32_t flags);
-int32_t __silica_sys_renameat(int32_t olddirfd, const char *old_path, int32_t newdirfd, const char *new_path);
+int32_t __silica_sys_renameat(int32_t olddirfd, const char *old_path, int32_t newdirfd, const char *new_path, int32_t replace);
+int32_t __silica_sys_flock(int32_t fd, int32_t operation);
 int32_t __silica_sys_getcwd(char *buf, size_t size);
 int32_t __silica_sys_chdir(const char *path);
 int32_t __silica_sys_pipe(int32_t fds[2], int32_t flags);
@@ -98,6 +111,7 @@ int32_t __silica_sys_accept(int32_t fd, int32_t *newfd, void *addr, uint32_t *ad
 int32_t __silica_sys_connect(int32_t fd, const void *addr, uint32_t addrlen);
 int32_t __silica_sys_sendto(int32_t fd, const void *buf, size_t len, int32_t flags, const void *addr, uint32_t addrlen, ssize_t *out);
 int32_t __silica_sys_recvfrom(int32_t fd, void *buf, size_t len, int32_t flags, void *addr, uint32_t *addrlen, ssize_t *out);
+int32_t __silica_sys_recvmsg(int32_t fd, void *buf, size_t len, int32_t flags, void *addr, uint32_t *addrlen, ssize_t *out, int32_t *said);
 int32_t __silica_sys_shutdown(int32_t fd, int32_t how);
 int32_t __silica_sys_sockname(int32_t fd, void *addr, uint32_t max_len, uint32_t *actual_len, int32_t of_peer);
 int32_t __silica_sys_getsockopt(int32_t fd, int32_t level, int32_t optname, void *buf, uint32_t *len);

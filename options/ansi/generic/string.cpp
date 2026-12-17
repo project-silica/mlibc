@@ -559,38 +559,100 @@ char *strerror(int e) {
 	case ETIMEDOUT: s = "Connection timed out (ETIMEDOUT)"; break;
 	case ETXTBSY: s = "Text file busy (ETXTBSY)"; break;
 	case EXDEV: s = "Invalid cross-device link (EXDEV)"; break;
+#ifdef ENODATA
 	case ENODATA: s = "No data available (ENODATA)"; break;
+#endif
+#ifdef ETIME
 	case ETIME: s = "Timer expired (ETIME)"; break;
+#endif
+#ifdef ENOKEY
 	case ENOKEY: s = "Required key not available (ENOKEY)"; break;
+#endif
+#ifdef ESHUTDOWN
 	case ESHUTDOWN: s = "Cannot send after transport endpoint shutdown (ESHUTDOWN)"; break;
+#endif
+#ifdef EHOSTDOWN
 	case EHOSTDOWN: s = "Host is down (EHOSTDOWN)"; break;
+#endif
+#ifdef EBADFD
 	case EBADFD: s = "File descriptor in bad state (EBADFD)"; break;
+#endif
+#ifdef ENOMEDIUM
 	case ENOMEDIUM: s = "No medium found (ENOMEDIUM)"; break;
+#endif
+#ifdef ENOTBLK
 	case ENOTBLK: s = "Block device required (ENOTBLK)"; break;
+#endif
+#ifdef ENONET
 	case ENONET: s = "Machine is not on the network (ENONET)"; break;
+#endif
+#ifdef EPFNOSUPPORT
 	case EPFNOSUPPORT: s = "Protocol family not supported (EPFNOSUPPORT)"; break;
+#endif
 	case ESOCKTNOSUPPORT: s = "Socket type not supported (ESOCKTNOSUPPORT)"; break;
+#ifdef ESTRPIPE
 	case ESTRPIPE: s = "Streams pipe error (ESTRPIPE)"; break;
+#endif
+#ifdef EREMOTEIO
 	case EREMOTEIO: s = "Remote I/O error (EREMOTEIO)"; break;
+#endif
+#ifdef ERFKILL
 	case ERFKILL: s = "Operation not possible due to RF-kill (ERFKILL)"; break;
+#endif
+#ifdef EBADR
 	case EBADR: s = "Invalid request descriptor (EBADR)"; break;
+#endif
+#ifdef EUNATCH
 	case EUNATCH: s = "Protocol driver not attached (EUNATCH)"; break;
+#endif
+#ifdef EMEDIUMTYPE
 	case EMEDIUMTYPE: s = "Wrong medium type (EMEDIUMTYPE)"; break;
+#endif
+#ifdef EREMOTE
 	case EREMOTE: s = "Object is remote (EREMOTE)"; break;
+#endif
+#ifdef EKEYREJECTED
 	case EKEYREJECTED: s = "Key was rejected by service (EKEYREJECTED)"; break;
+#endif
+#ifdef EUCLEAN
 	case EUCLEAN: s = "Structure needs cleaning (EUCLEAN)"; break;
+#endif
+#ifdef EBADSLT
 	case EBADSLT: s = "Invalid slot (EBADSLT)"; break;
+#endif
+#ifdef ENOANO
 	case ENOANO: s = "No anode (ENOANO)"; break;
+#endif
+#ifdef ENOCSI
 	case ENOCSI: s = "No CSI structure available (ENOCSI)"; break;
+#endif
+#ifdef ENOSTR
 	case ENOSTR: s = "Device not a stream (ENOSTR)"; break;
+#endif
+#ifdef ETOOMANYREFS
 	case ETOOMANYREFS: s = "Too many references: cannot splice (ETOOMANYREFS)"; break;
+#endif
+#ifdef ENOPKG
 	case ENOPKG: s = "Package not installed (ENOPKG)"; break;
+#endif
+#ifdef EKEYREVOKED
 	case EKEYREVOKED: s = "Key has been revoked (EKEYREVOKED)"; break;
+#endif
+#ifdef EXFULL
 	case EXFULL: s = "Exchange full (EXFULL)"; break;
+#endif
+#ifdef ELNRNG
 	case ELNRNG: s = "Link number out of range (ELNRNG)"; break;
+#endif
+#ifdef ENOTUNIQ
 	case ENOTUNIQ: s = "Name not unique on network (ENOTUNIQ)"; break;
+#endif
+#ifdef ERESTART
 	case ERESTART: s = "Interrupted system call should be restarted (ERESTART)"; break;
+#endif
+#ifdef EUSERS
 	case EUSERS: s = "Too many users (EUSERS)"; break;
+#endif
 
 #ifdef EIEIO
 	case EIEIO: s = "Computer bought the farm; OS internal error (EIEIO)"; break;

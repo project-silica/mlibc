@@ -8,13 +8,13 @@
 //! wait on `Notification`s, and spawn isolated children via `silica_proc::spawn`
 //! without linking a second conflicting `silica_rt`.
 
-use crate::errno::*;
+use libc::*;
 use crate::sync::Lock;
 use crate::threads;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use silica_idl_rt::{CapList, MAX_CAPS, MAX_MESSAGE, Transport, TransportError};
-use silica_proc::{Child, Grant, Parent, Prepared, Program};
+use silica_proc::{Child, Grant, Parent, Prepared, Program, SpawnError};
 use silica_rt::ProcessInfo;
 use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
 use silica_rt::mem::{Lent, Memory, Object};
@@ -24,6 +24,17 @@ use silica_rt::sys::{self, Cap, MsgInfo, ObjectType, Rights, Wait};
 static PROCESS_INFO: AtomicPtr<ProcessInfo> = AtomicPtr::new(core::ptr::null_mut());
 static SPAWN_SCRATCH: AtomicUsize = AtomicUsize::new(0);
 static SPAWN_LOCK: Lock<()> = Lock::new(());
+
+/// Why a program was not started, as an error number: the kernel's own, and
+/// one each for an image that is no program and for too much of something.
+fn spawn_errno(e: SpawnError) -> i32 {
+    match e {
+        SpawnError::Image(_) | SpawnError::Segment => ENOEXEC,
+        SpawnError::TooMany => E2BIG,
+        SpawnError::NoSlot => EMFILE,
+        SpawnError::Kernel(e) => e as i32,
+    }
+}
 
 /// O(1) generational slab mapping non-zero opaque `u64` handles `(gen << 32) | (idx + 1)`
 /// to owned runtime objects, eliminating O(N) scans and preventing ABA handle reuse.
@@ -211,6 +222,38 @@ pub unsafe extern "C" fn __silica_sys_native_option(
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, n) };
     }
     bytes.len() as isize
+}
+
+/// Give the file or directory capability in `slot`, received while running, a
+/// path in this program's file tree, and take the slot over. Writes the path to
+/// `out_ptr` and returns its length, or a negative error (the slot then stays
+/// the caller's).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_name_cap(
+    slot: u64,
+    name_ptr: *const u8,
+    name_len: usize,
+    is_dir: bool,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> isize {
+    /// `/picked-` and a 32-bit number and `/`, before the name.
+    const PREFIX: usize = 19;
+    if slot == 0 || name_ptr.is_null() || out_ptr.is_null() || out_cap < name_len.saturating_add(PREFIX) {
+        return -(EINVAL as isize);
+    }
+    // SAFETY: caller's name bytes.
+    let Ok(name) = core::str::from_utf8(unsafe { core::slice::from_raw_parts(name_ptr, name_len) }) else {
+        return -(EINVAL as isize);
+    };
+    match crate::fs::name_cap(Cap(slot), name, is_dir) {
+        Ok(path) => {
+            // SAFETY: caller's writable buffer of at least `out_cap` bytes, which the check above found large enough.
+            unsafe { core::ptr::copy_nonoverlapping(path.as_ptr(), out_ptr, path.len()) };
+            path.len() as isize
+        }
+        Err(e) => -(e as isize),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -869,18 +912,18 @@ pub extern "C" fn __silica_sys_native_proc_prepare_free(prep_handle: u64) -> i32
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __silica_sys_native_proc_spawn_ex(spec_ptr: *const NativeSpawnEx) -> u64 {
-    if spec_ptr.is_null() {
-        return 0;
+pub unsafe extern "C" fn __silica_sys_native_proc_spawn_ex(spec_ptr: *const NativeSpawnEx, child_out: *mut u64) -> i32 {
+    if spec_ptr.is_null() || child_out.is_null() {
+        return EINVAL;
     }
     // SAFETY: caller's spawn specification struct.
     let spec = unsafe { &*spec_ptr };
     if spec.prepared_handle == 0 && (spec.image_ptr.is_null() || spec.image_len == 0) {
-        return 0;
+        return EINVAL;
     }
-    let Some(info) = process_info() else { return 0 };
+    let Some(info) = process_info() else { return EIO };
     let _guard = SPAWN_LOCK.lock();
-    let Some(scratch) = ensure_spawn_scratch() else { return 0 };
+    let Some(scratch) = ensure_spawn_scratch() else { return ENOMEM };
     let mut parent = Parent::of(info, Cap(spec.exit_ep), scratch);
     parent.fault = Cap(spec.fault_ep);
 
@@ -931,7 +974,7 @@ pub unsafe extern "C" fn __silica_sys_native_proc_spawn_ex(spec_ptr: *const Nati
 
     let mut prep_guard = PREPARED.lock();
     let prepared_ref = if spec.prepared_handle != 0 {
-        let Some(p) = prep_guard.get_mut(spec.prepared_handle) else { return 0 };
+        let Some(p) = prep_guard.get_mut(spec.prepared_handle) else { return EINVAL };
         Some(&*p)
     } else {
         None
@@ -959,52 +1002,14 @@ pub unsafe extern "C" fn __silica_sys_native_proc_spawn_ex(spec_ptr: *const Nati
     prog.args = args;
     prog.options = opts;
 
-    let Ok(child) = silica_proc::spawn(&parent, &prog) else { return 0 };
-    drop(prep_guard);
-    CHILDREN.lock().insert(child)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn __silica_sys_native_proc_spawn(
-    image_ptr: *const u8,
-    image_len: usize,
-    mem_bits: u8,
-    aspace_bits: u8,
-    space_bits: u8,
-    stack_bits: u8,
-    id: u64,
-    exit_ep: u64,
-    fault_ep: u64,
-    grants_ptr: *const NativeGrant,
-    grant_count: usize,
-    args_ptr: *const u64,
-    opts_ptr: *const u8,
-    opts_len: usize,
-) -> u64 {
-    let spec = NativeSpawnEx {
-        image_ptr,
-        image_len,
-        prepared_handle: 0,
-        interp_ptr: core::ptr::null(),
-        interp_len: 0,
-        mem_bits,
-        aspace_bits,
-        space_bits,
-        stack_bits,
-        isolated: 0,
-        id,
-        exit_ep,
-        fault_ep,
-        sched_cap: 0,
-        sched_extra_ptr: core::ptr::null(),
-        sched_extra_count: 0,
-        grants_ptr,
-        grant_count,
-        args_ptr,
-        opts_ptr,
-        opts_len,
+    let child = match silica_proc::spawn(&parent, &prog) {
+        Ok(child) => child,
+        Err(e) => return spawn_errno(e),
     };
-    unsafe { __silica_sys_native_proc_spawn_ex(&spec) }
+    drop(prep_guard);
+    // SAFETY: the caller's place for the handle, checked above.
+    unsafe { child_out.write(CHILDREN.lock().insert(child)) };
+    0
 }
 
 #[unsafe(no_mangle)]

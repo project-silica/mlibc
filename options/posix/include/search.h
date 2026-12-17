@@ -17,7 +17,7 @@ typedef enum {
   leaf
 } VISIT;
 
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 struct qelem {
 	struct qelem *q_forw;
 	struct qelem *q_back;
@@ -31,16 +31,16 @@ struct qelem {
 
 #ifndef __MLIBC_ABI_ONLY
 
-#if defined(_GNU_SOURCE) || __MLIBC_XOPEN
+#if defined(__MLIBC_EXTENSIONS) || __MLIBC_XOPEN
 
 void *tsearch(const void *__key, void **__root, int(*__compar)(const void *__a, const void *__b));
 void *tfind(const void *__key, void *const *__root, int (*__compar)(const void *__a, const void *__b));
 void *tdelete(const void *__key, void **__root, int(*__compar)(const void * __a, const void *__b));
 void twalk(const void *__key, void (*__action)(const void *__node, VISIT __which, int  __depth));
 
-#if defined(_GNU_SOURCE)
+#if defined(__MLIBC_EXTENSIONS)
 void tdestroy(void *__root, void (*__free_node)(void *__node));
-#endif /* defined(_GNU_SOURCE) */
+#endif /* defined(__MLIBC_EXTENSIONS) */
 
 void *lsearch(const void *__key, void *__base, size_t *__nelp, size_t __width,
 		int (*__compar)(const void *__a, const void *__b));
@@ -54,7 +54,7 @@ ENTRY *hsearch(ENTRY __item, ACTION __action);
 void insque(void *__element, void *__pred);
 void remque(void *__element);
 
-#endif /* defined(_GNU_SOURCE) || __MLIBC_XOPEN */
+#endif /* defined(__MLIBC_EXTENSIONS) || __MLIBC_XOPEN */
 
 #endif /* !__MLIBC_ABI_ONLY */
 

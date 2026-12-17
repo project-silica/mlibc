@@ -15,7 +15,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#if defined(_GNU_SOURCE)
+#if defined(__MLIBC_EXTENSIONS)
 #include <bits/posix/iovec.h>
 #endif
 
@@ -55,7 +55,9 @@ int open64(const char *__path, int __flags, ...);
 #endif /* __MLIBC_LINUX_OPTION && defined(_LARGEFILE64_SOURCE) */
 int openat(int __dirfd, const char *__path, int __flags, ...);
 int posix_fadvise(int __fd, off_t __offset, off_t __size, int __advice);
+#if !defined(__silica__)
 int posix_fallocate(int __fd, off_t __offset, off_t __size);
+#endif
 
 #endif /* !__MLIBC_ABI_ONLY */
 

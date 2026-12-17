@@ -25,13 +25,22 @@ int fcntl(int fd, int command, ...) {
 	return result;
 }
 
+// Whether open() was given a mode too: the file may be made.
+static bool takes_mode(int flags) {
+#ifdef O_TMPFILE
+	if ((flags & O_TMPFILE) == O_TMPFILE)
+		return true;
+#endif
+	return flags & O_CREAT;
+}
+
 int openat(int dirfd, const char *pathname, int flags, ...) {
 	va_list args;
 	va_start(args, flags);
 	mode_t mode = 0;
 	int fd;
 
-	if((flags & O_CREAT || (flags & O_TMPFILE) == O_TMPFILE))
+	if(takes_mode(flags))
 		mode = va_arg(args, mode_t);
 
 	if(int e = mlibc::sysdep_or_enosys<Openat>(dirfd, pathname, flags, mode, &fd); e) {
@@ -48,15 +57,17 @@ int posix_fadvise(int fd, off_t offset, off_t length, int advice) {
 	return mlibc::sysdep_or_enosys<Fadvise>(fd, offset, length, advice);
 }
 
+#ifndef __silica__
 int posix_fallocate(int fd, off_t offset, off_t size) {
 	// posix_fallocate() returns an error instead of setting errno.
 	return mlibc::sysdep_or_enosys<Fallocate>(fd, offset, size);
 }
+#endif
 
 int open(const char *pathname, int flags, ...) {
 	mode_t mode = 0;
 
-	if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
+	if (takes_mode(flags)) {
 		va_list args;
 		va_start(args, flags);
 		mode = va_arg(args, mode_t);

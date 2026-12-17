@@ -93,6 +93,14 @@ impl<T> Lock<T> {
         Guard(self)
     }
 
+    /// The lock if nobody has it.
+    pub fn try_lock(&self) -> Option<Guard<'_, T>> {
+        self.state
+            .compare_exchange(UNLOCKED, LOCKED_UNCONTENDED, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+            .then(|| Guard(self))
+    }
+
     #[cold]
     fn lock_contended(&self) {
         let mut spins = 0u32;
@@ -127,6 +135,12 @@ impl<T> Lock<T> {
                 silica_rt::sys::yield_now();
             }
         }
+    }
+}
+
+impl<T: Default> Default for Lock<T> {
+    fn default() -> Self {
+        Self::new(T::default())
     }
 }
 

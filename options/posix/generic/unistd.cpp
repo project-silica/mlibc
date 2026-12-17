@@ -11,9 +11,14 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#if __has_include(<abi-bits/termios.h>)
 #include <termios.h>
+#endif
 #include <unistd.h>
+#if __has_include(<abi-bits/utmpx.h>)
 #include <utmpx.h>
+#include <mlibc/utmp.hpp>
+#endif
 
 #include <bits/ensure.h>
 #include <mlibc-config.h>
@@ -23,7 +28,6 @@
 #include <mlibc/debug.hpp>
 #include <mlibc/getopt.hpp>
 #include <mlibc/thread.hpp>
-#include <mlibc/utmp.hpp>
 
 namespace {
 
@@ -496,6 +500,7 @@ int getlogin_r(char *name, size_t name_len) {
 		}
 	}
 
+#if __has_include(<abi-bits/utmpx.h>)
 	char ttypath[2 * NAME_MAX + 3];
 	if (int e = ttyname_r(0, ttypath, sizeof(ttypath)); e)
 		return e;
@@ -516,6 +521,9 @@ int getlogin_r(char *name, size_t name_len) {
 
 	strlcpy(name, utx.ut_user, needed);
 	return 0;
+#else
+	return ENXIO;
+#endif
 }
 
 int getopt(int argc, char *const argv[], const char *optstring) {
@@ -569,6 +577,7 @@ int linkat(int olddirfd, const char *old_path, int newdirfd, const char *new_pat
 	return 0;
 }
 
+#ifdef F_SETLK
 // Code take from musl
 int lockf(int fd, int op, off_t size) {
 	struct flock l = {
@@ -600,6 +609,7 @@ int lockf(int fd, int op, off_t size) {
 	errno = EINVAL;
 	return -1;
 }
+#endif
 
 int nice(int nice) {
 	int new_nice;
@@ -1009,6 +1019,7 @@ long sysconf(int number) {
 	}
 }
 
+#if __has_include(<abi-bits/termios.h>)
 pid_t tcgetpgrp(int fd) {
 	int pgrp, scratch;
 	if(int e = mlibc::sysdep_or_enosys<Ioctl>(fd, TIOCGPGRP, &pgrp, &scratch); e) {
@@ -1028,6 +1039,7 @@ int tcsetpgrp(int fd, pid_t pgrp) {
 
 	return 0;
 }
+#endif
 
 int truncate(const char *path, off_t length) {
 	if(int e = mlibc::sysdep_or_enosys<Truncate>(path, length); e) {
@@ -1083,6 +1095,7 @@ int getdtablesize(void){
 	return sysconf(_SC_OPEN_MAX);
 }
 
+#if __has_include(<abi-bits/termios.h>)
 // Code taken from musl
 // GLIBC extension for stdin/stdout
 char *getpass(const char *prompt) {
@@ -1125,6 +1138,7 @@ char *getpass(const char *prompt) {
 
 	return l < 0 ? nullptr : password;
 }
+#endif
 
 char *get_current_dir_name(void) {
 	char *pwd;

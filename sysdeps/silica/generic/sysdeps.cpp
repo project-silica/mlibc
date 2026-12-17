@@ -7,6 +7,7 @@
 #include <abi-bits/vm-flags.h>
 #include <bits/ensure.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <mlibc/all-sysdeps.hpp>
 #include <mlibc/tcb.hpp>
 #include <poll.h>
@@ -145,6 +146,23 @@ int Sysdeps<ClockGet>::operator()(int clock, time_t *secs, long *nanos) {
 	return 0;
 }
 
+// What the kernel accounts to a program is its processor time. Its memory is
+// all there from the start, so it has no faults to count, and a child is the
+// business of the program that holds it.
+int Sysdeps<GetRusage>::operator()(int scope, struct rusage *usage) {
+	if (scope != RUSAGE_SELF && scope != RUSAGE_CHILDREN)
+		return EINVAL;
+	memset(usage, 0, sizeof(*usage));
+	if (scope == RUSAGE_CHILDREN)
+		return 0;
+	int64_t s = 0, n = 0;
+	if (int err = __silica_sys_clock_get(CLOCK_PROCESS_CPUTIME_ID, &s, &n))
+		return err;
+	usage->ru_utime.tv_sec = s;
+	usage->ru_utime.tv_usec = n / 1000;
+	return 0;
+}
+
 int Sysdeps<ClockGetres>::operator()(int clock, time_t *secs, long *nanos) {
 	(void)clock;
 	if (secs)
@@ -179,7 +197,7 @@ int Sysdeps<Sysconf>::operator()(int num, long *ret) {
 			*ret = static_cast<long>(__silica_sys_num_cpus());
 			return 0;
 		case _SC_OPEN_MAX:
-			*ret = 1024;
+			*ret = OPEN_MAX;
 			return 0;
 		case _SC_CLK_TCK:
 			*ret = 100;
@@ -241,8 +259,12 @@ int Sysdeps<Madvise>::operator()(void *addr, size_t length, int advice) {
 	return __silica_sys_vm_madvise(addr, length, advice);
 }
 
+// How memory will be used, never a wish to lose what is in it: all of it is
+// there already, so there is nothing to prepare.
 int Sysdeps<PosixMadvise>::operator()(void *addr, size_t length, int advice) {
-	return __silica_sys_vm_madvise(addr, length, advice);
+	(void)addr;
+	(void)length;
+	return advice >= POSIX_MADV_NORMAL && advice <= POSIX_MADV_DONTNEED ? 0 : EINVAL;
 }
 #endif
 
@@ -345,9 +367,9 @@ int Sysdeps<Stat>::operator()(mlibc::fsfd_target fsfdt, int fd, const char *path
 		return EFAULT;
 	int32_t target = 0;
 	switch (fsfdt) {
-		case mlibc::fsfd_target::path: target = 1; break;
-		case mlibc::fsfd_target::fd: target = 2; break;
-		case mlibc::fsfd_target::fd_path: target = 3; break;
+		case mlibc::fsfd_target::path: target = STAT_TARGET_PATH; break;
+		case mlibc::fsfd_target::fd: target = STAT_TARGET_FD; break;
+		case mlibc::fsfd_target::fd_path: target = STAT_TARGET_FD_PATH; break;
 		default: return EINVAL;
 	}
 	struct silica_stat_abi s{};
@@ -355,25 +377,12 @@ int Sysdeps<Stat>::operator()(mlibc::fsfd_target fsfdt, int fd, const char *path
 	if (err)
 		return err;
 	memset(statbuf, 0, sizeof(*statbuf));
+	statbuf->st_dev = s.volume;
 	statbuf->st_ino = s.id;
 	statbuf->st_nlink = 1;
-	switch (s.kind) {
-		case 1:
-			statbuf->st_mode = S_IFREG | (s.readonly ? 0444 : 0644);
-			break;
-		case 2:
-			statbuf->st_mode = S_IFDIR | (s.readonly ? 0555 : 0755);
-			break;
-		case 3:
-			statbuf->st_mode = S_IFIFO | 0600;
-			break;
-		case 4:
-			statbuf->st_mode = S_IFSOCK | 0600;
-			break;
-		default:
-			statbuf->st_mode = S_IFCHR | 0600;
-			break;
-	}
+	statbuf->st_mode = s.kind | (s.readonly ? 0444 : 0644);
+	if (s.kind == S_IFDIR)
+		statbuf->st_mode |= 0111;
 	statbuf->st_size = static_cast<off_t>(s.size);
 	statbuf->st_blksize = 4096;
 	statbuf->st_blocks = static_cast<blkcnt_t>((s.size + 511) / 512);
@@ -390,7 +399,7 @@ int Sysdeps<Access>::operator()(const char *path, int mode) {
 
 int Sysdeps<Faccessat>::operator()(int dirfd, const char *pathname, int mode, int flags) {
 	struct silica_stat_abi s{};
-	int32_t target = (dirfd == AT_FDCWD) ? 1 : 3;
+	int32_t target = (dirfd == AT_FDCWD) ? STAT_TARGET_PATH : STAT_TARGET_FD_PATH;
 	int err = __silica_sys_stat(target, dirfd, pathname, flags, &s);
 	if (err)
 		return err;
@@ -412,6 +421,10 @@ int Sysdeps<Fcntl>::operator()(int fd, int request, va_list args, int *result) {
 	if (request == F_DUPFD || request == F_DUPFD_CLOEXEC || request == F_SETFD || request == F_SETFL)
 		arg = va_arg(args, int);
 	return __silica_sys_fcntl(fd, request, arg, result);
+}
+
+int Sysdeps<Flock>::operator()(int fd, int options) {
+	return __silica_sys_flock(fd, options);
 }
 
 int Sysdeps<Fsync>::operator()(int fd) {
@@ -449,11 +462,11 @@ int Sysdeps<Unlinkat>::operator()(int dirfd, const char *path, int flags) {
 }
 
 int Sysdeps<Rename>::operator()(const char *path, const char *new_path) {
-	return __silica_sys_renameat(AT_FDCWD, path, AT_FDCWD, new_path);
+	return __silica_sys_renameat(AT_FDCWD, path, AT_FDCWD, new_path, 1);
 }
 
 int Sysdeps<Renameat>::operator()(int olddirfd, const char *old_path, int newdirfd, const char *new_path) {
-	return __silica_sys_renameat(olddirfd, old_path, newdirfd, new_path);
+	return __silica_sys_renameat(olddirfd, old_path, newdirfd, new_path, 1);
 }
 
 int Sysdeps<GetCwd>::operator()(char *buffer, size_t size) {
@@ -496,34 +509,57 @@ int Sysdeps<Sendto>::operator()(int fd, const void *buffer, size_t size, int fla
 	return __silica_sys_sendto(fd, buffer, size, flags, sock_addr, addr_length, length);
 }
 
+namespace {
+
+// The buffers of a message as one, because one message is one call: a
+// datagram sent or received in pieces would be several.
+struct Gathered {
+	char *data = nullptr;
+	size_t size = 0;
+	bool owned = false;
+
+	int init(const struct msghdr *hdr) {
+		if (hdr->msg_iovlen < 0 || hdr->msg_iovlen > IOV_MAX)
+			return EMSGSIZE;
+		for (int i = 0; i < hdr->msg_iovlen; i++) {
+			if (__builtin_add_overflow(size, hdr->msg_iov[i].iov_len, &size))
+				return EINVAL;
+		}
+		if (hdr->msg_iovlen == 1) {
+			data = static_cast<char *>(hdr->msg_iov[0].iov_base);
+			return 0;
+		}
+		if (!size)
+			return 0;
+		data = static_cast<char *>(__silica_sys_malloc(size));
+		owned = true;
+		return data ? 0 : ENOMEM;
+	}
+
+	~Gathered() {
+		if (owned)
+			__silica_sys_free(data);
+	}
+};
+
+} // namespace
+
 int Sysdeps<MsgSend>::operator()(int fd, const struct msghdr *hdr, int flags, ssize_t *length) {
 	if (!hdr)
 		return EFAULT;
-	ssize_t total = 0;
-	for (int i = 0; i < static_cast<int>(hdr->msg_iovlen); i++) {
-		ssize_t n = 0;
-		int err = __silica_sys_sendto(
-			fd,
-			hdr->msg_iov[i].iov_base,
-			hdr->msg_iov[i].iov_len,
-			flags,
-			hdr->msg_name,
-			hdr->msg_namelen,
-			&n
-		);
-		if (err) {
-			if (total > 0) {
-				*length = total;
-				return 0;
-			}
-			return err;
+	if (hdr->msg_controllen)
+		return EOPNOTSUPP;
+	Gathered all;
+	if (int err = all.init(hdr))
+		return err;
+	if (all.owned) {
+		size_t at = 0;
+		for (int i = 0; i < hdr->msg_iovlen; i++) {
+			memcpy(all.data + at, hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len);
+			at += hdr->msg_iov[i].iov_len;
 		}
-		total += n;
-		if (static_cast<size_t>(n) < hdr->msg_iov[i].iov_len)
-			break;
 	}
-	*length = total;
-	return 0;
+	return __silica_sys_sendto(fd, all.data, all.size, flags, hdr->msg_name, hdr->msg_namelen, length);
 }
 
 int Sysdeps<Recvfrom>::operator()(int fd, void *buffer, size_t size, int flags, struct sockaddr *sock_addr, socklen_t *addr_length, ssize_t *length) {
@@ -537,34 +573,30 @@ int Sysdeps<Recvfrom>::operator()(int fd, void *buffer, size_t size, int flags, 
 int Sysdeps<MsgRecv>::operator()(int fd, struct msghdr *hdr, int flags, ssize_t *length) {
 	if (!hdr)
 		return EFAULT;
-	ssize_t total = 0;
+	Gathered all;
+	if (int err = all.init(hdr))
+		return err;
 	uint32_t namelen = hdr->msg_namelen;
-	for (int i = 0; i < static_cast<int>(hdr->msg_iovlen); i++) {
-		ssize_t n = 0;
-		int err = __silica_sys_recvfrom(
-			fd,
-			hdr->msg_iov[i].iov_base,
-			hdr->msg_iov[i].iov_len,
-			flags,
-			hdr->msg_name,
-			hdr->msg_name ? &namelen : nullptr,
-			&n
-		);
-		if (err) {
-			if (total > 0) {
-				*length = total;
-				return 0;
-			}
-			return err;
+	int32_t said = 0;
+	int err = __silica_sys_recvmsg(
+		fd, all.data, all.size, flags, hdr->msg_name, hdr->msg_name ? &namelen : nullptr, length, &said
+	);
+	if (err)
+		return err;
+	if (all.owned) {
+		size_t left = static_cast<size_t>(*length);
+		const char *from = all.data;
+		for (int i = 0; i < hdr->msg_iovlen && left; i++) {
+			size_t n = hdr->msg_iov[i].iov_len < left ? hdr->msg_iov[i].iov_len : left;
+			memcpy(hdr->msg_iov[i].iov_base, from, n);
+			from += n;
+			left -= n;
 		}
-		total += n;
-		if (static_cast<size_t>(n) < hdr->msg_iov[i].iov_len)
-			break;
 	}
 	if (hdr->msg_name)
 		hdr->msg_namelen = namelen;
-	hdr->msg_flags = 0;
-	*length = total;
+	hdr->msg_controllen = 0;
+	hdr->msg_flags = said;
 	return 0;
 }
 
@@ -708,8 +740,8 @@ int Sysdeps<GetRlimit>::operator()(int resource, struct rlimit *limit) {
 		return EFAULT;
 	switch (resource) {
 	case RLIMIT_NOFILE:
-		limit->rlim_cur = 4096;
-		limit->rlim_max = 4096;
+		limit->rlim_cur = OPEN_MAX;
+		limit->rlim_max = OPEN_MAX;
 		return 0;
 	case RLIMIT_STACK:
 		limit->rlim_cur = 8 * 1024 * 1024;
@@ -724,9 +756,7 @@ int Sysdeps<GetRlimit>::operator()(int resource, struct rlimit *limit) {
 		limit->rlim_max = RLIM_INFINITY;
 		return 0;
 	default:
-		limit->rlim_cur = RLIM_INFINITY;
-		limit->rlim_max = RLIM_INFINITY;
-		return 0;
+		return EINVAL;
 	}
 }
 

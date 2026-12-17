@@ -1,12 +1,12 @@
 //! Capability-scoped dual-stack TCP & UDP sockets, DNS resolution, and
 //! 0%-CPU `poll()` over `silica.net.{Tcp,Udp,Dns}`.
 
-use crate::errno::*;
 use crate::fs::{self, Obj};
 use crate::sync::Lock;
 use crate::threads;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use libc::*;
 use silica_idl_rt::{CallError, TransportError};
 use silica_net::tcp::{Failure, Read, Reason, Stream, Tcp};
 use silica_net::udp::{
@@ -19,51 +19,6 @@ use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
 use silica_rt::mem::Object;
 use silica_rt::slots;
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
-
-pub const AF_UNSPEC: i32 = 0;
-pub const AF_INET: i32 = 2;
-pub const AF_INET6: i32 = 10;
-
-pub const SOCK_STREAM: i32 = 1;
-pub const SOCK_DGRAM: i32 = 2;
-const SOCK_NONBLOCK: i32 = 0o4000;
-const SOCK_CLOEXEC: i32 = 0o2000000;
-
-const SOL_SOCKET: i32 = 1;
-const SO_REUSEADDR: i32 = 2;
-const SO_TYPE: i32 = 3;
-const SO_ERROR: i32 = 4;
-const SO_SNDBUF: i32 = 7;
-const SO_RCVBUF: i32 = 8;
-const SO_KEEPALIVE: i32 = 9;
-const SO_LINGER: i32 = 13;
-const SO_RCVTIMEO: i32 = 20;
-const SO_SNDTIMEO: i32 = 21;
-
-const IPPROTO_IP: i32 = 0;
-const IPPROTO_TCP: i32 = 6;
-const IPPROTO_IPV6: i32 = 41;
-const IP_TTL: i32 = 2;
-const IPV6_UNICAST_HOPS: i32 = 16;
-const IPV6_V6ONLY: i32 = 26;
-const TCP_NODELAY: i32 = 1;
-const TCP_KEEPIDLE: i32 = 4;
-const TCP_KEEPINTVL: i32 = 5;
-const TCP_KEEPCNT: i32 = 6;
-
-const SHUT_RD: i32 = 0;
-const SHUT_WR: i32 = 1;
-const SHUT_RDWR: i32 = 2;
-
-const MSG_PEEK: i32 = 0x0002;
-const MSG_DONTWAIT: i32 = 0x0040;
-const FIONBIO: u64 = 0x5421;
-
-pub const POLLIN: i16 = 0x0001;
-pub const POLLOUT: i16 = 0x0004;
-pub const POLLERR: i16 = 0x0008;
-pub const POLLHUP: i16 = 0x0010;
-pub const POLLNVAL: i16 = 0x0020;
 
 /// Minimum and maximum memory sizes lent to `netd` for TCP streams:
 /// 1 MiB (16 connections of 64 KiB) up to 8 MiB (128 connections of 64 KiB).
@@ -80,46 +35,6 @@ const DNS_INFLIGHT_LIMIT: u32 = 24;
 const WAKE_BIT: u64 = 1 << 0;
 const UDP_READY_BIT: u64 = 1 << 1;
 const TCP_FIRST_BIT: u32 = 2;
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct SockaddrIn {
-    pub sin_family: u16,
-    pub sin_port: u16,
-    pub sin_addr: u32,
-    pub sin_zero: [u8; 8],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct SockaddrIn6 {
-    pub sin6_family: u16,
-    pub sin6_port: u16,
-    pub sin6_flowinfo: u32,
-    pub sin6_addr: [u8; 16],
-    pub sin6_scope_id: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Timeval {
-    tv_sec: i64,
-    tv_usec: i64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Linger {
-    l_onoff: i32,
-    l_linger: i32,
-}
-
-#[repr(C)]
-pub struct PollFd {
-    pub fd: i32,
-    pub events: i16,
-    pub revents: i16,
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -237,7 +152,7 @@ struct SockOpts {
     keepcnt: u32,
     ttl: u32,
     only_v6: bool,
-    linger: Linger,
+    linger: linger,
 }
 
 impl Default for SockOpts {
@@ -251,7 +166,7 @@ impl Default for SockOpts {
             keepcnt: 9,
             ttl: 64,
             only_v6: false,
-            linger: Linger::default(),
+            linger: linger { l_onoff: 0, l_linger: 0 },
         }
     }
 }
@@ -310,12 +225,29 @@ impl Drop for Socket {
 static NET_NOTE: Lock<Option<Object>> = Lock::new(None);
 static TCP: Lock<Option<Tcp>> = Lock::new(None);
 static EPOCH: AtomicU32 = AtomicU32::new(0);
-static POLLERS_WAITING: AtomicU32 = AtomicU32::new(0);
+/// Threads in [`poll`]. Each is counted before it looks at anything: what
+/// changes after it looked has to be told to it.
+static POLLERS: AtomicU32 = AtomicU32::new(0);
 static POLLER: AtomicBool = AtomicBool::new(false);
 static DNS_INFLIGHT: AtomicU32 = AtomicU32::new(0);
 
 pub fn has_pollers() -> bool {
-    POLLERS_WAITING.load(Ordering::Acquire) > 0
+    POLLERS.load(Ordering::Acquire) > 0
+}
+
+struct Poller;
+
+impl Poller {
+    fn new() -> Self {
+        POLLERS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for Poller {
+    fn drop(&mut self) {
+        POLLERS.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn net_note_cap() -> Result<Cap, i32> {
@@ -533,7 +465,7 @@ pub fn socket(domain: i32, ty: i32, _protocol: i32) -> Result<i32, i32> {
             peeked: None,
         }
     };
-    Ok(fs::add_with_flags(
+    fs::add(
         Obj::Socket(Socket {
             domain,
             sock_type: base_ty,
@@ -547,7 +479,7 @@ pub fn socket(domain: i32, ty: i32, _protocol: i32) -> Result<i32, i32> {
             error_reported: false,
         }),
         ce,
-    ))
+    )
 }
 
 unsafe fn parse_addr(a: *const u8, len: u32) -> Result<NetAddr, i32> {
@@ -557,12 +489,12 @@ unsafe fn parse_addr(a: *const u8, len: u32) -> Result<NetAddr, i32> {
     // SAFETY: caller's sockaddr buffer has at least 2 bytes for `sa_family`.
     let family = i32::from(unsafe { (a as *const u16).read_unaligned() });
     if family == AF_INET {
-        if (len as usize) < core::mem::size_of::<SockaddrIn>() {
+        if (len as usize) < core::mem::size_of::<sockaddr_in>() {
             return Err(EINVAL);
         }
         // SAFETY: caller's sockaddr_in buffer of `len` bytes.
-        let s = unsafe { (a as *const SockaddrIn).read_unaligned() };
-        let v4 = u32::from_be_bytes(s.sin_addr.to_ne_bytes());
+        let s = unsafe { (a as *const sockaddr_in).read_unaligned() };
+        let v4 = u32::from_be_bytes(s.sin_addr.s_addr.to_ne_bytes());
         Ok(NetAddr {
             v6: false,
             hi: u64::from(v4) << 32,
@@ -570,31 +502,13 @@ unsafe fn parse_addr(a: *const u8, len: u32) -> Result<NetAddr, i32> {
             port: u16::from_be(s.sin_port),
         })
     } else if family == AF_INET6 {
-        if (len as usize) < core::mem::size_of::<SockaddrIn6>() {
+        if (len as usize) < core::mem::size_of::<sockaddr_in6>() {
             return Err(EINVAL);
         }
         // SAFETY: caller's sockaddr_in6 buffer of `len` bytes.
-        let s = unsafe { (a as *const SockaddrIn6).read_unaligned() };
-        let hi = u64::from_be_bytes([
-            s.sin6_addr[0],
-            s.sin6_addr[1],
-            s.sin6_addr[2],
-            s.sin6_addr[3],
-            s.sin6_addr[4],
-            s.sin6_addr[5],
-            s.sin6_addr[6],
-            s.sin6_addr[7],
-        ]);
-        let lo = u64::from_be_bytes([
-            s.sin6_addr[8],
-            s.sin6_addr[9],
-            s.sin6_addr[10],
-            s.sin6_addr[11],
-            s.sin6_addr[12],
-            s.sin6_addr[13],
-            s.sin6_addr[14],
-            s.sin6_addr[15],
-        ]);
+        let s = unsafe { (a as *const sockaddr_in6).read_unaligned() };
+        let whole = u128::from_be_bytes(s.sin6_addr.s6_addr);
+        let (hi, lo) = ((whole >> 64) as u64, whole as u64);
         // Unwrap IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to IPv4 wire representation when connecting/sending.
         if hi == 0 && (lo >> 32) == 0xffff {
             let v4 = (lo & 0xffff_ffff) as u32;
@@ -619,14 +533,14 @@ unsafe fn parse_addr(a: *const u8, len: u32) -> Result<NetAddr, i32> {
 unsafe fn write_addr(domain: i32, addr: NetAddr, a: *mut u8, max_len: u32, actual_len: *mut u32) {
     let use_v6 = domain == AF_INET6 || addr.v6;
     if use_v6 {
-        let s = SockaddrIn6 {
+        let s = sockaddr_in6 {
             sin6_family: AF_INET6 as u16,
             sin6_port: addr.port.to_be(),
             sin6_flowinfo: 0,
-            sin6_addr: addr.v6_bytes(),
+            sin6_addr: in6_addr { s6_addr: addr.v6_bytes() },
             sin6_scope_id: 0,
         };
-        let size = core::mem::size_of::<SockaddrIn6>();
+        let size = core::mem::size_of::<sockaddr_in6>();
         if !a.is_null() && max_len > 0 {
             let n = (max_len as usize).min(size);
             // SAFETY: caller's output buffer of `max_len` bytes.
@@ -637,13 +551,12 @@ unsafe fn write_addr(domain: i32, addr: NetAddr, a: *mut u8, max_len: u32, actua
             unsafe { actual_len.write(size as u32) };
         }
     } else {
-        let s = SockaddrIn {
+        let s = sockaddr_in {
             sin_family: AF_INET as u16,
             sin_port: addr.port.to_be(),
-            sin_addr: u32::from_ne_bytes(addr.v4_be_bytes()),
-            sin_zero: [0; 8],
+            sin_addr: in_addr { s_addr: u32::from_ne_bytes(addr.v4_be_bytes()) },
         };
-        let size = core::mem::size_of::<SockaddrIn>();
+        let size = core::mem::size_of::<sockaddr_in>();
         if !a.is_null() && max_len > 0 {
             let n = (max_len as usize).min(size);
             // SAFETY: caller's output buffer of `max_len` bytes.
@@ -782,7 +695,7 @@ pub unsafe fn accept(fd: i32, a: *mut u8, len: *mut u32, flags: i32) -> Result<i
                 let max = unsafe { *len };
                 unsafe { write_addr(domain, peer, a, max, len) };
             }
-            return Ok(fs::add_with_flags(
+            return fs::add(
                 Obj::Socket(Socket {
                     domain,
                     sock_type: SOCK_STREAM,
@@ -801,7 +714,7 @@ pub unsafe fn accept(fd: i32, a: *mut u8, len: *mut u32, flags: i32) -> Result<i
                     error_reported: false,
                 }),
                 ce_child,
-            ));
+            );
         }
         if nonblocking {
             return Err(EAGAIN);
@@ -863,7 +776,7 @@ fn poll_connect_progress(s: &mut Socket) -> Result<bool, i32> {
         };
         return Ok(true);
     }
-    let _ = stream.sleep_write();
+    // The stack signals once when the connection is made, or ends.
     Ok(false)
 }
 
@@ -937,19 +850,51 @@ pub unsafe fn connect(fd: i32, a: *const u8, len: u32) -> Result<(), i32> {
     }
 }
 
+/// What a caller may ask of one send or receive; anything else is refused
+/// rather than passed over.
+const MSG_KNOWN: i32 = MSG_PEEK | MSG_DONTWAIT | MSG_WAITALL | MSG_NOSIGNAL;
+
+/// Receive into `out`. With `MSG_WAITALL`, a connection's read goes on until
+/// `out` is full, the peer closes, or it fails with nothing received. Answers how
+/// much was received, and whether a datagram had more than `out` holds.
 pub unsafe fn recvfrom(
     fd: i32,
     out: &mut [u8],
     flags: i32,
     src_addr: *mut u8,
     src_len: *mut u32,
-) -> Result<usize, i32> {
+) -> Result<(usize, bool), i32> {
+    if flags & !MSG_KNOWN != 0 {
+        return Err(EOPNOTSUPP);
+    }
+    // SAFETY: the caller's address buffer and length pointer.
+    let (mut done, cut) = unsafe { recv_once(fd, out, flags, src_addr, src_len)? };
+    let all = flags & MSG_WAITALL != 0
+        && flags & (MSG_PEEK | MSG_DONTWAIT) == 0
+        && with_sock(&socket_of(fd)?, |s| Ok(s.sock_type == SOCK_STREAM && !s.nonblocking))?;
+    while all && done != 0 && done < out.len() {
+        // SAFETY: no address is asked for.
+        match unsafe { recv_once(fd, &mut out[done..], flags, core::ptr::null_mut(), core::ptr::null_mut()) } {
+            Ok((0, _)) | Err(_) => break,
+            Ok((n, _)) => done += n,
+        }
+    }
+    Ok((done, cut))
+}
+
+unsafe fn recv_once(
+    fd: i32,
+    out: &mut [u8],
+    flags: i32,
+    src_addr: *mut u8,
+    src_len: *mut u32,
+) -> Result<(usize, bool), i32> {
     let f = socket_of(fd)?;
     let mut until = None;
     loop {
         let epoch = EPOCH.load(Ordering::Acquire);
         enum RecvStep {
-            Done(usize, i32, Option<NetAddr>),
+            Done(usize, bool, i32, Option<NetAddr>),
             Retry,
             Sleep,
         }
@@ -981,19 +926,19 @@ pub unsafe fn recvfrom(
                         if flags & MSG_PEEK == 0 {
                             s.peeked.drain(..n);
                         }
-                        return Ok(RecvStep::Done(n, domain, Some(*peer)));
+                        return Ok(RecvStep::Done(n, false, domain, Some(*peer)));
                     }
                     if *read_shut || out.is_empty() {
-                        return Ok(RecvStep::Done(0, domain, Some(*peer)));
+                        return Ok(RecvStep::Done(0, false, domain, Some(*peer)));
                     }
                     match stream.read(out) {
                         Ok(Read::Bytes(n)) => {
                             if flags & MSG_PEEK != 0 {
                                 s.peeked.extend_from_slice(&out[..n]);
                             }
-                            Ok(RecvStep::Done(n, domain, Some(*peer)))
+                            Ok(RecvStep::Done(n, false, domain, Some(*peer)))
                         }
-                        Ok(Read::Closed(0)) => Ok(RecvStep::Done(0, domain, Some(*peer))),
+                        Ok(Read::Closed(0)) => Ok(RecvStep::Done(0, false, domain, Some(*peer))),
                         Ok(Read::Closed(r)) => Err(reason(r)),
                         Err(_) => Err(EIO),
                         Ok(Read::Empty) if nonblocking => Err(EAGAIN),
@@ -1013,11 +958,11 @@ pub unsafe fn recvfrom(
                     if let Some((data, from)) = peeked.as_ref() {
                         let n = data.len().min(out.len());
                         out[..n].copy_from_slice(&data[..n]);
-                        let from = *from;
+                        let (from, cut) = (*from, n < data.len());
                         if flags & MSG_PEEK == 0 {
                             *peeked = None;
                         }
-                        return Ok(RecvStep::Done(n, domain, Some(from)));
+                        return Ok(RecvStep::Done(n, cut, domain, Some(from)));
                     }
                     let Some(u) = sock.as_mut() else {
                         return Err(if nonblocking { EAGAIN } else { EINVAL });
@@ -1031,7 +976,7 @@ pub unsafe fn recvfrom(
                             if flags & MSG_PEEK != 0 {
                                 *peeked = Some((tmp[..n].to_vec(), from));
                             }
-                            Ok(RecvStep::Done(keep, domain, Some(from)))
+                            Ok(RecvStep::Done(keep, keep < n, domain, Some(from)))
                         }
                         Err(UdpFailure::Refused(UdpError::WouldBlock)) if nonblocking => {
                             Err(EAGAIN)
@@ -1054,7 +999,7 @@ pub unsafe fn recvfrom(
         })?;
         match step {
             RecvStep::Retry => continue,
-            RecvStep::Done(n, domain, from) => {
+            RecvStep::Done(n, cut, domain, from) => {
                 if let Some(addr) = from
                     && !src_addr.is_null()
                     && !src_len.is_null()
@@ -1063,7 +1008,7 @@ pub unsafe fn recvfrom(
                     let max = unsafe { *src_len };
                     unsafe { write_addr(domain, addr, src_addr, max, src_len) };
                 }
-                return Ok(n);
+                return Ok((n, cut));
             }
             RecvStep::Sleep => {
                 let d = until.unwrap_or(0);
@@ -1078,7 +1023,7 @@ pub unsafe fn recvfrom(
 
 pub fn recv(fd: i32, out: &mut [u8], flags: i32) -> Result<usize, i32> {
     // SAFETY: null address pointers are explicitly guarded in `recvfrom`.
-    unsafe { recvfrom(fd, out, flags, core::ptr::null_mut(), core::ptr::null_mut()) }
+    unsafe { recvfrom(fd, out, flags, core::ptr::null_mut(), core::ptr::null_mut()).map(|(n, _)| n) }
 }
 
 pub fn send(fd: i32, bytes: &[u8]) -> Result<usize, i32> {
@@ -1093,6 +1038,9 @@ pub unsafe fn sendto(
     dest: *const u8,
     dest_len: u32,
 ) -> Result<usize, i32> {
+    if flags & !MSG_KNOWN != 0 {
+        return Err(EOPNOTSUPP);
+    }
     let explicit = if !dest.is_null() && dest_len > 0 {
         // SAFETY: caller's destination sockaddr buffer.
         Some(unsafe { parse_addr(dest, dest_len)? })
@@ -1305,7 +1253,7 @@ pub unsafe fn sockname(
     Ok(())
 }
 
-fn ns_of(t: Timeval) -> u64 {
+fn ns_of(t: timeval) -> u64 {
     (t.tv_sec.max(0) as u64)
         .saturating_mul(1_000_000_000)
         .saturating_add((t.tv_usec.max(0) as u64).saturating_mul(1000))
@@ -1326,11 +1274,11 @@ pub unsafe fn setsockopt(
         Ok(unsafe { (v as *const i32).read_unaligned() })
     };
     let read_tv = || {
-        if v.is_null() || (len as usize) < core::mem::size_of::<Timeval>() {
+        if v.is_null() || (len as usize) < core::mem::size_of::<timeval>() {
             return Err(EINVAL);
         }
         // SAFETY: caller's `timeval` buffer.
-        Ok(ns_of(unsafe { (v as *const Timeval).read_unaligned() }))
+        Ok(ns_of(unsafe { (v as *const timeval).read_unaligned() }))
     };
     with_sock(&socket_of(fd)?, |s| {
         let mut push_tcp_opts = false;
@@ -1343,11 +1291,11 @@ pub unsafe fn setsockopt(
                 push_tcp_opts = true;
             }
             (SOL_SOCKET, SO_LINGER) => {
-                if v.is_null() || (len as usize) < core::mem::size_of::<Linger>() {
+                if v.is_null() || (len as usize) < core::mem::size_of::<linger>() {
                     return Err(EINVAL);
                 }
                 // SAFETY: caller's `linger` buffer.
-                s.opts.linger = unsafe { (v as *const Linger).read_unaligned() };
+                s.opts.linger = unsafe { (v as *const linger).read_unaligned() };
             }
             (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => {
                 let _ = read_i32()?;
@@ -1420,12 +1368,15 @@ pub unsafe fn getsockopt(
     enum Val {
         Int(i32),
         Time(u64),
-        Ling(Linger),
+        Ling(linger),
     }
     let val = with_sock(&socket_of(fd)?, |s| match (level, name) {
         (SOL_SOCKET, SO_RCVTIMEO) => Ok(Val::Time(s.read_timeout)),
         (SOL_SOCKET, SO_SNDTIMEO) => Ok(Val::Time(s.write_timeout)),
         (SOL_SOCKET, SO_TYPE) => Ok(Val::Int(s.sock_type)),
+        (SOL_SOCKET, SO_DOMAIN) => Ok(Val::Int(s.domain)),
+        (SOL_SOCKET, SO_PROTOCOL) => Ok(Val::Int(if s.sock_type == SOCK_STREAM { IPPROTO_TCP } else { IPPROTO_UDP })),
+        (SOL_SOCKET, SO_ACCEPTCONN) => Ok(Val::Int(i32::from(matches!(s.state, State::TcpListening { .. })))),
         (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => Ok(Val::Int(32 * 1024)),
         (SOL_SOCKET, SO_ERROR) => {
             if matches!(s.state, State::TcpConnecting { .. }) {
@@ -1475,40 +1426,38 @@ pub unsafe fn getsockopt(
                 *len = 4;
             }
             Val::Time(t) => {
-                if (*len as usize) < core::mem::size_of::<Timeval>() {
+                if (*len as usize) < core::mem::size_of::<timeval>() {
                     return Err(EINVAL);
                 }
-                let tv = Timeval {
+                let tv = timeval {
                     tv_sec: (t / 1_000_000_000) as i64,
                     tv_usec: ((t % 1_000_000_000) / 1000) as i64,
                 };
-                (v as *mut Timeval).write_unaligned(tv);
-                *len = core::mem::size_of::<Timeval>() as u32;
+                (v as *mut timeval).write_unaligned(tv);
+                *len = core::mem::size_of::<timeval>() as u32;
             }
             Val::Ling(l) => {
-                if (*len as usize) < core::mem::size_of::<Linger>() {
+                if (*len as usize) < core::mem::size_of::<linger>() {
                     return Err(EINVAL);
                 }
-                (v as *mut Linger).write_unaligned(l);
-                *len = core::mem::size_of::<Linger>() as u32;
+                (v as *mut linger).write_unaligned(l);
+                *len = core::mem::size_of::<linger>() as u32;
             }
         }
     }
     Ok(())
 }
 
-/// Only `FIONBIO` on a socket is permitted; every other opcode and every
-/// non-socket fd fails closed with `ENOSYS`.
+/// Only `FIONBIO` on a socket is permitted; any other request is
+/// refused, as is any descriptor that is not one.
 pub unsafe fn ioctl(fd: i32, request: u64, arg: *mut u8) -> Result<i32, i32> {
+    let f = fs::get(fd)?;
     if request != FIONBIO {
-        return Err(ENOSYS);
+        return Err(ENOTTY);
     }
-    let Ok(f) = fs::get(fd) else {
-        return Err(ENOSYS);
-    };
     let mut o = f.lock();
     let Obj::Socket(s) = &mut *o else {
-        return Err(ENOSYS);
+        return Err(ENOTTY);
     };
     if arg.is_null() {
         return Err(EFAULT);
@@ -1634,7 +1583,7 @@ fn check_poll_fd(fd: i32, events: i16) -> (i16, bool) {
     }
 }
 
-pub fn poll(fds: &mut [PollFd], timeout_ns: i64) -> Result<i32, i32> {
+pub fn poll(fds: &mut [pollfd], timeout_ns: i64) -> Result<i32, i32> {
     let end = if timeout_ns < 0 {
         0u64
     } else if timeout_ns == 0 {
@@ -1659,6 +1608,7 @@ pub fn poll(fds: &mut [PollFd], timeout_ns: i64) -> Result<i32, i32> {
             }
         }
     }
+    let _poller = Poller::new();
     loop {
         let epoch = EPOCH.load(Ordering::Acquire);
         let mut ready = 0i32;
@@ -1679,7 +1629,6 @@ pub fn poll(fds: &mut [PollFd], timeout_ns: i64) -> Result<i32, i32> {
         if end > 1 && threads::now() >= end {
             return Ok(0);
         }
-        POLLERS_WAITING.fetch_add(1, Ordering::AcqRel);
         if has_net && existing_net_note().is_some() {
             block_net(epoch, if end > 1 { end } else { 0 });
         } else {
@@ -1690,7 +1639,6 @@ pub fn poll(fds: &mut [PollFd], timeout_ns: i64) -> Result<i32, i32> {
             };
             let _ = threads::futex_wait(EPOCH.as_ptr() as usize, epoch, left);
         }
-        POLLERS_WAITING.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

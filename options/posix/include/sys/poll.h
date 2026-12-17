@@ -24,10 +24,10 @@ struct pollfd {
 
 int poll(struct pollfd *__fds, nfds_t __nfds, int __timeout);
 
-#if defined(_GNU_SOURCE) || __MLIBC_POSIX2024
+#if defined(__MLIBC_EXTENSIONS) || __MLIBC_POSIX2024
 int ppoll(struct pollfd *__fds, nfds_t __nfds,
 		const struct timespec *__timeout_ts, const sigset_t *__sigmask);
-#endif /* defined(_GNU_SOURCE) || __MLIBC_POSIX2024 */
+#endif /* defined(__MLIBC_EXTENSIONS) || __MLIBC_POSIX2024 */
 
 #endif /* !__MLIBC_ABI_ONLY */
 

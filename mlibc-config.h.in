@@ -13,6 +13,24 @@
 
 /* TODO: handle C spec revisions */
 
+/* Silica's C library declares what it has. Nothing has to ask for it by the
+ * name of another system or of an edition of a standard. */
+#if defined(__silica__)
+#	undef _DEFAULT_SOURCE
+#	define _DEFAULT_SOURCE 1
+#	undef _POSIX_C_SOURCE
+#	define _POSIX_C_SOURCE 202405L
+#	undef _XOPEN_SOURCE
+#	define _XOPEN_SOURCE 800
+#endif
+
+/* What the C library has beyond the standards. The library's own sources see
+ * it too, so that a function is built under the name programs call it by. */
+#undef __MLIBC_EXTENSIONS
+#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC) || defined(__silica__)
+#	define __MLIBC_EXTENSIONS 1
+#endif
+
 #if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
 #	undef _DEFAULT_SOURCE
 #	define _DEFAULT_SOURCE 1

@@ -56,14 +56,16 @@ __attribute__((format(__printf__, 2, 3))) int dprintf(int __fd, const char *__fo
 __attribute__((format(__printf__, 2, 0)))
 int vdprintf(int __fd, const char *__format, __builtin_va_list __args);
 
-#if defined(_GNU_SOURCE)
+#if defined(__MLIBC_EXTENSIONS)
 char *fgetln(FILE *__stream, size_t *__size);
-#endif /* defined(_GNU_SOURCE) */
+#endif /* defined(__MLIBC_EXTENSIONS) */
 
 #endif /* !__MLIBC_ABI_ONLY */
 
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
+#if !defined(__silica__)
 #define RENAME_EXCHANGE (1 << 1)
+#endif
 
 /* GNU extensions */
 typedef ssize_t (cookie_read_function_t)(void *__cookie, char *__buffer, size_t __size);
@@ -77,11 +79,11 @@ typedef struct _IO_cookie_io_functions_t {
 	cookie_seek_function_t *seek;
 	cookie_close_function_t *close;
 } cookie_io_functions_t;
-#endif /* defined(_GNU_SOURCE) */
+#endif /* defined(__MLIBC_EXTENSIONS) */
 
 #ifndef __MLIBC_ABI_ONLY
 
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 
 FILE *fopencookie(void *__restrict __cookie, const char *__restrict __mode, cookie_io_functions_t __io_funcs);
 

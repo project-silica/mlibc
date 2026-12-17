@@ -1,6 +1,7 @@
 #ifndef _ERRNO_H
 #define _ERRNO_H
 
+#include <mlibc-config.h>
 #include <abi-bits/errno.h>
 
 #ifdef __cplusplus
@@ -16,7 +17,7 @@ extern __thread int __mlibc_errno;
 int *__errno_location(void);
 
 /* Linux extensions. */
-#if defined(_GNU_SOURCE)
+#if defined(__MLIBC_EXTENSIONS)
 
 extern char *program_invocation_name;
 extern char *program_invocation_short_name;

@@ -61,6 +61,7 @@ struct SilicaSysdepTags :
 	Dup,
 	Dup2,
 	Fcntl,
+	Flock,
 	Fsync,
 	Fdatasync,
 	Truncate,
@@ -93,7 +94,8 @@ struct SilicaSysdepTags :
 	Pselect,
 	Ioctl,
 	InetConfigured,
-	GetRlimit
+	GetRlimit,
+	GetRusage
 {};
 
 template<typename Tag>

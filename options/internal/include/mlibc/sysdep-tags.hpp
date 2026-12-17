@@ -184,17 +184,14 @@ struct RiscvFlushIcache {};
 #endif // __MLIBC_GLIBC_OPTION
 
 #if __MLIBC_POSIX_OPTION
-#include <abi-bits/msg.h>
 #include <abi-bits/seek-whence.h>
 #include <abi-bits/socklen_t.h>
 #include <abi-bits/vm-flags.h>
-#include <abi-bits/aio.h>
 #include <bits/off_t.h>
 #include <bits/posix/stat.h>
 #include <bits/ssize_t.h>
 #include <fcntl.h>
 #include <mlibc/fsfd_target.hpp>
-#include <mqueue.h>
 #include <net/if.h>
 #include <poll.h>
 #include <sched.h>
@@ -202,17 +199,32 @@ struct RiscvFlushIcache {};
 #include <sys/poll.h>
 #include <sys/resource.h>
 #include <sys/select.h>
-#include <sys/sem.h>
-#include <sys/shm.h>
 #include <sys/socket.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/times.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
-#include <termios.h>
 #include <time.h>
+
+// Not every system has these: one that does says what they look like on it.
+#if __has_include(<abi-bits/aio.h>)
+#include <abi-bits/aio.h>
+#endif
+#if __has_include(<abi-bits/ipc.h>)
+#include <abi-bits/msg.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
+#endif
+#if __has_include(<abi-bits/mqueue.h>)
+#include <mqueue.h>
+#endif
+#if __has_include(<abi-bits/termios.h>)
+#include <termios.h>
+#endif
+#if !__MLIBC_NO_UCONTEXT
 #include <ucontext.h>
+#endif
 
 // int sys_readv(int fd, const struct iovec *iovs, int iovc, ssize_t *bytes_read);
 struct Readv {};

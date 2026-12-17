@@ -2,6 +2,7 @@
 #ifndef _MLIBC_POSIX_STRING_H
 #define _MLIBC_POSIX_STRING_H
 
+#include <mlibc-config.h>
 #include <bits/posix/locale_t.h>
 #include <bits/size_t.h>
 
@@ -27,7 +28,7 @@ size_t strxfrm_l(char *__restrict __dest, const char *__restrict __src, size_t _
 char *strerror_l(int __errnum, locale_t __locale);
 
 /* GNU extensions. */
-#if defined(_GNU_SOURCE)
+#if defined(__MLIBC_EXTENSIONS)
 char *strcasestr(const char *__s1, const char *__s2);
 #define strdupa(x) ({ \
 	const char *__str = (x); \
@@ -43,16 +44,16 @@ char *strcasestr(const char *__s1, const char *__s2);
 	(char *) memcpy(__buf, __str, __len - 1); \
 })
 void *memrchr(const void *__m, int __c, size_t __n);
-#endif /* defined(_GNU_SOURCE) */
+#endif /* defined(__MLIBC_EXTENSIONS) */
 
 #if defined(_DEFAULT_SOURCE) || __MLIBC_POSIX2024
 size_t strlcpy(char *__d, const char *__s, size_t __n);
 size_t strlcat(char *__d, const char *__s, size_t __n);
 #endif /* defined(_DEFAULT_SOURCE) || __MLIBC_POSIX2024 */
 
-#if defined(_GNU_SOURCE) || __MLIBC_POSIX2024
+#if defined(__MLIBC_EXTENSIONS) || __MLIBC_POSIX2024
 void *memmem(const void *__haystack, size_t __haystacklen, const void *__needle, size_t __needlelen);
-#endif /* defined(_GNU_SOURCE) || __MLIBC_POSIX2024 */
+#endif /* defined(__MLIBC_EXTENSIONS) || __MLIBC_POSIX2024 */
 
 #endif /* !__MLIBC_ABI_ONLY */
 

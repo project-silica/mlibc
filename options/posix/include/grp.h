@@ -30,7 +30,7 @@ int getgrgid_r(gid_t __gid, struct group *__grp, char *__buf, size_t __buflen, s
 struct group *getgrnam(const char *__name);
 int getgrnam_r(const char *__name, struct group *__grp, char *__buf, size_t __buflen, struct group **__res);
 
-#if defined(_GNU_SOURCE)
+#if defined(__MLIBC_EXTENSIONS)
 #include <bits/file.h>
 
 int putgrent(const struct group *__grp, FILE *__stream);

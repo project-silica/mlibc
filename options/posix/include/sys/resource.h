@@ -46,9 +46,9 @@ int getrlimit64(int __resource, struct rlimit *__rlim);
 int setrlimit64(int __resource, const struct rlimit *__rlim);
 #endif /* __MLIBC_LINUX_OPTION && defined(_LARGEFILE64_SOURCE) */
 
-#if defined(_GNU_SOURCE)
+#if defined(_GNU_SOURCE) && !defined(__silica__)
 int prlimit(pid_t __pid, int __resource, const struct rlimit *__new_limits, struct rlimit *__old_limits);
-#endif /* defined(_GNU_SOURCE) */
+#endif /* defined(_GNU_SOURCE) && !defined(__silica__) */
 
 #endif /* !__MLIBC_ABI_ONLY */
 
