@@ -407,9 +407,15 @@ fn check_rust_abi(arch: Arch, file: &Path, llvm_bin: &Path, sysroot_inc: &Path, 
         rest = &rest[at + "pub struct ".len()..];
         let Some((name, after)) = rest.split_once(" {") else { break };
         let body = after.split('}').next().unwrap();
-        let (rust, name) = (name.to_string(), if name.contains(|c: char| c.is_ascii_uppercase()) { c_name(name) } else { name.into() });
+        let rust = name.to_string();
+        // A name without a tag is C's as it is.
+        let name = match name {
+            "Dl_info" => name.to_string(),
+            _ if name.contains(|c: char| c.is_ascii_uppercase()) => format!("struct {}", c_name(name)),
+            _ => format!("struct {name}"),
+        };
         // Opaque here, or only the start of what C has.
-        if name == "dirent_header" || name.contains("_t") {
+        if name == "struct dirent_header" || name.contains("_t") {
             continue;
         }
         let fields: Vec<(&str, &str)> = body
@@ -419,10 +425,10 @@ fn check_rust_abi(arch: Arch, file: &Path, llvm_bin: &Path, sysroot_inc: &Path, 
             .collect();
         let decl: String = fields.iter().map(|(f, t)| format!("{}; ", c_field(t, &format!("r_{f}")))).collect();
         c.push_str(&format!("struct rust_{rust} {{ {decl}}};\n"));
-        c.push_str(&format!("_Static_assert(sizeof(struct rust_{rust}) <= sizeof(struct {name}), \"size of {name}\");\n"));
+        c.push_str(&format!("_Static_assert(sizeof(struct rust_{rust}) <= sizeof({name}), \"size of {name}\");\n"));
         for (f, _) in fields.iter().filter(|(f, _)| !["s6_addr", "raw"].contains(f) && !f.starts_with('_')) {
             c.push_str(&format!(
-                "_Static_assert(offsetof(struct rust_{rust}, r_{f}) == offsetof(struct {name}, {f}) && sizeof(((struct rust_{rust} *)0)->r_{f}) == sizeof(((struct {name} *)0)->{f}), \"{name}.{f}\");\n"
+                "_Static_assert(offsetof(struct rust_{rust}, r_{f}) == offsetof({name}, {f}) && sizeof(((struct rust_{rust} *)0)->r_{f}) == sizeof((({name} *)0)->{f}), \"{name}.{f}\");\n"
             ));
         }
         structs += 1;
