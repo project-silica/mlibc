@@ -662,6 +662,7 @@ fn build_cxx_runtimes(arch: Arch, ws_root: &Path, llvm_bin: &Path, out_sysroot: 
 
 fn main() {
     let mut with_cxx = true;
+    let mut headers_only = false;
     let mut arch = Arch::X86_64;
     let mut positional = Vec::new();
     let mut it = env::args().skip(1);
@@ -669,6 +670,7 @@ fn main() {
         match arg.as_str() {
             "--with-cxx" => with_cxx = true,
             "--no-cxx" => with_cxx = false,
+            "--headers-only" => headers_only = true,
             "--arch" => {
                 let v = it.next().expect("--arch requires x86_64 or aarch64");
                 arch = Arch::from_str(&v);
@@ -713,6 +715,12 @@ fn main() {
     let gen_dynamic = build_dir.join("gen-dynamic");
     write_configs(&gen_static, &gen_dynamic, &sysroot_inc);
     install_headers(&mlibc_root, &sysroot_inc);
+
+    // The compiler's own runtime is built against these headers, and libc links that runtime.
+    if headers_only {
+        eprintln!("[build-sysroot] {} headers ready at {}", arch.triple(), sysroot_inc.display());
+        return;
+    }
 
     let silica_sysdeps_o = build_rust_sysdeps(arch, &mlibc_root, &ws_root, &build_dir, &llvm_bin);
 
@@ -818,6 +826,7 @@ fn main() {
         .join("lib")
         .join(arch.triple())
         .join("libclang_rt.builtins.a");
+    assert!(builtins.exists(), "missing compiler runtime {} (run os/tools/toolchain.sh)", builtins.display());
     let mut ld_cmd = Command::new(llvm_bin.join("ld.lld"));
     ld_cmd.args([
         "-shared",
@@ -841,9 +850,7 @@ fn main() {
     for o in &dynamic_rtld_objs {
         ld_cmd.arg(o);
     }
-    if builtins.exists() {
-        ld_cmd.arg(&builtins);
-    }
+    ld_cmd.arg(&builtins);
     run(&mut ld_cmd, "ld.lld ld-silica.so");
 
     // Link shared C library: libc.so (links against ld-silica.so so silica_rt has one instance).
@@ -867,9 +874,7 @@ fn main() {
         libc_so_cmd.arg(o);
     }
     libc_so_cmd.arg(&ld_so);
-    if builtins.exists() {
-        libc_so_cmd.arg(&builtins);
-    }
+    libc_so_cmd.arg(&builtins);
     run(&mut libc_so_cmd, "ld.lld libc.so");
 
     // Build CRT objects: crt1.o, Scrt1.o, rcrt1.o, crti.o, crtn.o.
