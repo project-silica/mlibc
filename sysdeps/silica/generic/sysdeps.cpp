@@ -577,8 +577,9 @@ int Sysdeps<MsgRecv>::operator()(int fd, struct msghdr *hdr, int flags, ssize_t 
 	if (int err = all.init(hdr))
 		return err;
 	uint32_t namelen = hdr->msg_namelen;
-	int err = __silica_sys_recvfrom(
-		fd, all.data, all.size, flags, hdr->msg_name, hdr->msg_name ? &namelen : nullptr, length
+	int32_t said = 0;
+	int err = __silica_sys_recvmsg(
+		fd, all.data, all.size, flags, hdr->msg_name, hdr->msg_name ? &namelen : nullptr, length, &said
 	);
 	if (err)
 		return err;
@@ -595,7 +596,7 @@ int Sysdeps<MsgRecv>::operator()(int fd, struct msghdr *hdr, int flags, ssize_t 
 	if (hdr->msg_name)
 		hdr->msg_namelen = namelen;
 	hdr->msg_controllen = 0;
-	hdr->msg_flags = 0;
+	hdr->msg_flags = said;
 	return 0;
 }
 

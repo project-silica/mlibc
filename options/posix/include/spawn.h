@@ -2,6 +2,7 @@
 #ifndef _SPAWN_H
 #define _SPAWN_H
 
+#include <mlibc-config.h>
 #include <abi-bits/signal.h>
 #include <abi-bits/sigset_t.h>
 #include <abi-bits/mode_t.h>
@@ -29,7 +30,7 @@ typedef struct {
 #define POSIX_SPAWN_SETSCHEDULER 32
 #define POSIX_SPAWN_SETSID 128
 
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 #define POSIX_SPAWN_USEVFORK 64
 #endif
 

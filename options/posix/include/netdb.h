@@ -25,10 +25,10 @@
 
 #define NI_NUMERICSERV 2
 
-#if defined(_GNU_SOURCE)
+#if defined(__MLIBC_EXTENSIONS)
 #define NI_IDN 32
 #define NI_IDN_USE_STD3_ASCII_RULES 128
-#endif /* defined(_GNU_SOURCE) */
+#endif /* defined(__MLIBC_EXTENSIONS) */
 
 #if defined(_DEFAULT_SOURCE)
 #define NI_MAXSERV 32
@@ -46,10 +46,10 @@
 #define EAI_SYSTEM 9
 #define EAI_OVERFLOW 10
 
-#if defined(_GNU_SOURCE)
+#if defined(__MLIBC_EXTENSIONS)
 #define EAI_NODATA 11
 #define EAI_ADDRFAMILY 12
-#endif /* defined(_GNU_SOURCE) */
+#endif /* defined(__MLIBC_EXTENSIONS) */
 
 #if defined(_DEFAULT_SOURCE) || (defined(__MLIBC_XOPEN) && __MLIBC_XOPEN < 700)
 #define HOST_NOT_FOUND 1

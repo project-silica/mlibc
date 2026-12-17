@@ -11,7 +11,7 @@
 #include <abi-bits/socket.h>
 #include <bits/ansi/time_t.h>
 
-#if defined(_GNU_SOURCE)
+#if defined(__MLIBC_EXTENSIONS)
 #include <abi-bits/gid_t.h>
 #include <abi-bits/pid_t.h>
 #include <abi-bits/uid_t.h>
@@ -72,7 +72,7 @@ struct linger{
 	int l_linger;
 };
 
-#if defined(_GNU_SOURCE)
+#if defined(__MLIBC_EXTENSIONS) && !defined(__silica__)
 struct ucred {
 	pid_t pid;
 	uid_t uid;
@@ -104,7 +104,7 @@ int sockatmark(int __sockfd);
 int socket(int __domain, int __type, int __protocol);
 int socketpair(int __domain, int __type, int __protocol, int __sv[2]);
 
-#if defined(_GNU_SOURCE)
+#if defined(__MLIBC_EXTENSIONS) && !defined(__silica__)
 int recvmmsg(int __sockfd, struct mmsghdr *__msgvec, unsigned int __vlen, int __flags, struct timespec *__timeout);
 int sendmmsg(int __sockfd, struct mmsghdr *__msgvec, unsigned int __vlen, int __flags);
 #endif

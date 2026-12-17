@@ -107,7 +107,7 @@ __MLIBC_INLINE_DEFINITION int __mlibc_isgreaterequall(long double __x, long doub
 #define isgreater(x, y) __MLIBC_CHOOSE_COMPARISON(x, y, __mlibc_isgreater)
 #define isgreaterequal(x, y) __MLIBC_CHOOSE_COMPARISON(x, y, __mlibc_isgreaterequal)
 
-#if defined(_GNU_SOURCE)
+#if defined(__MLIBC_EXTENSIONS)
 void sincos(double __x, double *__sin, double *__cos);
 void sincosf(float __x, float *__sin, float *__cos);
 void sincosl(long double __x, long double *__sin, long double *__cos);
@@ -119,7 +119,7 @@ long double exp10l(long double __x);
 double pow10(double __x);
 float pow10f(float __x);
 long double pow10l(long double __x);
-#endif /* defined(_GNU_SOURCE) */
+#endif /* defined(__MLIBC_EXTENSIONS) */
 
 /* [C11/7.12.4 Trigonometric functions] */
 
@@ -369,7 +369,7 @@ double fma(double __x, double __y, double __z);
 float fmaf(float __x, float __y, float __z);
 long double fmal(long double __x, long double __y, long double __z);
 
-#if defined(_GNU_SOURCE) || __MLIBC_XOPEN
+#if defined(__MLIBC_EXTENSIONS) || __MLIBC_XOPEN
 extern int signgam;
 #define __signgam signgam
 #endif
@@ -383,7 +383,7 @@ double y1(double __x);
 double yn(int __n, double __x);
 #endif /* defined(_DEFAULT_SOURCE) || __MLIBC_XOPEN */
 
-#if defined(_GNU_SOURCE)
+#if defined(__MLIBC_EXTENSIONS)
 /* BSD floating-point classification functions - obsolete */
 int finite(double __x);
 int finitef(float __x);

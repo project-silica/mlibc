@@ -15,7 +15,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#if defined(_GNU_SOURCE)
+#if defined(__MLIBC_EXTENSIONS)
 #include <bits/posix/iovec.h>
 #endif
 

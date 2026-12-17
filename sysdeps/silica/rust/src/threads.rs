@@ -5,7 +5,7 @@ use crate::sync::{Lock, SpinLock};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use silica_rt::mem::Object;
 use silica_rt::sys::{self, Cap, ObjectType, Wait, block};
 use silica_rt::thread::Thread;
@@ -28,6 +28,15 @@ pub struct Record {
     stack_alloc_len: usize,
     thread: Option<Thread>,
     name: SpinLock<[u8; 16]>,
+    /// The [`crate::faults::Handler`] that answers the thread's faults (0: none).
+    pub fault_handler: AtomicUsize,
+}
+
+impl Record {
+    /// The thread's own capability.
+    pub fn cap(&self) -> Cap {
+        self.thread.as_ref().map_or(silica_rt::slots::THREAD, Thread::cap)
+    }
 }
 
 // SAFETY: `Record` is shared between the thread and the reaper/wakers using atomics and locks.
@@ -155,6 +164,7 @@ fn new_record(
         stack_alloc_len,
         thread: None,
         name: SpinLock::new([0u8; 16]),
+        fault_handler: AtomicUsize::new(0),
     }))
 }
 
@@ -267,23 +277,28 @@ pub fn spawn(
     let rec_ptr = Box::into_raw(rec);
     let tp = tcb as usize;
     let top = (stack_top as usize) & !15;
-    // SAFETY: `tcb` reserves the Silica runtime words; `Thread::start` populates `IPC_BUFFER` before starting.
-    let started = unsafe {
+    // SAFETY: `tcb` reserves the Silica runtime words; `Thread::make` populates `IPC_BUFFER`.
+    let made = unsafe {
         block::init(tp, [0, rec_ptr as usize]);
-        Thread::start(thread_trampoline, rec_ptr as usize, top, tp)
+        Thread::make(thread_trampoline, rec_ptr as usize, top, tp)
     };
+    let started = made.and_then(|thread| {
+        // SAFETY: the thread does not run yet, so nothing else uses its record.
+        let rec = unsafe { &mut *rec_ptr };
+        let thread = rec.thread.insert(thread);
+        crate::faults::not_inherited(thread.cap())?;
+        thread.run()
+    });
     match started {
-        Ok(thread) => {
-            // SAFETY: `ready_to_reap` is still false so `reap_dead` will not free `rec_ptr` until we release below.
-            unsafe {
-                (*rec_ptr).thread = Some(thread);
-                (*rec_ptr).ready_to_reap.store(true, Ordering::Release);
-            }
+        Ok(()) => {
+            // SAFETY: `ready_to_reap` is still false so `reap_dead` will not free `rec_ptr` until now.
+            unsafe { (*rec_ptr).ready_to_reap.store(true, Ordering::Release) };
             Ok(tid)
         }
         Err(_) => {
-            // SAFETY: thread never started; clean up record, notification, and allocated stack.
-            let rec = unsafe { Box::from_raw(rec_ptr) };
+            // SAFETY: thread never ran; clean up record, notification, and allocated stack.
+            let mut rec = unsafe { Box::from_raw(rec_ptr) };
+            drop(rec.thread.take());
             let stack_base = rec.stack_alloc_base;
             let stack_len = rec.stack_alloc_len;
             let Record { note, .. } = *rec;

@@ -51,7 +51,7 @@ int timerisset(struct timeval *__tvp);
 	(s)->tv_usec op (t)->tv_usec : (s)->tv_sec op (t)->tv_sec)
 #endif /* defined(_DEFAULT_SOURCE) */
 
-#if defined(_GNU_SOURCE)
+#if defined(__MLIBC_EXTENSIONS)
 /* The following 2 macros are taken from musl */
 #define TIMEVAL_TO_TIMESPEC(tv, ts) ( \
 	(ts)->tv_sec = (tv)->tv_sec, \
@@ -61,7 +61,7 @@ int timerisset(struct timeval *__tvp);
 	(tv)->tv_sec = (ts)->tv_sec, \
 	(tv)->tv_usec = (ts)->tv_nsec / 1000, \
 	(void)0 )
-#endif /* defined(_GNU_SOURCE) */
+#endif /* defined(__MLIBC_EXTENSIONS) */
 
 #ifdef __cplusplus
 }

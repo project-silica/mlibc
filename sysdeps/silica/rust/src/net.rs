@@ -838,30 +838,31 @@ pub unsafe fn connect(fd: i32, a: *const u8, len: u32) -> Result<(), i32> {
 const MSG_KNOWN: i32 = MSG_PEEK | MSG_DONTWAIT | MSG_WAITALL | MSG_NOSIGNAL;
 
 /// Receive into `out`. With `MSG_WAITALL`, a connection's read goes on until
-/// `out` is full, the peer closes, or it fails with nothing received.
+/// `out` is full, the peer closes, or it fails with nothing received. Answers how
+/// much was received, and whether a datagram had more than `out` holds.
 pub unsafe fn recvfrom(
     fd: i32,
     out: &mut [u8],
     flags: i32,
     src_addr: *mut u8,
     src_len: *mut u32,
-) -> Result<usize, i32> {
+) -> Result<(usize, bool), i32> {
     if flags & !MSG_KNOWN != 0 {
         return Err(EOPNOTSUPP);
     }
     // SAFETY: the caller's address buffer and length pointer.
-    let mut done = unsafe { recv_once(fd, out, flags, src_addr, src_len)? };
+    let (mut done, cut) = unsafe { recv_once(fd, out, flags, src_addr, src_len)? };
     let all = flags & MSG_WAITALL != 0
         && flags & (MSG_PEEK | MSG_DONTWAIT) == 0
         && with_sock(&socket_of(fd)?, |s| Ok(s.sock_type == SOCK_STREAM && !s.nonblocking))?;
     while all && done != 0 && done < out.len() {
         // SAFETY: no address is asked for.
         match unsafe { recv_once(fd, &mut out[done..], flags, core::ptr::null_mut(), core::ptr::null_mut()) } {
-            Ok(0) | Err(_) => break,
-            Ok(n) => done += n,
+            Ok((0, _)) | Err(_) => break,
+            Ok((n, _)) => done += n,
         }
     }
-    Ok(done)
+    Ok((done, cut))
 }
 
 unsafe fn recv_once(
@@ -870,13 +871,13 @@ unsafe fn recv_once(
     flags: i32,
     src_addr: *mut u8,
     src_len: *mut u32,
-) -> Result<usize, i32> {
+) -> Result<(usize, bool), i32> {
     let f = socket_of(fd)?;
     let mut until = None;
     loop {
         let epoch = EPOCH.load(Ordering::Acquire);
         enum RecvStep {
-            Done(usize, i32, Option<NetAddr>),
+            Done(usize, bool, i32, Option<NetAddr>),
             Retry,
             Sleep,
         }
@@ -908,19 +909,19 @@ unsafe fn recv_once(
                         if flags & MSG_PEEK == 0 {
                             s.peeked.drain(..n);
                         }
-                        return Ok(RecvStep::Done(n, domain, Some(*peer)));
+                        return Ok(RecvStep::Done(n, false, domain, Some(*peer)));
                     }
                     if *read_shut || out.is_empty() {
-                        return Ok(RecvStep::Done(0, domain, Some(*peer)));
+                        return Ok(RecvStep::Done(0, false, domain, Some(*peer)));
                     }
                     match stream.read(out) {
                         Ok(Read::Bytes(n)) => {
                             if flags & MSG_PEEK != 0 {
                                 s.peeked.extend_from_slice(&out[..n]);
                             }
-                            Ok(RecvStep::Done(n, domain, Some(*peer)))
+                            Ok(RecvStep::Done(n, false, domain, Some(*peer)))
                         }
-                        Ok(Read::Closed(0)) => Ok(RecvStep::Done(0, domain, Some(*peer))),
+                        Ok(Read::Closed(0)) => Ok(RecvStep::Done(0, false, domain, Some(*peer))),
                         Ok(Read::Closed(r)) => Err(reason(r)),
                         Err(_) => Err(EIO),
                         Ok(Read::Empty) if nonblocking => Err(EAGAIN),
@@ -940,11 +941,11 @@ unsafe fn recv_once(
                     if let Some((data, from)) = peeked.as_ref() {
                         let n = data.len().min(out.len());
                         out[..n].copy_from_slice(&data[..n]);
-                        let from = *from;
+                        let (from, cut) = (*from, n < data.len());
                         if flags & MSG_PEEK == 0 {
                             *peeked = None;
                         }
-                        return Ok(RecvStep::Done(n, domain, Some(from)));
+                        return Ok(RecvStep::Done(n, cut, domain, Some(from)));
                     }
                     let Some(u) = sock.as_mut() else {
                         return Err(if nonblocking { EAGAIN } else { EINVAL });
@@ -958,7 +959,7 @@ unsafe fn recv_once(
                             if flags & MSG_PEEK != 0 {
                                 *peeked = Some((tmp[..n].to_vec(), from));
                             }
-                            Ok(RecvStep::Done(keep, domain, Some(from)))
+                            Ok(RecvStep::Done(keep, keep < n, domain, Some(from)))
                         }
                         Err(UdpFailure::Refused(UdpError::WouldBlock)) if nonblocking => {
                             Err(EAGAIN)
@@ -981,7 +982,7 @@ unsafe fn recv_once(
         })?;
         match step {
             RecvStep::Retry => continue,
-            RecvStep::Done(n, domain, from) => {
+            RecvStep::Done(n, cut, domain, from) => {
                 if let Some(addr) = from
                     && !src_addr.is_null()
                     && !src_len.is_null()
@@ -990,7 +991,7 @@ unsafe fn recv_once(
                     let max = unsafe { *src_len };
                     unsafe { write_addr(domain, addr, src_addr, max, src_len) };
                 }
-                return Ok(n);
+                return Ok((n, cut));
             }
             RecvStep::Sleep => {
                 let d = until.unwrap_or(0);
@@ -1005,7 +1006,7 @@ unsafe fn recv_once(
 
 pub fn recv(fd: i32, out: &mut [u8], flags: i32) -> Result<usize, i32> {
     // SAFETY: null address pointers are explicitly guarded in `recvfrom`.
-    unsafe { recvfrom(fd, out, flags, core::ptr::null_mut(), core::ptr::null_mut()) }
+    unsafe { recvfrom(fd, out, flags, core::ptr::null_mut(), core::ptr::null_mut()).map(|(n, _)| n) }
 }
 
 pub fn send(fd: i32, bytes: &[u8]) -> Result<usize, i32> {

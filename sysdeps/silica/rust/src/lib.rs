@@ -15,6 +15,7 @@
 extern crate alloc;
 
 mod dir_grants;
+mod faults;
 mod flock;
 mod fs;
 mod loader;
@@ -931,6 +932,23 @@ pub unsafe extern "C" fn __silica_sys_recvfrom(
     addrlen: *mut u32,
     out: *mut isize,
 ) -> i32 {
+    // SAFETY: the caller's pointers, by the same rules; no flags are asked for.
+    unsafe { __silica_sys_recvmsg(fd, buf, len, flags, addr, addrlen, out, core::ptr::null_mut()) }
+}
+
+/// `__silica_sys_recvfrom`, which also tells in `said` what of `MSG_TRUNC`
+/// holds of what was received.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_recvmsg(
+    fd: i32,
+    buf: *mut c_void,
+    len: usize,
+    flags: i32,
+    addr: *mut c_void,
+    addrlen: *mut u32,
+    out: *mut isize,
+    said: *mut i32,
+) -> i32 {
     if out.is_null() || (buf.is_null() && len != 0) {
         return EFAULT;
     }
@@ -942,9 +960,14 @@ pub unsafe extern "C" fn __silica_sys_recvfrom(
     };
     // SAFETY: source sockaddr output buffer forwarded to `net::recvfrom`.
     match unsafe { net::recvfrom(fd, slice, flags, addr as *mut u8, addrlen) } {
-        Ok(n) => {
-            // SAFETY: caller's output pointer.
-            unsafe { out.write(n as isize) };
+        Ok((n, cut)) => {
+            // SAFETY: caller's output pointers.
+            unsafe {
+                out.write(n as isize);
+                if !said.is_null() {
+                    said.write(if cut { MSG_TRUNC } else { 0 });
+                }
+            }
             0
         }
         Err(e) => e,
@@ -1124,4 +1147,9 @@ pub unsafe extern "C" fn __silica_sys_inet_configured(ipv4: *mut i32, ipv6: *mut
         unsafe { ipv6.write(i32::from(v6)) };
     }
     0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __silica_sys_fault_handle(handler: Option<faults::Handler>, spawn: faults::Spawn) -> i32 {
+    faults::handle(handler, spawn).err().unwrap_or(0)
 }

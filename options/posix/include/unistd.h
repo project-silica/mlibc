@@ -306,7 +306,7 @@ char *ctermid(char *__s);
 int dup(int __fd);
 int dup2(int __src_fd, int __dest_fd);
 
-#if __MLIBC_POSIX2024 || defined(_GNU_SOURCE)
+#if __MLIBC_POSIX2024 || defined(__MLIBC_EXTENSIONS)
 int dup3(int __fd, int __newfd, int __flags);
 #endif
 
@@ -318,7 +318,7 @@ int execv(const char *__path, char *const __argv[]);
 int execve(const char *__path, char *const __argv[], char *const __envp[]);
 int execvp(const char *__file, char *const __argv[]);
 
-#if defined(_GNU_SOURCE) || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS)
 int execvpe(const char *__path, char *const __argv[], char *const __envp[]);
 #endif
 
@@ -363,7 +363,7 @@ int lchown(const char *__path, uid_t __uid, gid_t __gid);
 int link(const char *__oldpath, const char *__newpath);
 int linkat(int __olddirfd, const char *__oldpath, int __newdirfd, const char *__newpath, int __flags);
 
-#if defined(_DEFAULT_SOURCE) || __MLIBC_XOPEN >= 500
+#if (defined(_DEFAULT_SOURCE) || __MLIBC_XOPEN >= 500) && !defined(__silica__)
 #define F_LOCK 1
 #define F_TEST 2
 #define F_TLOCK 3
@@ -448,9 +448,9 @@ int daemon(int __nochdir, int __noclose);
 
 #endif /* defined(_DEFAULT_SOURCE) */
 
-#if defined(_GNU_SOURCE) || __MLIBC_POSIX2024 || defined(__MLIBC_BUILDING_MLIBC)
+#if defined(__MLIBC_EXTENSIONS) || __MLIBC_POSIX2024
 extern char **environ;
-#endif /* defined(_GNU_SOURCE) || __MLIBC_POSIX2024 || defined(__MLIBC_BUILDING_MLIBC) */
+#endif /* defined(__MLIBC_EXTENSIONS) || __MLIBC_POSIX2024 || defined(__MLIBC_BUILDING_MLIBC) */
 
 extern char *optarg;
 extern int optind;
@@ -469,15 +469,17 @@ int getpagesize(void);
 char *getpass(const char *__prompt);
 #endif
 int chroot(const char *__path);
+#if !defined(__silica__)
 void *sbrk(intptr_t __increment);
+#endif
 #endif /* defined(_DEFAULT_SOURCE) || (defined(__MLIBC_XOPEN) && __MLIBC_XOPEN < 600) */
 
-#if defined(_GNU_SOURCE)
+#if defined(__MLIBC_EXTENSIONS)
 char *get_current_dir_name(void);
 #endif
 
 /* This is a Linux extension */
-#if defined(_GNU_SOURCE)
+#if defined(__MLIBC_EXTENSIONS)
 pid_t gettid(void);
 #endif
 
@@ -485,13 +487,13 @@ int getentropy(void *__buffer, size_t __size);
 
 int pipe2(int *__pipefd, int __flags);
 
-#if defined(_GNU_SOURCE) || __MLIBC_XOPEN >= 800
+#if defined(__MLIBC_EXTENSIONS) || __MLIBC_XOPEN >= 800
 int setresuid(uid_t __ruid, uid_t __euid, uid_t __suid);
 int setresgid(gid_t __rgid, gid_t __egid, gid_t __sgid);
 
 int getresuid(uid_t *__ruid, uid_t *__euid, uid_t *__suid);
 int getresgid(gid_t *__rgid, gid_t *__egid, gid_t *__sgid);
-#endif /* defined(_GNU_SOURCE) || __MLIBC_XOPEN >= 800 */
+#endif /* defined(__MLIBC_EXTENSIONS) || __MLIBC_XOPEN >= 800 */
 
 #endif /* !__MLIBC_ABI_ONLY */
 

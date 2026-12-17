@@ -257,6 +257,9 @@ fn install_headers(mlibc_root: &Path, sysroot_inc: &Path) {
         let from = mlibc_root.join("sysdeps/silica/include").join(dir);
         for_each_header(&from, &mut |p| install(p.to_path_buf(), &Path::new(dir).join(p.strip_prefix(&from).unwrap())));
     }
+    // Of what is Silica's alone, what programs use (the rest is between the
+    // C library's halves).
+    install(mlibc_root.join("sysdeps/silica/include/silica/fault.h"), Path::new("silica/fault.h"));
     install(mlibc_root.join("options/internal/include/stdint.h"), Path::new("stdint.h"));
     let bits = mlibc_root.join("options/internal/include/bits");
     for_each_header(&bits, &mut |p| install(p.to_path_buf(), &Path::new("bits").join(p.strip_prefix(&bits).unwrap())));
@@ -264,12 +267,77 @@ fn install_headers(mlibc_root: &Path, sysroot_inc: &Path) {
         let from = mlibc_root.join(option);
         for_each_header(&from, &mut |p| {
             let rel = p.strip_prefix(&from).unwrap();
-            if !ABSENT_HEADERS.iter().any(|a| rel == Path::new(a)) {
+            // `mlibc/` is between the C library's own sources.
+            if !rel.starts_with("mlibc") && !ABSENT_HEADERS.iter().any(|a| rel == Path::new(a)) {
                 install(p.to_path_buf(), rel);
             }
         });
     }
     sweep_headers(sysroot_inc, sysroot_inc, &want);
+}
+
+/// Every function the installed headers declare is in the C library under the
+/// name a program calls it by. A declaration with nothing behind it lets a
+/// program be written and compiled that cannot be linked.
+fn check_declared(arch: Arch, llvm_bin: &Path, sysroot_inc: &Path, libs: &[&Path], build_dir: &Path) {
+    let mut headers = BTreeSet::new();
+    for_each_header(sysroot_inc, &mut |p| {
+        let rel = p.strip_prefix(sysroot_inc).unwrap();
+        // Parts of other headers, and the C++ runtimes' own library's.
+        if !is_runtimes_header(rel) && !rel.starts_with("bits") && !rel.starts_with("abi-bits") {
+            headers.insert(rel.to_path_buf());
+        }
+    });
+    let mut c = String::from("#define _GNU_SOURCE 1\n");
+    for h in &headers {
+        c.push_str(&format!("#include <{}>\n", h.display()));
+    }
+    let src = build_dir.join("declared.c");
+    fs::write(&src, c).unwrap();
+    let dump = run_capture(
+        Command::new(llvm_bin.join("clang")).args([
+            &format!("--target={}", arch.triple()),
+            "-fsyntax-only",
+            "-fno-color-diagnostics",
+            "-Xclang",
+            "-ast-dump",
+            "-isystem",
+            sysroot_inc.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ]),
+        "reading the installed headers",
+    );
+    // A declaration of the file is one step into the tree, what belongs to it two.
+    let mut declared = BTreeSet::new();
+    let mut last: Option<String> = None;
+    for line in dump.lines() {
+        if line.starts_with("|-") || line.starts_with("`-") {
+            declared.extend(last.take());
+            let Some((head, ty)) = line[2..].strip_prefix("FunctionDecl ").and_then(|l| l.split_once(" '")) else { continue };
+            let local = ty.rsplit('\'').next().unwrap().split(' ').any(|w| w == "static");
+            if !local && !head.contains(" implicit ") {
+                last = head.rsplit(' ').next().map(str::to_string);
+            }
+        } else if line[1..].trim_start_matches([' ', '|', '`']).starts_with("-CompoundStmt ") {
+            last = None;
+        } else if line.contains("-AsmLabelAttr ") && last.is_some() {
+            last = line.split('"').nth(1).map(str::to_string);
+        }
+    }
+    declared.extend(last);
+    assert!(declared.contains("printf"), "the headers were not read");
+
+    let mut defined = BTreeSet::new();
+    for lib in libs {
+        let names = run_capture(
+            Command::new(llvm_bin.join("llvm-nm")).args(["-D", "--defined-only", "--format=just-symbols", lib.to_str().unwrap()]),
+            "llvm-nm",
+        );
+        defined.extend(names.lines().map(|n| n.split('@').next().unwrap().to_string()));
+    }
+    let missing: Vec<&String> = declared.difference(&defined).collect();
+    assert!(missing.is_empty(), "declared by the headers and not in the C library: {missing:?}");
+    eprintln!("[build-sysroot] {} functions declared, all in the C library", declared.len());
 }
 
 /// The C type of a field of Rust type `ty` named `name`, as a declaration.
@@ -590,6 +658,7 @@ fn collect_sources(arch: Arch, mlibc_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>
             libc_cpp_and_s.push(p.strip_prefix(mlibc_root).unwrap().to_path_buf());
         }
     }
+    libc_cpp_and_s.push(PathBuf::from("options/glibc/generic/sys-ioctl.cpp"));
     for entry in fs::read_dir(mlibc_root.join("options/posix/musl-generic-regex")).unwrap() {
         let p = entry.unwrap().path();
         if p.extension().is_some_and(|e| e == "c") {
@@ -1059,6 +1128,7 @@ fn main() {
     libc_so_cmd.arg(&ld_so);
     libc_so_cmd.arg(&builtins);
     run(&mut libc_so_cmd, "ld.lld libc.so");
+    check_declared(arch, &llvm_bin, &sysroot_inc, &[&libc_so, &ld_so], &build_dir);
 
     // Build CRT objects: crt1.o, Scrt1.o, rcrt1.o, crti.o, crtn.o.
     for crt in ["crt1", "Scrt1", "rcrt1", "crti", "crtn"] {
