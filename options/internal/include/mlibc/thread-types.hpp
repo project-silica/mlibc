@@ -47,7 +47,10 @@ struct __mlibc_threadattr {
 	__mlibc_uint32 __inheritsched: 1 = 0;
 	/* __scope: 0 if PTHREAD_SCOPE_SYSTEM */
 	__mlibc_uint32 __scope: 1 = 0;
-	__mlibc_uint32 __unused_flags: 29;
+	/* __stacksize_named: 1 once a stack size is asked for; until then the
+	 * system picks it, and __stacksize only says what it is elsewhere. */
+	__mlibc_uint32 __stacksize_named: 1 = 0;
+	__mlibc_uint32 __unused_flags: 28;
 
 	struct sched_param __schedparam{};
 	int __schedpolicy = SCHED_OTHER;

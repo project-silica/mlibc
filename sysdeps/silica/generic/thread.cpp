@@ -56,7 +56,7 @@ int Sysdeps<PrepareStack>::operator()(
 	void **stack_base
 ) {
 	(void)tcb;
-	if (*stack_size == 0 || *stack_size == default_stacksize)
+	if (*stack_size == 0)
 		*stack_size = default_stack_size();
 	else
 		*stack_size = (*stack_size + page_size - 1) & ~(page_size - 1);

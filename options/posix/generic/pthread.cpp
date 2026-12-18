@@ -120,6 +120,7 @@ int pthread_attr_setstacksize(pthread_attr_t *attr, size_t stacksize) {
 		return EINVAL;
 	auto a = __mlibc_threadattr::from(attr);
 	a->__stacksize = stacksize;
+	a->__stacksize_named = 1;
 	return 0;
 }
 
@@ -147,6 +148,7 @@ int pthread_attr_setstack(pthread_attr_t *attr, void *stackaddr, size_t stacksiz
 		return EINVAL;
 	auto a = __mlibc_threadattr::from(attr);
 	a->__stacksize = stacksize;
+	a->__stacksize_named = 1;
 	a->__stackaddr = stackaddr;
 	return 0;
 }
@@ -361,6 +363,7 @@ int pthread_getattr_np(pthread_t thread, pthread_attr_t *attr) {
 		a->__stackaddr = tcb->stackAddr;
 	}
 
+	a->__stacksize_named = 1;
 	a->__guardsize = tcb->guardSize;
 	a->__detachstate = tcb->isJoinable ? PTHREAD_CREATE_JOINABLE : PTHREAD_CREATE_DETACHED;
 	mlibc::infoLogger() << "pthread_getattr_np(): Implementation is incomplete!" << frg::endlog;
@@ -392,6 +395,7 @@ int pthread_attr_get_np(pthread_t thread, pthread_attr_t *attr) {
 		a->__stackaddr = tcb->stackAddr;
 	}
 
+	a->__stacksize_named = 1;
 	a->__guardsize = tcb->guardSize;
 	a->__detachstate = tcb->isJoinable ? PTHREAD_CREATE_JOINABLE : PTHREAD_CREATE_DETACHED;
 	return 0;
