@@ -175,6 +175,127 @@ bool test_jit_rw_to_rx() {
 	return ok;
 }
 
+/* Wave 1: Concurrent atomic mprotect on a 2 MiB region — reader continuously
+ * reads page 0 while writer splits page 1 (offset 4096) across RW/RX/PROT_NONE
+ * 200 times. Under the old Unmap+Map model, this crashed immediately. */
+bool test_concurrent_atomic_mprotect() {
+	const size_t sz = 2 * 1024 * 1024;
+	auto *base = static_cast<uint8_t *>(mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+	if (base == MAP_FAILED)
+		return false;
+	base[0] = 0x5A;
+	base[4096] = 0xA5;
+	std::atomic<bool> stop{false};
+	std::atomic<bool> ok{true};
+	std::thread reader([&]() {
+		volatile uint8_t *p0 = base;
+		while (!stop.load(std::memory_order_acquire)) {
+			if (*p0 != 0x5A) {
+				ok.store(false, std::memory_order_release);
+				break;
+			}
+		}
+	});
+	bool mprot_ok = true;
+	for (int i = 0; i < 200; i++) {
+		if (mprotect(base + 4096, 4096, PROT_READ | PROT_EXEC) != 0 ||
+		    mprotect(base + 4096, 4096, PROT_NONE) != 0 ||
+		    mprotect(base + 4096, 4096, PROT_READ | PROT_WRITE) != 0) {
+			mprot_ok = false;
+			break;
+		}
+	}
+	stop.store(true, std::memory_order_release);
+	reader.join();
+	bool intact = (base[0] == 0x5A && base[4096] == 0xA5);
+	munmap(base, sz);
+	return ok.load(std::memory_order_acquire) && mprot_ok && intact;
+}
+
+/* Wave 1: Sparse 4 GiB WebAssembly-style PROT_NONE guard cage touching 24
+ * widely spaced pages (each in its own 128 MiB window, requiring >48 L0/L1
+ * page tables -> exceeds default 30-page AddressSpace pool, triggering Grow). */
+bool test_sparse_wasm_cage_grow() {
+	const size_t cage_sz = 4ULL * 1024 * 1024 * 1024;
+	auto *cage = static_cast<uint8_t *>(mmap(nullptr, cage_sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+	if (cage == MAP_FAILED)
+		return false;
+	bool ok = true;
+	for (size_t i = 0; i < 24; i++) {
+		uint8_t *p = cage + i * (128ULL * 1024 * 1024);
+		if (mprotect(p, 4096, PROT_READ | PROT_WRITE) != 0) {
+			ok = false;
+			break;
+		}
+		p[0] = static_cast<uint8_t>(i + 1);
+	}
+	for (size_t i = 0; ok && i < 24; i++) {
+		uint8_t *p = cage + i * (128ULL * 1024 * 1024);
+		if (p[0] != static_cast<uint8_t>(i + 1))
+			ok = false;
+	}
+	munmap(cage, cage_sz);
+	return ok;
+}
+
+/* Wave 1: Extended fault handler (`silica_fault_handle_ex`) redirecting IP + ARG0. */
+static std::atomic<uintptr_t> g_ex_resume_ip{0};
+static std::atomic<uintptr_t> g_ex_expected_addr{0};
+
+extern "C" int test_fault_handler_ex(const struct silica_fault *f, struct silica_fault_action *act) {
+	if (f && f->kind == SILICA_FAULT_PAGE && f->address == g_ex_expected_addr.load(std::memory_order_acquire)) {
+		act->ip = g_ex_resume_ip.load(std::memory_order_acquire);
+		act->sp = 0;
+		act->arg0 = 0xCAFE1234ULL;
+		act->set_arg0 = 1;
+		return 1;
+	}
+	return 0;
+}
+
+bool test_silica_fault_ex_recovery() {
+	void *guard = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (guard == MAP_FAILED)
+		return false;
+	g_ex_expected_addr.store(reinterpret_cast<uintptr_t>(guard), std::memory_order_release);
+	uintptr_t got_arg0 = 0;
+	std::thread t([&]() {
+		if (silica_fault_handle_ex(test_fault_handler_ex) != 0)
+			return;
+		uintptr_t addr = reinterpret_cast<uintptr_t>(guard);
+		uintptr_t res = 0;
+#if defined(__x86_64__)
+		asm volatile(
+			"lea 1f(%%rip), %%rax\n"
+			"mov %%rax, %1\n"
+			"xor %%rdi, %%rdi\n"
+			"movb (%2), %%al\n"
+			"1:\n"
+			"mov %%rdi, %0\n"
+			: "=r"(res), "=m"(g_ex_resume_ip)
+			: "r"(addr)
+			: "rax", "rdi", "memory"
+		);
+#elif defined(__aarch64__)
+		asm volatile(
+			"adr x9, 1f\n"
+			"str x9, %1\n"
+			"mov x0, #0\n"
+			"ldrb w9, [%2]\n"
+			"1:\n"
+			"mov %0, x0\n"
+			: "=r"(res), "=m"(g_ex_resume_ip)
+			: "r"(addr)
+			: "x0", "x9", "memory"
+		);
+#endif
+		got_arg0 = res;
+	});
+	t.join();
+	munmap(guard, 4096);
+	return got_arg0 == 0xCAFE1234ULL;
+}
+
 bool test_loopback_tcp(int family) {
 	int srv = socket(family, SOCK_STREAM, 0);
 	if (srv < 0)
@@ -445,6 +566,9 @@ int main() {
 		check("mmap rejects PROT_WRITE|PROT_EXEC with EACCES", rwx == MAP_FAILED && errno == EACCES);
 
 		check("JIT RW->RX native code executes", test_jit_rw_to_rx());
+		check("concurrent atomic mprotect on 2 MiB region never faults reader", test_concurrent_atomic_mprotect());
+		check("sparse 4 GiB Wasm PROT_NONE cage grows AddressSpace page tables", test_sparse_wasm_cage_grow());
+		check("_SC_OPEN_MAX raised to 8192 for browser workloads", sysconf(_SC_OPEN_MAX) == 8192);
 
 		/* 6. Time & randomness */
 		auto t0 = std::chrono::steady_clock::now();
@@ -503,6 +627,7 @@ int main() {
 
 		/* 8. Silica-native fault continuation (<silica/fault.h>) & deleted POSIX ENOSYS */
 		check("silica_fault_handle recovers deliberate fault", test_silica_fault_recovery());
+		check("silica_fault_handle_ex redirects IP + ARG0 atomically", test_silica_fault_ex_recovery());
 		errno = 0;
 		check("sigprocmask returns ENOSYS", sigprocmask(SIG_SETMASK, nullptr, nullptr) == -1 && errno == ENOSYS);
 		errno = 0;

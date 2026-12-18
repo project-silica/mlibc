@@ -29,10 +29,31 @@ struct silica_fault {
  * not wait for anything that one may hold, a lock or the allocator. */
 typedef uintptr_t (*silica_fault_handler)(const struct silica_fault *fault);
 
+/* Optional register-redirect reply for `silica_fault_handler_ex`: set `ip` to
+ * resume there (0 = unhandled crash), optionally setting a new stack pointer
+ * (`sp != 0`) and first ABI argument register (`arg0` when `set_arg0 != 0`). */
+struct silica_fault_action {
+	uintptr_t ip;
+	uintptr_t sp;
+	uintptr_t arg0;
+	int set_arg0;
+};
+
+/* Extended fault handler receiving full fault details and returning 1 if it
+ * populated `*action` (or 0 if unhandled). */
+typedef int (*silica_fault_handler_ex)(
+	const struct silica_fault *fault,
+	struct silica_fault_action *action
+);
+
 /* From now on `handler` is asked about the faults of the calling thread, and
  * of no other (a thread it starts has none). Null: none is. Returns 0 or an
  * error number. */
 int silica_fault_handle(silica_fault_handler handler);
+
+/* Extended variant allowing the handler to redirect `ip`, `sp`, and `arg0`
+ * atomically in one fault reply (for WebAssembly / JIT trap handlers). */
+int silica_fault_handle_ex(silica_fault_handler_ex handler);
 
 #ifdef __cplusplus
 }

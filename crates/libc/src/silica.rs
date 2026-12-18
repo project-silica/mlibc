@@ -53,7 +53,7 @@ pub const CLOCK_REALTIME_COARSE: clockid_t = 5;
 pub const CLOCK_MONOTONIC_COARSE: clockid_t = 6;
 pub const CLOCK_BOOTTIME: clockid_t = 7;
 
-pub const OPEN_MAX: c_int = 4096;
+pub const OPEN_MAX: c_int = 8192;
 
 pub const O_RDONLY: c_int = 0x0001;
 pub const O_WRONLY: c_int = 0x0002;

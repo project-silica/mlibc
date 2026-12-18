@@ -210,3 +210,12 @@ extern "C" int silica_fault_handle(silica_fault_handler handler) {
 		return pthread_detach(thread);
 	});
 }
+
+extern "C" int silica_fault_handle_ex(silica_fault_handler_ex handler) {
+	return __silica_sys_fault_handle_ex(handler, [](void *(*entry)(void *), void *arg) -> int32_t {
+		pthread_t thread;
+		if (int err = pthread_create(&thread, nullptr, entry, arg))
+			return err;
+		return pthread_detach(thread);
+	});
+}

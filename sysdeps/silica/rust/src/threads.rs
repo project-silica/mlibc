@@ -1,11 +1,11 @@
 //! Threads, TLS/TCB handoff, hashed zero-alloc futexes, and CPU/monotonic clocks on Silica.
 
-use libc::*;
 use crate::sync::{Lock, SpinLock};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use libc::*;
 use silica_rt::mem::Object;
 use silica_rt::sys::{self, Cap, ObjectType, Wait, block};
 use silica_rt::thread::Thread;
@@ -30,6 +30,7 @@ pub struct Record {
     name: SpinLock<[u8; 16]>,
     /// The [`crate::faults::Handler`] that answers the thread's faults (0: none).
     pub fault_handler: AtomicUsize,
+    pub fault_handler_ex: AtomicUsize,
 }
 
 impl Record {
@@ -174,6 +175,7 @@ fn new_record(
         thread: None,
         name: SpinLock::new([0u8; 16]),
         fault_handler: AtomicUsize::new(0),
+        fault_handler_ex: AtomicUsize::new(0),
     }))
 }
 
@@ -221,10 +223,7 @@ pub fn reap_dead(wait_parked: bool) {
                 continue;
             }
             if let Some(t) = &rec.thread {
-                let parked = || {
-                    sys::inspect_thread(t.cap())
-                        .is_ok_and(|info| info.state == sys::THREAD_RECEIVING)
-                };
+                let parked = || sys::inspect_thread(t.cap()).is_ok_and(|info| info.state == sys::THREAD_RECEIVING);
                 if !parked() {
                     if !wait_parked {
                         i += 1;
@@ -289,15 +288,9 @@ pub fn spawn(
         return Err(EINVAL);
     }
     let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
-    let Some(rec) = new_record(
-        tid,
-        Some(enter),
-        entry as usize,
-        user_arg as usize,
-        tcb as usize,
-        stack_alloc_base as usize,
-        stack_alloc_len,
-    ) else {
+    let Some(rec) =
+        new_record(tid, Some(enter), entry as usize, user_arg as usize, tcb as usize, stack_alloc_base as usize, stack_alloc_len)
+    else {
         if !stack_alloc_base.is_null() && stack_alloc_len != 0 {
             let _ = crate::mem::vm_unmap(stack_alloc_base as *mut u8, stack_alloc_len);
         }

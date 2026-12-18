@@ -80,6 +80,11 @@ int32_t __silica_sys_fault_handle(
 	uintptr_t (*handler)(const struct silica_fault *),
 	int32_t (*spawn)(void *(*entry)(void *), void *arg)
 );
+struct silica_fault_action;
+int32_t __silica_sys_fault_handle_ex(
+	int (*handler)(const struct silica_fault *, struct silica_fault_action *),
+	int32_t (*spawn)(void *(*entry)(void *), void *arg)
+);
 int32_t __silica_sys_thread_setname(int32_t tid, const char *name);
 int32_t __silica_sys_thread_getname(int32_t tid, char *buf, size_t len);
 
