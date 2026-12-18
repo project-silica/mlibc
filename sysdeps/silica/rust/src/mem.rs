@@ -18,11 +18,11 @@
 //! - **Zero lock recursion:** `anon_alloc`/`anon_free` (used by `mlibc`'s internal
 //!   allocator) stay on `silica_rt::HEAP`, completely decoupled from `VMA_STATE`.
 
-use libc::*;
 use crate::sync::Lock;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::alloc::Layout;
+use libc::*;
 use silica_rt::mem::Object;
 use silica_rt::slots;
 use silica_rt::sys::{self, ObjectType, Rights};
@@ -30,9 +30,6 @@ use silica_rt::sys::{self, ObjectType, Rights};
 const PAGE_BITS: u8 = 12;
 const PAGE_SIZE: usize = 1 << PAGE_BITS;
 const LARGE_BITS: u8 = sys::LARGE_BITS; // 21 (2 MiB)
-
-
-
 
 /// Dedicated 48 TiB VA arena for `mmap` (disjoint from `silica_rt::mem` 64..512 GiB,
 /// `PEER` 512 GiB..1 TiB, PIE `0x5500..0x5600`, and `rtld` `0x7E00..0x7EE0`).
@@ -60,7 +57,7 @@ impl FrameChunk {
 
     fn map_with(&mut self, va: usize, rights: Rights) -> Result<(), i32> {
         self.unmap_if_mapped();
-        sys::map(slots::ASPACE, self.obj.cap(), va, rights).map_err(|e| match e {
+        silica_rt::mem::map_growing(self.obj.cap(), va, rights).map_err(|e| match e {
             sys::Error::NoMemory => ENOMEM,
             sys::Error::NoRights => EACCES,
             _ => EINVAL,
@@ -84,20 +81,14 @@ struct Vma {
 struct VaSpace {
     initialized: bool,
     aslr_base: usize,
-    free: BTreeMap<usize, usize>, // start -> len
-    vmas: BTreeMap<usize, Vma>,   // start -> Vma
+    free: BTreeMap<usize, usize>,        // start -> len
+    vmas: BTreeMap<usize, Vma>,          // start -> Vma
     chunks: BTreeMap<usize, FrameChunk>, // chunk_va -> FrameChunk
 }
 
 impl VaSpace {
     const fn new() -> Self {
-        Self {
-            initialized: false,
-            aslr_base: VA_BASE,
-            free: BTreeMap::new(),
-            vmas: BTreeMap::new(),
-            chunks: BTreeMap::new(),
-        }
+        Self { initialized: false, aslr_base: VA_BASE, free: BTreeMap::new(), vmas: BTreeMap::new(), chunks: BTreeMap::new() }
     }
 
     fn ensure_init(&mut self) {
@@ -149,15 +140,16 @@ impl VaSpace {
                 }
                 let base = f_start.max(min_addr);
                 let aligned = base.checked_add(align - 1)? & !(align - 1);
-                let Some(end) = aligned.checked_add(len) else { continue };
+                let Some(end) = aligned.checked_add(len) else {
+                    continue;
+                };
                 if end <= f_end {
                     return Some((f_start, f_len, aligned, end));
                 }
             }
             None
         };
-        let (f_start, f_len, aligned, end) =
-            find_from(self.aslr_base).or_else(|| find_from(VA_BASE))?;
+        let (f_start, f_len, aligned, end) = find_from(self.aslr_base).or_else(|| find_from(VA_BASE))?;
         self.carve_free(f_start, f_len, aligned, end);
         Some(aligned)
     }
@@ -180,13 +172,8 @@ impl VaSpace {
         }
         let s = start.max(VA_BASE);
         let e = end.min(VA_END);
-        let overlapping: Vec<(usize, usize)> = self
-            .free
-            .range(..e)
-            .rev()
-            .take_while(|&(&fs, &fl)| fs + fl > s)
-            .map(|(&fs, &fl)| (fs, fl))
-            .collect();
+        let overlapping: Vec<(usize, usize)> =
+            self.free.range(..e).rev().take_while(|&(&fs, &fl)| fs + fl > s).map(|(&fs, &fl)| (fs, fl)).collect();
         for (fs, fl) in overlapping {
             self.free.remove(&fs);
             let fe = fs + fl;
@@ -237,12 +224,7 @@ impl VaSpace {
     /// what it holds, mapped as it was or, if even that cannot be had back,
     /// kept unmapped: never refilled.
     fn split_chunk_at(&mut self, va: usize, prot: i32) -> Result<(), i32> {
-        let Some((&c_start, c_len)) = self
-            .chunks
-            .range(..va)
-            .next_back()
-            .map(|(k, v)| (k, v.size()))
-        else {
+        let Some((&c_start, c_len)) = self.chunks.range(..va).next_back().map(|(k, v)| (k, v.size())) else {
             return Ok(());
         };
         let c_end = c_start + c_len;
@@ -314,12 +296,16 @@ impl VaSpace {
         let chunk = &self.chunks[&c_start];
         let c_len = chunk.size();
         let src = if chunk.mapped {
+            // If any sub-page of this mapped chunk was downgraded to `PROT_NONE`
+            // via atomic `Syscall::Protect`, restore `READ` temporarily while
+            // copying bytes into the split pieces.
+            let _ = unsafe { silica_rt::mem::protect_growing(c_start, c_len, Rights::READ) };
             c_start
         } else {
             let at = scratch + c_len;
             // SAFETY: the chunk is not mapped anywhere; this maps it at
             // scratch addresses only this function uses.
-            sys::map(slots::ASPACE, chunk.obj.cap(), at, Rights::READ).map_err(|e| match e {
+            silica_rt::mem::map_growing(chunk.obj.cap(), at, Rights::READ).map_err(|e| match e {
                 sys::Error::NoMemory => ENOMEM,
                 _ => EINVAL,
             })?;
@@ -377,21 +363,13 @@ impl VaSpace {
         self.split_vma_at(start);
         self.split_vma_at(end);
 
-        let dead_chunks: Vec<usize> = self
-            .chunks
-            .range(start..end)
-            .map(|(&k, _)| k)
-            .collect();
+        let dead_chunks: Vec<usize> = self.chunks.range(start..end).map(|(&k, _)| k).collect();
         for k in dead_chunks {
             if let Some(chunk) = self.chunks.remove(&k) {
                 chunk.destroy();
             }
         }
-        let dead_vmas: Vec<usize> = self
-            .vmas
-            .range(start..end)
-            .map(|(&k, _)| k)
-            .collect();
+        let dead_vmas: Vec<usize> = self.vmas.range(start..end).map(|(&k, _)| k).collect();
         for k in dead_vmas {
             self.vmas.remove(&k);
         }
@@ -498,7 +476,9 @@ fn prot_to_rights(prot: i32) -> Option<Rights> {
 
 pub fn heap_malloc(size: usize) -> *mut u8 {
     let req = size.max(1);
-    let Ok(layout) = Layout::from_size_align(req, 16) else { return core::ptr::null_mut() };
+    let Ok(layout) = Layout::from_size_align(req, 16) else {
+        return core::ptr::null_mut();
+    };
     // SAFETY: `req > 0` and `align == 16`.
     unsafe { alloc::alloc::alloc(layout) }
 }
@@ -509,7 +489,9 @@ pub fn heap_malloc_aligned(size: usize, align: usize) -> *mut u8 {
     }
     let req = size.max(1);
     let eff_align = align.max(16);
-    let Ok(layout) = Layout::from_size_align(req, eff_align) else { return core::ptr::null_mut() };
+    let Ok(layout) = Layout::from_size_align(req, eff_align) else {
+        return core::ptr::null_mut();
+    };
     // SAFETY: `req > 0` and `eff_align` is a valid power of two.
     unsafe { alloc::alloc::alloc(layout) }
 }
@@ -636,11 +618,7 @@ pub fn vm_map(hint: *mut u8, size: usize, prot: i32, flags: i32, fd: i32, offset
 
         // For file-backed mappings, map RW first so we can populate bytes outside VMA lock
         // (or fill inside before applying final W^X rights).
-        let initial_rights = if !is_anon {
-            Some(Rights(Rights::READ.0 | Rights::WRITE.0))
-        } else {
-            prot_to_rights(prot)
-        };
+        let initial_rights = if !is_anon { Some(Rights(Rights::READ.0 | Rights::WRITE.0)) } else { prot_to_rights(prot) };
         if let Some(r) = initial_rights {
             if let Err(e) = vm.map_fresh_frames(s, end, r) {
                 vm.release_va_range(s, end);
@@ -712,32 +690,59 @@ pub fn vm_protect(ptr: *mut u8, size: usize, prot: i32) -> Result<(), i32> {
     }
 
     let mut vm = VM.lock();
-    let p_start = vm.vma_prot_at(start);
-    let p_end = vm.vma_prot_at(end.saturating_sub(1));
-    vm.split_chunk_at(start, p_start)?;
-    vm.split_chunk_at(end, p_end)?;
     vm.split_vma_at(start);
     vm.split_vma_at(end);
 
-    let new_rights = prot_to_rights(prot);
-    if let Some(r) = new_rights {
-        // Remap existing chunks in `[start, end)` with `r` (kernel runs `sync_icache` on EXEC).
-        let keys: Vec<usize> = vm.chunks.range(start..end).map(|(&k, _)| k).collect();
-        for k in keys {
-            if let Some(c) = vm.chunks.get_mut(&k) {
-                c.map_with(k, r)?;
+    let target_rights = prot_to_rights(prot).unwrap_or(Rights::NONE);
+
+    // Collect every existing chunk overlapping `[start, end)` without splitting
+    // or copying any frames: `Syscall::Protect` updates PTEs atomically in place
+    // (and splits 2 MiB leaf PTEs inside the kernel with zero unmapped window).
+    let mut covered: Vec<(usize, usize, bool)> = Vec::new();
+    if let Some((&prev_k, prev_c)) = vm.chunks.range(..start).next_back() {
+        let prev_end = prev_k + prev_c.size();
+        if prev_end > start {
+            covered.push((start, prev_end.min(end), prev_c.mapped));
+        }
+    }
+    for (&k, c) in vm.chunks.range(start..end) {
+        let seg_e = (k + c.size()).min(end);
+        covered.push((k, seg_e, c.mapped));
+    }
+
+    // Apply atomic `Syscall::Protect` to every mapped sub-range and materialize
+    // fresh frames only for unbacked lazy `PROT_NONE` holes becoming accessible.
+    let mut cursor = start;
+    for (seg_s, seg_e, mapped) in covered {
+        if cursor < seg_s && target_rights != Rights::NONE {
+            vm.map_fresh_frames(cursor, seg_s, target_rights)?;
+        }
+        if mapped {
+            // SAFETY: `[seg_s, seg_e)` is backed by mapped user frames in this
+            // process's `VaSpace`; `protect_growing` enforces W^X atomically.
+            unsafe { silica_rt::mem::protect_growing(seg_s, seg_e - seg_s, target_rights) }.map_err(|e| match e {
+                sys::Error::NoMemory => ENOMEM,
+                sys::Error::NoRights => EACCES,
+                _ => EINVAL,
+            })?;
+        } else if target_rights != Rights::NONE {
+            // Legacy unmapped chunk: split boundaries only if partially covered,
+            // then map with `target_rights`.
+            let p_s = vm.vma_prot_at(seg_s);
+            let p_e = vm.vma_prot_at(seg_e.saturating_sub(1));
+            vm.split_chunk_at(seg_s, p_s)?;
+            vm.split_chunk_at(seg_e, p_e)?;
+            let keys: Vec<usize> = vm.chunks.range(seg_s..seg_e).map(|(&k, _)| k).collect();
+            for k in keys {
+                if let Some(c) = vm.chunks.get_mut(&k) {
+                    c.map_with(k, target_rights)?;
+                }
             }
         }
-        // Lazily materialize any `PROT_NONE` holes in `[start, end)` now becoming accessible.
-        vm.map_fresh_frames(start, end, r)?;
-    } else {
-        // `PROT_NONE`: the frames stay, with what is in them, and are not mapped.
-        let keys: Vec<usize> = vm.chunks.range(start..end).map(|(&k, _)| k).collect();
-        for k in keys {
-            if let Some(c) = vm.chunks.get_mut(&k) {
-                c.unmap_if_mapped();
-            }
-        }
+        cursor = seg_e;
+    }
+    if cursor < end && target_rights != Rights::NONE {
+        vm.map_fresh_frames(cursor, end, target_rights)?;
     }
 
     // Update VMA protection records across `[start, end)`.

@@ -30,8 +30,21 @@ pub struct Fault {
     kind: c_int,
 }
 
+/// `struct silica_fault_action`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FaultAction {
+    pub ip: usize,
+    pub sp: usize,
+    pub arg0: usize,
+    pub set_arg0: c_int,
+}
+
 /// `silica_fault_handler`.
 pub type Handler = unsafe extern "C" fn(*const Fault) -> usize;
+
+/// `silica_fault_handler_ex`.
+pub type HandlerEx = unsafe extern "C" fn(*const Fault, *mut FaultAction) -> c_int;
 
 const PAGE: u64 = sys::Fault::Page as u64;
 
@@ -71,21 +84,37 @@ fn answering(spawn: Spawn) -> Result<Cap, i32> {
 
 /// `silica_fault_handle`.
 pub fn handle(handler: Option<Handler>, spawn: Spawn) -> Result<(), i32> {
+    install_handler(handler.map(|h| h as usize), false, spawn)
+}
+
+/// `silica_fault_handle_ex`.
+pub fn handle_ex(handler: Option<HandlerEx>, spawn: Spawn) -> Result<(), i32> {
+    install_handler(handler.map(|h| h as usize), true, spawn)
+}
+
+fn install_handler(handler_addr: Option<usize>, extended: bool, spawn: Spawn) -> Result<(), i32> {
     let me = threads::me();
-    let Some(handler) = handler else {
-        if me.fault_handler.load(Ordering::Relaxed) != 0 {
+    let Some(addr) = handler_addr else {
+        if me.fault_handler.load(Ordering::Relaxed) != 0 || me.fault_handler_ex.load(Ordering::Relaxed) != 0 {
             give_back(me.cap()).map_err(|_| EIO)?;
             me.fault_handler.store(0, Ordering::Relaxed);
+            me.fault_handler_ex.store(0, Ordering::Relaxed);
         }
         return Ok(());
     };
     let ep = answering(spawn)?;
-    // The old handler answers until here, the new one from here.
-    if me.fault_handler.swap(handler as usize, Ordering::AcqRel) != 0 {
+    let had_any = me.fault_handler.load(Ordering::Acquire) != 0 || me.fault_handler_ex.load(Ordering::Acquire) != 0;
+    if extended {
+        me.fault_handler.store(0, Ordering::Release);
+        me.fault_handler_ex.store(addr, Ordering::Release);
+    } else {
+        me.fault_handler_ex.store(0, Ordering::Release);
+        me.fault_handler.store(addr, Ordering::Release);
+    }
+    if had_any {
         return Ok(());
     }
     let configured = silica_rt::ipc::free_slot().ok_or(Error::NoMemory).and_then(|slot| {
-        // The badge says whose fault it is.
         let set = sys::cap_derive(slots::SPACE, slot, ep, Rights::WRITE, me as *const Record as u64)
             .and_then(|()| sys::thread_configure(me.cap(), Cap::KEEP, Cap::KEEP, Cap(slot), Cap::KEEP));
         // SAFETY: the slot was free before; the thread has its own copy now.
@@ -95,6 +124,7 @@ pub fn handle(handler: Option<Handler>, spawn: Spawn) -> Result<(), i32> {
     });
     configured.map_err(|_| {
         me.fault_handler.store(0, Ordering::Relaxed);
+        me.fault_handler_ex.store(0, Ordering::Relaxed);
         ENOMEM
     })
 }
@@ -103,7 +133,9 @@ pub fn handle(handler: Option<Handler>, spawn: Spawn) -> Result<(), i32> {
 /// thread's fault endpoint. Its faults are not the calling thread's: give it
 /// the one the program began with.
 pub fn not_inherited(thread: Cap) -> Result<(), Error> {
-    if !threads::is_ready() || threads::me().fault_handler.load(Ordering::Relaxed) == 0 {
+    if !threads::is_ready()
+        || (threads::me().fault_handler.load(Ordering::Relaxed) == 0 && threads::me().fault_handler_ex.load(Ordering::Relaxed) == 0)
+    {
         return Ok(());
     }
     give_back(thread)
@@ -123,13 +155,20 @@ fn set_first_endpoint(thread: Cap) -> Result<(), Error> {
 extern "C" fn answer_faults(ep: *mut c_void) -> *mut c_void {
     let ep = Cap(ep as u64);
     loop {
-        let Ok(m) = sys::recv(ep, Wait::Forever) else { continue };
+        let Ok(m) = sys::recv(ep, Wait::Forever) else {
+            continue;
+        };
         if m.info.label() == GIVE_BACK {
             let failed = set_first_endpoint(Cap(m.words[0])).is_err();
             let _ = sys::reply(MsgInfo::new(failed as u64, 0), [0; 4]);
         } else {
+            let act = decide_action(&m);
             // SAFETY: where its handler has it go on, or where it was.
-            let gone_on = unsafe { sys::fault_continue(goes_on_at(&m)) };
+            let gone_on = if act.sp != 0 || act.set_arg0 != 0 {
+                unsafe { sys::fault_continue_regs(act.ip as u64, act.sp as u64, act.arg0 as u64) }
+            } else {
+                unsafe { sys::fault_continue(act.ip as u64) }
+            };
             if gone_on.is_err() {
                 // No program may run there, so its handler is broken, and not
                 // asked again: the thread makes its fault where it was.
@@ -141,34 +180,46 @@ extern "C" fn answer_faults(ep: *mut c_void) -> *mut c_void {
     }
 }
 
-/// Where the thread whose fault `m` reports goes on.
-fn goes_on_at(m: &Message) -> u64 {
+/// Decide where (and optionally with what SP/ARG0) the faulted thread goes on.
+fn decide_action(m: &Message) -> FaultAction {
     let kind = m.info.label().wrapping_sub(FAULT_LABEL);
     let [ip, address, _, sp] = m.words;
     // SAFETY: the badge `handle` gave the thread's capability; the thread stands
     // still until it is answered, so it has not ended, and its record is there.
     let rec = unsafe { &*(m.badge as *const Record) };
     if kind == PAGE && (PEER_BASE..PEER_END).contains(&address) {
-        // Lent memory that was taken back, for which whoever started the
-        // program has a page of zeros. This thread asks for it by the same
-        // fault, and then it is there for both.
         // SAFETY: no reference is made to it, and nothing is read that matters.
         unsafe { (address as *const u8).read_volatile() };
-        return ip;
+        return FaultAction { ip: ip as usize, ..FaultAction::default() };
     }
     if let Ok(t) = sys::inspect_thread(rec.cap()) {
         let fault = Fault { ip: ip as usize, sp: sp as usize, fp: t.fp as usize, address: address as usize, kind: kind as c_int };
-        // SAFETY: `handle` stored a `Handler`.
-        let handler = unsafe { core::mem::transmute::<usize, Handler>(rec.fault_handler.load(Ordering::Acquire)) };
-        // SAFETY: the handler's contract (`<silica/fault.h>`).
-        match unsafe { handler(&fault) } {
-            0 => {}
-            at => return at as u64,
+        let ex_ptr = rec.fault_handler_ex.load(Ordering::Acquire);
+        if ex_ptr != 0 {
+            let mut action = FaultAction::default();
+            // SAFETY: `install_handler` stored a `HandlerEx`.
+            let handler = unsafe { core::mem::transmute::<usize, HandlerEx>(ex_ptr) };
+            // SAFETY: the handler's contract (`<silica/fault.h>`).
+            if unsafe { handler(&fault, &mut action) } != 0 && action.ip != 0 {
+                return action;
+            }
+        } else {
+            let fn_ptr = rec.fault_handler.load(Ordering::Acquire);
+            if fn_ptr != 0 {
+                // SAFETY: `install_handler` stored a `Handler`.
+                let handler = unsafe { core::mem::transmute::<usize, Handler>(fn_ptr) };
+                // SAFETY: the handler's contract (`<silica/fault.h>`).
+                let at = unsafe { handler(&fault) };
+                if at != 0 {
+                    return FaultAction { ip: at, ..FaultAction::default() };
+                }
+            }
         }
     }
     // Not one it expects: the thread makes the same fault again, to whoever
     // started the program.
     let _ = set_first_endpoint(rec.cap());
     rec.fault_handler.store(0, Ordering::Release);
-    ip
+    rec.fault_handler_ex.store(0, Ordering::Release);
+    FaultAction { ip: ip as usize, ..FaultAction::default() }
 }
