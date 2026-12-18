@@ -286,6 +286,16 @@ elif host_machine.system() == 'ironclad'
 	libc_include_dirs += include_directories('sysdeps/ironclad/include')
 	internal_conf.set10('MLIBC_MMAP_ALLOCATE_DSO', true)
 	subdir('sysdeps/ironclad')
+elif host_machine.system() == 'silica'
+	disable_linux_option = true
+	disable_glibc_option = true
+	disable_bsd_option = true
+	rtld_include_dirs += include_directories('sysdeps/silica/include')
+	libc_include_dirs += include_directories('sysdeps/silica/include')
+	internal_conf.set10('MLIBC_MMAP_ALLOCATE_DSO', true)
+	internal_conf.set10('MLIBC_MAP_DSO_SEGMENTS', false)
+	internal_conf.set10('MLIBC_MAP_FILE_WINDOWS', false)
+	subdir('sysdeps/silica')
 elif host_machine.system() == 'keyronex'
 	rtld_include_dirs += include_directories('sysdeps/keyronex/include')
 	libc_include_dirs += include_directories('sysdeps/keyronex/include')

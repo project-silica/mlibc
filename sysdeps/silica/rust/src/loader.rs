@@ -13,7 +13,14 @@ use silica_rt::slots;
 use silica_rt::sys::{self, Cap, ObjectType};
 
 fn loader_cap() -> Result<Cap, i32> {
-    let cap = Cap(slots::FIRST_GRANT + SLOT_LOADER);
+    let slot_offset = if let Some(g) = silica_rt::option("loader").and_then(|v| v.parse::<u64>().ok()) {
+        g
+    } else if silica_rt::option("app_id").is_some() {
+        SLOT_LOADER
+    } else {
+        return Err(ENOENT);
+    };
+    let cap = Cap(slots::FIRST_GRANT + slot_offset);
     let ok = sys::inspect_slot(slots::SPACE, cap.0)
         .ok()
         .flatten()
@@ -37,5 +44,5 @@ pub fn open(soname: &str) -> Result<i32, i32> {
         CallError::Transport(_) => EIO,
         _ => EIO,
     })?;
-    fs::add(Obj::LoaderFrame { frame: reply.frame, len: reply.len, pos: 0 }, true)
+    fs::add(Obj::LoaderFrame { frame: reply.frame, mapped: None, len: reply.len, pos: 0 }, true)
 }

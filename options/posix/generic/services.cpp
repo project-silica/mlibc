@@ -32,6 +32,12 @@ static int parse_rest(service_buf &buf, char *end, int proto) {
 }
 
 static int lookup_serv_file_port(service_result &buf, int proto, int port) {
+#if defined(__silica__)
+	(void)buf;
+	(void)proto;
+	(void)port;
+	return -EAI_SERVICE;
+#else
 	auto file = fopen(_PATH_SERVICES, "r");
 	if (!file) {
 		switch (errno) {
@@ -92,10 +98,17 @@ static int lookup_serv_file_port(service_result &buf, int proto, int port) {
 
 	fclose(file);
 	return buf.size();
+#endif
 }
 
 static int lookup_serv_file_name(service_result &buf, const char *name,
 		int proto) {
+#if defined(__silica__)
+	(void)buf;
+	(void)name;
+	(void)proto;
+	return -EAI_SERVICE;
+#else
 	auto file = fopen(_PATH_SERVICES, "r");
 	if (!file) {
 		switch (errno) {
@@ -151,6 +164,7 @@ static int lookup_serv_file_name(service_result &buf, const char *name,
 
 	fclose(file);
 	return buf.size();
+#endif
 }
 
 

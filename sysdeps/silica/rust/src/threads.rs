@@ -55,6 +55,7 @@ unsafe impl Send for OwnedRec {}
 const FUTEX_BUCKETS: usize = 64;
 
 static NEXT_TID: AtomicI32 = AtomicI32::new(2);
+static LIVE_THREADS: AtomicUsize = AtomicUsize::new(1);
 static WAITERS: [SpinLock<Vec<(usize, Ptr)>>; FUTEX_BUCKETS] = [const { SpinLock::new(Vec::new()) }; FUTEX_BUCKETS];
 static DEAD: Lock<Vec<OwnedRec>> = Lock::new(Vec::new());
 /// Control blocks of threads that are gone and not joined yet.
@@ -186,16 +187,17 @@ pub fn start_main() {
     }
 }
 
-/// Install an mlibc `Tcb` as the current thread's thread pointer,
+/// Install a thread pointer for the calling thread's mlibc `Tcb`,
 /// preserving `libsys`'s `IPC_BUFFER` and `RUNTIME` words.
-pub fn tcb_set(tcb: *mut c_void) -> i32 {
-    if tcb.is_null() {
+pub fn tcb_set(tp_ptr: *mut c_void) -> i32 {
+    if tp_ptr.is_null() {
         return EINVAL;
     }
     let ipc = block::word(block::IPC_BUFFER);
     let rt = block::word(block::RUNTIME);
-    let tp = tcb as usize;
-    // SAFETY: `tcb` points to a valid `mlibc::Tcb` reserving the Silica runtime words.
+    let tp = tp_ptr as usize;
+    // SAFETY: `tp` points to the architecture thread pointer inside `mlibc::Tcb`
+    // reserving Silica's `IPC_BUFFER` and `RUNTIME` words.
     unsafe {
         block::init(tp, [ipc, rt]);
         block::set(tp);
@@ -203,9 +205,10 @@ pub fn tcb_set(tcb: *mut c_void) -> i32 {
     0
 }
 
-/// Take back the memory of the threads that have ended. Before one is started:
-/// its own comes from there.
-pub fn reap_dead() {
+/// Take back the memory of the threads that have ended. When `wait_parked` is
+/// false (opportunistic reap), threads still executing their last instructions
+/// before parking in `THREAD_RECEIVING` are skipped without spinning.
+pub fn reap_dead(wait_parked: bool) {
     let mut ready = Vec::new();
     {
         let mut dead = DEAD.lock();
@@ -217,11 +220,20 @@ pub fn reap_dead() {
                 i += 1;
                 continue;
             }
-            // It put itself here on its last steps before it parks.
-            while let Some(t) = &rec.thread
-                && sys::inspect_thread(t.cap()).is_ok_and(|info| info.state != sys::THREAD_RECEIVING)
-            {
-                sys::yield_now();
+            if let Some(t) = &rec.thread {
+                let parked = || {
+                    sys::inspect_thread(t.cap())
+                        .is_ok_and(|info| info.state == sys::THREAD_RECEIVING)
+                };
+                if !parked() {
+                    if !wait_parked {
+                        i += 1;
+                        continue;
+                    }
+                    while !parked() {
+                        sys::yield_now();
+                    }
+                }
             }
             ready.push(dead.swap_remove(i));
         }
@@ -265,11 +277,12 @@ pub fn spawn(
     entry: *mut c_void,
     user_arg: *mut c_void,
     tcb: *mut c_void,
+    tp_ptr: *mut c_void,
     stack_top: *mut c_void,
     stack_alloc_base: *mut c_void,
     stack_alloc_len: usize,
 ) -> Result<i32, i32> {
-    if tcb.is_null() || stack_top.is_null() {
+    if tcb.is_null() || tp_ptr.is_null() || stack_top.is_null() {
         if !stack_alloc_base.is_null() && stack_alloc_len != 0 {
             let _ = crate::mem::vm_unmap(stack_alloc_base as *mut u8, stack_alloc_len);
         }
@@ -291,13 +304,14 @@ pub fn spawn(
         return Err(ENOMEM);
     };
     let rec_ptr = Box::into_raw(rec);
-    let tp = tcb as usize;
+    let tp = tp_ptr as usize;
     let top = (stack_top as usize) & !15;
-    // SAFETY: `tcb` reserves the Silica runtime words; `Thread::make` populates `IPC_BUFFER`.
+    // SAFETY: `tp` reserves the Silica runtime words inside `tcb`; `Thread::make` populates `IPC_BUFFER`.
     let made = unsafe {
         block::init(tp, [0, rec_ptr as usize]);
         Thread::make(thread_trampoline, rec_ptr as usize, top, tp)
     };
+    LIVE_THREADS.fetch_add(1, Ordering::AcqRel);
     let started = made.and_then(|thread| {
         // SAFETY: the thread does not run yet, so nothing else uses its record.
         let rec = unsafe { &mut *rec_ptr };
@@ -312,6 +326,7 @@ pub fn spawn(
             Ok(tid)
         }
         Err(_) => {
+            LIVE_THREADS.fetch_sub(1, Ordering::AcqRel);
             // SAFETY: thread never ran; clean up record, notification, and allocated stack.
             let mut rec = unsafe { Box::from_raw(rec_ptr) };
             drop(rec.thread.take());
@@ -330,6 +345,9 @@ pub fn spawn(
 pub fn thread_exit() -> ! {
     let rec = me();
     rec.exited.store(true, Ordering::Release);
+    if LIVE_THREADS.fetch_sub(1, Ordering::AcqRel) == 1 {
+        silica_rt::exit(0);
+    }
     let note = rec.note.cap();
     // The main thread's record, stack and block are the program's own.
     if rec.thread.is_some() {

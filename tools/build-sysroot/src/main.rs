@@ -125,12 +125,13 @@ fn write_configs(gen_static: &Path, gen_dynamic: &Path, sysroot_inc: &Path) {
     fs::create_dir_all(sysroot_inc).unwrap();
 
     // Zero ambient library paths: Silica resolves shared objects strictly via silica.pkg.Loader.
+    // MLIBC_MMAP_ALLOCATE_DSO=1 enables randomized DSO base addresses via VmMap(PROT_NONE).
     let internal_static = r#"#pragma once
 #define MLIBC_SYSTEM_NAME "silica"
 #define MLIBC_DEFAULT_LIBRARY_PATHS ""
 #define MLIBC_NUM_DEFAULT_LIBRARY_PATHS 0
 #define MLIBC_MAP_DSO_SEGMENTS 0
-#define MLIBC_MMAP_ALLOCATE_DSO 0
+#define MLIBC_MMAP_ALLOCATE_DSO 1
 #define MLIBC_MAP_FILE_WINDOWS 0
 #define MLIBC_STATIC_BUILD 1
 #define MLIBC_DEBUG_ALLOCATOR 0
@@ -141,7 +142,7 @@ fn write_configs(gen_static: &Path, gen_dynamic: &Path, sysroot_inc: &Path) {
 #define MLIBC_DEFAULT_LIBRARY_PATHS ""
 #define MLIBC_NUM_DEFAULT_LIBRARY_PATHS 0
 #define MLIBC_MAP_DSO_SEGMENTS 0
-#define MLIBC_MMAP_ALLOCATE_DSO 0
+#define MLIBC_MMAP_ALLOCATE_DSO 1
 #define MLIBC_MAP_FILE_WINDOWS 0
 #define MLIBC_DEBUG_ALLOCATOR 0
 #define MLIBC_IFUNCS_SUPPORTED 0
@@ -178,14 +179,16 @@ fn write_configs(gen_static: &Path, gen_dynamic: &Path, sysroot_inc: &Path) {
 /// I/O, saved machine contexts, device control, sockets in the file system, a
 /// system log beside standard error and raw network frames. Neither header nor function is there to call, so a
 /// program finds out when it is configured and not when it runs.
-const ABSENT_HEADERS: [&str; 20] = [
+const ABSENT_HEADERS: [&str; 22] = [
     "aio.h",
     "devctl.h",
+    "grp.h",
     "mqueue.h",
     "net/if_arp.h",
     "netinet/icmp6.h",
     "netinet/if_ether.h",
     "netinet/ip_icmp.h",
+    "pwd.h",
     "sys/auxv.h",
     "sys/ipc.h",
     "sys/msg.h",
@@ -200,10 +203,12 @@ const ABSENT_HEADERS: [&str; 20] = [
     "ucontext.h",
     "utmpx.h",
 ];
-const ABSENT_SOURCES: [&str; 11] = [
+const ABSENT_SOURCES: [&str; 13] = [
     "aio.cpp",
+    "grp.cpp",
     "mqueue.cpp",
     "posix_devctl.cpp",
+    "pwd.cpp",
     "sys-ipc.cpp",
     "sys-msg.cpp",
     "sys-sem.cpp",
@@ -260,6 +265,8 @@ fn install_headers(mlibc_root: &Path, sysroot_inc: &Path) {
     // Of what is Silica's alone, what programs use (the rest is between the
     // C library's halves).
     install(mlibc_root.join("sysdeps/silica/include/silica/fault.h"), Path::new("silica/fault.h"));
+    install(mlibc_root.join("sysdeps/silica/include/silica/flock.h"), Path::new("silica/flock.h"));
+    install(mlibc_root.join("sysdeps/silica/include/silica/futex.h"), Path::new("silica/futex.h"));
     install(mlibc_root.join("options/internal/include/stdint.h"), Path::new("stdint.h"));
     let bits = mlibc_root.join("options/internal/include/bits");
     for_each_header(&bits, &mut |p| install(p.to_path_buf(), &Path::new("bits").join(p.strip_prefix(&bits).unwrap())));
@@ -288,7 +295,7 @@ fn check_declared(arch: Arch, llvm_bin: &Path, sysroot_inc: &Path, libs: &[&Path
             headers.insert(rel.to_path_buf());
         }
     });
-    let mut c = String::from("#define _GNU_SOURCE 1\n");
+    let mut c = String::new();
     for h in &headers {
         c.push_str(&format!("#include <{}>\n", h.display()));
     }
@@ -381,7 +388,7 @@ fn c_name(name: &str) -> String {
 /// each with the header's.
 fn check_rust_abi(arch: Arch, file: &Path, llvm_bin: &Path, sysroot_inc: &Path, abi_inc: &Path, build_dir: &Path) {
     let text = fs::read_to_string(file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
-    let mut c = String::from("#define _GNU_SOURCE 1\n");
+    let mut c = String::new();
     for header in [
         "dirent.h", "dlfcn.h", "elf.h", "errno.h", "fcntl.h", "limits.h", "netinet/in.h", "netinet/tcp.h", "poll.h", "pthread.h",
         "signal.h", "stddef.h", "stdio.h", "stdlib.h", "sys/file.h", "sys/ioctl.h", "sys/mman.h", "sys/socket.h", "sys/stat.h",
@@ -625,7 +632,6 @@ fn collect_sources(arch: Arch, mlibc_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>
         PathBuf::from("sysdeps/silica/generic/entry.cpp"),
         PathBuf::from("sysdeps/silica/generic/sysdeps.cpp"),
         PathBuf::from("sysdeps/silica/generic/thread.cpp"),
-        PathBuf::from(format!("sysdeps/silica/{a}/thread.S")),
     ];
     if arch == Arch::X86_64 {
         libc_cpp_and_s.push(PathBuf::from("options/internal/x86_64/assembly-asserts.cpp"));
@@ -1124,7 +1130,8 @@ fn main() {
         "separate-loadable-segments",
         "-soname",
         "libc.so",
-        "--allow-shlib-undefined",
+        "-z",
+        "defs",
         "-o",
         libc_so.to_str().unwrap(),
     ]);
@@ -1134,6 +1141,13 @@ fn main() {
     libc_so_cmd.arg(&ld_so);
     libc_so_cmd.arg(&builtins);
     run(&mut libc_so_cmd, "ld.lld libc.so");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&libc_a, fs::Permissions::from_mode(0o644));
+        let _ = fs::set_permissions(&ld_so, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&libc_so, fs::Permissions::from_mode(0o755));
+    }
     check_declared(arch, &llvm_bin, &sysroot_inc, &[&libc_so, &ld_so], &build_dir);
 
     // Build CRT objects: crt1.o, Scrt1.o, rcrt1.o, crti.o, crtn.o.

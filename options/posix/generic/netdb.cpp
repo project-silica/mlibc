@@ -24,6 +24,10 @@ int protoFdStayopen = 0;
 struct protoent protoentStorage{};
 
 void openProtoFd(int stayopen) {
+#if defined(__silica__)
+	(void)stayopen;
+	return;
+#else
 	if (protoFd) {
 		if (stayopen)
 			protoFdStayopen = stayopen;
@@ -36,6 +40,7 @@ void openProtoFd(int stayopen) {
 		protoFd = fd;
 		protoFdStayopen = stayopen;
 	}
+#endif
 }
 
 void resetProtoentStorage() {
@@ -361,7 +366,9 @@ int getnameinfo(const struct sockaddr *__restrict addr, socklen_t addr_len,
 			break;
 		}
 		case AF_INET6: {
+#if !defined(__silica__)
 			mlibc::infoLogger() << "getnameinfo(): ipv6 is not fully supported in this function" << frg::endlog;
+#endif
 			if (addr_len < sizeof(struct sockaddr_in6))
 				return EAI_FAMILY;
 			auto sockaddr = reinterpret_cast<const struct sockaddr_in6*>(addr);

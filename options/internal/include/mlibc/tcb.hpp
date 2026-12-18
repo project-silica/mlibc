@@ -169,6 +169,16 @@ struct Tcb {
 
 	CxaThreadExitHandler *cxaThreadExitHandlers;
 
+#if defined(__silica__) && defined(__aarch64__)
+	// On AArch64 (ELF TLS Variant I), TPIDR_EL0 points 16 bytes before the end
+	// of Tcb (tp = tcb + sizeof(Tcb) - 0x10). libsys::block stores IPC_BUFFER
+	// at tp - 16 and RUNTIME at tp - 8, and zeroes the 16 reserved bytes at
+	// tp + 0 .. tp + 16.
+	uintptr_t silicaIpcBuffer;
+	uintptr_t silicaRuntime;
+	uintptr_t silicaTpReserved[2];
+#endif
+
 	inline void invokeThreadFunc(void *entry, void *user_arg) {
 		if(returnValueType == TcbThreadReturnValue::Pointer) {
 			auto func = reinterpret_cast<void *(*)(void *)>(entry);
@@ -205,10 +215,19 @@ static_assert(offsetof(Tcb, stackCanary) == 0x14);
 static_assert(offsetof(Tcb, cancelBits) == 0x18);
 #elif defined(__aarch64__)
 // The thread pointer on AArch64 points to 16 bytes before the end of the TCB.
-// options/linker/aarch64/runtime.S uses the offset of dtvPointers.
+// options/rtld/aarch64/runtime.S uses the offset of dtvPointers.
+#if defined(__silica__)
+static_assert(sizeof(Tcb) % 16 == 0);
+static_assert(offsetof(Tcb, silicaIpcBuffer) == sizeof(Tcb) - 32);
+static_assert(offsetof(Tcb, silicaRuntime) == sizeof(Tcb) - 24);
+static_assert(offsetof(Tcb, silicaTpReserved) == sizeof(Tcb) - 16);
+static_assert(sizeof(Tcb) - offsetof(Tcb, dtvPointers) - TP_TCB_OFFSET == 144);
+static_assert(sizeof(Tcb) - offsetof(Tcb, cancelBits) - TP_TCB_OFFSET == 120);
+#else
 static_assert(sizeof(Tcb) - offsetof(Tcb, dtvPointers) - TP_TCB_OFFSET == 112);
 // sysdeps/linux/aarch64/cp_syscall.S uses the offset of cancelBits.
 static_assert(sizeof(Tcb) - offsetof(Tcb, cancelBits) - TP_TCB_OFFSET == 88);
+#endif
 #elif defined(__riscv) && __riscv_xlen == 64
 // The thread pointer on RISC-V points to *after* the TCB, and since
 // we need to access specific fields that means that the value in

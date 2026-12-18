@@ -108,12 +108,18 @@ int Sysdeps<PrepareStack>::operator()(
 
 int Sysdeps<Clone>::operator()(void *tcb, pid_t *pid_out, void *stack) {
 	auto *start_args = reinterpret_cast<SilicaThreadStartArgs *>(stack);
+#if defined(__aarch64__)
+	void *tp = reinterpret_cast<char *>(tcb) + sizeof(Tcb) - TP_TCB_OFFSET;
+#else
+	void *tp = tcb;
+#endif
 	int32_t tid = 0;
 	int err = __silica_sys_thread_spawn(
 		__mlibc_enter_thread,
 		start_args->entry,
 		start_args->arg,
 		tcb,
+		tp,
 		start_args->stack_top,
 		start_args->alloc_base,
 		start_args->alloc_len,

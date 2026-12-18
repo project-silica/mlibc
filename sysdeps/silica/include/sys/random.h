@@ -12,11 +12,7 @@ extern "C" {
 #define GRND_RANDOM   2
 
 int getentropy(void *__buffer, size_t __length);
-
-static inline ssize_t getrandom(void *__buffer, size_t __length, unsigned int __flags) {
-	(void)__flags;
-	return getentropy(__buffer, __length) == 0 ? (ssize_t)__length : -1;
-}
+ssize_t getrandom(void *__buffer, size_t __length, unsigned int __flags);
 
 #ifdef __cplusplus
 }

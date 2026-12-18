@@ -73,14 +73,15 @@ DebugInterface globalDebugInterface;
 
 // Use a PC-relative instruction sequence to find our runtime load address.
 uintptr_t getLdsoBase() {
-#if defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || defined(__m68k__) || defined(__loongarch64)
+#if defined(__aarch64__) || defined(__riscv)
+	// LLD does not populate _GLOBAL_OFFSET_TABLE_[0] with link-time _DYNAMIC on AArch64;
+	// use PC-relative &__ehdr_start directly.
+	return reinterpret_cast<uintptr_t>(&__ehdr_start);
+#elif defined(__x86_64__) || defined(__i386__) || defined(__m68k__) || defined(__loongarch64)
 	// On x86_64, the first GOT entry holds the link-time address of _DYNAMIC.
-	// TODO: This isn't guaranteed on AArch64, so this might fail with some linkers.
 	auto linktime_dynamic = reinterpret_cast<uintptr_t>(_GLOBAL_OFFSET_TABLE_[0]);
 	auto runtime_dynamic = reinterpret_cast<uintptr_t>(_DYNAMIC);
 	return runtime_dynamic - linktime_dynamic;
-#elif defined(__riscv)
-	return reinterpret_cast<uintptr_t>(&__ehdr_start);
 #else
 	#error Unknown architecture!
 #endif
@@ -499,9 +500,13 @@ extern "C" void *interpreterMain(uintptr_t *entry_stack) {
 		auto value = const_cast<char *>(view.data() + s + 1);
 
 		if(name == "LD_LIBRARY_PATH" && *value) {
+#if !defined(__silica__)
 			env_ld_library_path = value;
+#endif
 		}else if(name == "LD_PRELOAD" && *value) {
+#if !defined(__silica__)
 			env_ld_preload = value;
+#endif
 		}else if (*value && *value != '\0'){
 			match_config(name);
 		}

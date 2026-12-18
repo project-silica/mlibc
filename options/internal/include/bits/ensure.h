@@ -25,6 +25,14 @@ void __ensure_warn(const char *assertion, const char *file, unsigned int line,
 #define MLIBC_MISSING_SYSDEP() __ensure_warn("Library function fails due to missing sysdep", \
 		__FILE__, __LINE__, __func__)
 
+#ifdef __silica__
+#define MLIBC_CHECK_OR_ENOSYS(sysdep, ret) ({ \
+			if (!(sysdep)) { \
+				errno = ENOSYS; \
+				return (ret); \
+			} \
+		})
+#else
 #define MLIBC_CHECK_OR_ENOSYS(sysdep, ret) ({ \
 			if (!(sysdep)) { \
 				__ensure_warn("Library function fails due to missing sysdep", \
@@ -33,6 +41,7 @@ void __ensure_warn(const char *assertion, const char *file, unsigned int line,
 				return (ret); \
 			} \
 		})
+#endif
 
 #ifdef __cplusplus
 }

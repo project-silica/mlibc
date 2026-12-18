@@ -10,7 +10,9 @@
 #include <errno.h>
 #include <stddef.h>
 #include <unistd.h>
+#ifndef __silica__
 #include <pwd.h>
+#endif
 
 struct match
 {
@@ -203,6 +205,9 @@ static int expand_tilde(char **pat, char *buf, size_t *pos)
 
 	char *home = *p ? NULL : getenv("HOME");
 	if (!home) {
+#ifdef __silica__
+		return GLOB_NOMATCH;
+#else
 		struct passwd pw, *res;
 		switch (*p ? getpwnam_r(p, &pw, buf, PATH_MAX, &res)
 			   : getpwuid_r(getuid(), &pw, buf, PATH_MAX, &res)) {
@@ -214,6 +219,7 @@ static int expand_tilde(char **pat, char *buf, size_t *pos)
 				return GLOB_NOMATCH;
 		}
 		home = pw.pw_dir;
+#endif
 	}
 	while (i < PATH_MAX - 2 && *home)
 		buf[i++] = *home++;

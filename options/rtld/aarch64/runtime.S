@@ -17,7 +17,11 @@ __mlibcTlsdescDynamic:
 	ldp x0, x2, [x1] // tlsIndex, addend
 
 	mrs x1, tpidr_el0 // tp
+#ifdef __silica__
+	sub x1, x1, #144 // address of tp->dtvPointers
+#else
 	sub x1, x1, #112 // address of tp->dtvPointers
+#endif
 	ldar x1, [x1] // load dtvPointers with acquire
 	ldr x0, [x1, x0, lsl 3] // dtvPointers[tlsIndex]
 

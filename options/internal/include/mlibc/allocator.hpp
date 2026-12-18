@@ -11,6 +11,7 @@
 
 struct MemoryAllocator {
 	void *allocate(size_t size);
+	void *allocate_aligned(size_t size, size_t align);
 	void free(void *ptr);
 	void deallocate(void *ptr, size_t size);
 	void *reallocate(void *ptr, size_t size);
@@ -38,6 +39,7 @@ MemoryAllocator &getAllocator();
 
 struct MemoryAllocator {
 	void *allocate(size_t size);
+	void *allocate_aligned(size_t size, size_t align);
 	void free(void *ptr);
 	void deallocate(void *ptr, size_t size);
 	void *reallocate(void *ptr, size_t size);

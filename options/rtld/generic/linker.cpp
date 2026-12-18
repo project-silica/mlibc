@@ -102,7 +102,7 @@ unsigned long getauxval(unsigned long type) {
 	}
 }
 
-#if defined(__riscv)
+#if defined(__riscv) && !defined(__silica__)
 
 #include <sys/hwprobe.h>
 
@@ -114,7 +114,11 @@ int __riscv_hwprobe(struct riscv_hwprobe *pairs, size_t pair_count, size_t cpuse
 
 elf_addr handleIfunc(elf_addr addr) {
 	#if defined(__aarch64__)
-		auto hwcap = getauxval(AT_HWCAP);
+		#if defined(AT_HWCAP)
+			auto hwcap = getauxval(AT_HWCAP);
+		#else
+			unsigned long hwcap = 0;
+		#endif
 
 		ifunc_arg ifunc_arg = {
 			._size = sizeof(ifunc_arg),
@@ -138,9 +142,13 @@ elf_addr handleIfunc(elf_addr addr) {
 
 		return reinterpret_cast<ifunc_handler>(addr)(hwcap | (1ULL << 62), &ifunc_arg);
 	#elif defined(__riscv)
-		auto hwcap = getauxval(AT_HWCAP);
-		return reinterpret_cast<ifunc_handler>(addr)
-			(hwcap, &__riscv_hwprobe, nullptr);
+		#if defined(__silica__)
+			return reinterpret_cast<ifunc_handler>(addr)(0, nullptr, nullptr);
+		#else
+			auto hwcap = getauxval(AT_HWCAP);
+			return reinterpret_cast<ifunc_handler>(addr)
+				(hwcap, &__riscv_hwprobe, nullptr);
+		#endif
 	#elif defined(__loongarch64)
 		ifunc_arg ifunc_arg = {
 			._size = sizeof(ifunc_arg),
@@ -626,10 +634,21 @@ frg::expected<LinkerError, void> ObjectRepository::_fetchFromFile(SharedObject *
 			|| ehdr.e_ident[3] != 'F')
 		return LinkerError::notElf;
 
+#if defined(__silica__)
+	if(ehdr.e_type != ET_DYN
+			|| ehdr.e_machine != ELF_MACHINE
+			|| ehdr.e_ident[EI_CLASS] != ELF_CLASS
+			|| ehdr.e_ident[EI_DATA] != ELFDATA2LSB)
+		return LinkerError::wrongElfType;
+
+	if(ehdr.e_phentsize != sizeof(elf_phdr) || ehdr.e_phnum == 0 || ehdr.e_phnum > 64)
+		return LinkerError::invalidProgramHeader;
+#else
 	if((ehdr.e_type != ET_EXEC && ehdr.e_type != ET_DYN)
 			|| ehdr.e_machine != ELF_MACHINE
 			|| ehdr.e_ident[EI_CLASS] != ELF_CLASS)
 		return LinkerError::wrongElfType;
+#endif
 
 	// read the elf program headers
 	auto phdr_buffer = (char *)getAllocator().allocate(ehdr.e_phnum * ehdr.e_phentsize);
@@ -656,13 +675,42 @@ frg::expected<LinkerError, void> ObjectRepository::_fetchFromFile(SharedObject *
 	for(int i = 0; i < ehdr.e_phnum; i++) {
 		auto phdr = (elf_phdr *)(phdr_buffer + i * ehdr.e_phentsize);
 
+#if defined(__silica__)
+		if(phdr->p_type == PT_GNU_STACK) {
+			if(phdr->p_flags & PF_X) {
+				getAllocator().deallocate(phdr_buffer, ehdr.e_phnum * ehdr.e_phentsize);
+				return LinkerError::invalidProgramHeader;
+			}
+			continue;
+		}
 		if(phdr->p_type != PT_LOAD)
 			continue;
+		if((phdr->p_flags & (PF_W | PF_X)) == (PF_W | PF_X)
+				|| phdr->p_memsz < phdr->p_filesz
+				|| ((phdr->p_vaddr & (mlibc::page_size - 1))
+					!= (phdr->p_offset & (mlibc::page_size - 1)))) {
+			getAllocator().deallocate(phdr_buffer, ehdr.e_phnum * ehdr.e_phentsize);
+			return LinkerError::invalidProgramHeader;
+		}
+		if(phdr->p_vaddr > UINTPTR_MAX - phdr->p_memsz) {
+			getAllocator().deallocate(phdr_buffer, ehdr.e_phnum * ehdr.e_phentsize);
+			return LinkerError::invalidProgramHeader;
+		}
+#else
+		if(phdr->p_type != PT_LOAD)
+			continue;
+#endif
 
 		auto limit = phdr->p_vaddr + phdr->p_memsz;
 		if(limit > highest_address)
 			highest_address = limit;
 	}
+#if defined(__silica__)
+	if(highest_address == 0) {
+		getAllocator().deallocate(phdr_buffer, ehdr.e_phnum * ehdr.e_phentsize);
+		return LinkerError::invalidProgramHeader;
+	}
+#endif
 
 	__ensure(!(object->baseAddress & (hugeSize - 1)));
 
@@ -684,10 +732,22 @@ frg::expected<LinkerError, void> ObjectRepository::_fetchFromFile(SharedObject *
 	}
 
 	object->baseAddress = reinterpret_cast<uintptr_t>(mappedAddr);
+	size_t mappedSize = highest_address;
 #else
 	object->baseAddress = libraryBase;
 	libraryBase += (highest_address + (hugeSize - 1)) & ~(hugeSize - 1);
+	size_t mappedSize = 0;
 #endif
+	auto cleanupFetch = [&]() {
+#if MLIBC_MMAP_ALLOCATE_DSO
+		if(mappedSize)
+			mlibc::sysdep<VmUnmap>(reinterpret_cast<void *>(object->baseAddress), mappedSize);
+#endif
+		getAllocator().deallocate(phdr_buffer, ehdr.e_phnum * ehdr.e_phentsize);
+		object->phdrPointer = nullptr;
+		object->phdrCount = 0;
+	};
+	(void)cleanupFetch;
 
 	if(rtldConfig.debug)
 		mlibc::infoLogger() << "rtld: Loading " << object->name
@@ -754,19 +814,40 @@ frg::expected<LinkerError, void> ObjectRepository::_fetchFromFile(SharedObject *
 			void *map_pointer;
 			if(mlibc::sysdep<VmMap>(reinterpret_cast<void *>(map_address),
 					total_map_size, initial_prot,
-					MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0, &map_pointer))
+					MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0, &map_pointer)) {
+#if defined(__silica__)
+				cleanupFetch();
+				return LinkerError::outOfMemory;
+#else
 				__ensure(!"sys_vm_map failed");
+#endif
+			}
 
+#if defined(__silica__)
+			if(!trySeek(fd, phdr->p_offset)
+					|| !tryReadExactly(fd, reinterpret_cast<char *>(map_address) + misalign,
+						phdr->p_filesz)) {
+				cleanupFetch();
+				return LinkerError::fileTooShort;
+			}
+#else
 			__ensure(trySeek(fd, phdr->p_offset));
 			__ensure(tryReadExactly(fd, reinterpret_cast<char *>(map_address) + misalign,
 					phdr->p_filesz));
+#endif
 		#endif
 			if(initial_prot != prot) {
 				if constexpr (!mlibc::IsImplemented<VmProtect>)
 					__ensure(!"sys_vm_protect not provided");
 
-				if (mlibc::sysdep_or_panic<VmProtect>(reinterpret_cast<void *>(map_address), total_map_size, prot))
+				if (mlibc::sysdep_or_panic<VmProtect>(reinterpret_cast<void *>(map_address), total_map_size, prot)) {
+#if defined(__silica__)
+					cleanupFetch();
+					return LinkerError::invalidProgramHeader;
+#else
 					__ensure(!"sys_vm_protect failed");
+#endif
+				}
 			}
 		}else if(phdr->p_type == PT_TLS) {
 			object->tlsSegmentSize = phdr->p_memsz;
@@ -785,8 +866,13 @@ frg::expected<LinkerError, void> ObjectRepository::_fetchFromFile(SharedObject *
 				|| phdr->p_type == PT_GNU_PROPERTY) {
 			// ignore the phdr
 		}else{
+#if defined(__silica__)
+			cleanupFetch();
+			return LinkerError::invalidProgramHeader;
+#else
 			mlibc::panicLogger() << "Unexpected PHDR type 0x"
 					<< frg::hex_fmt(phdr->p_type) << " in DSO " << object->name << frg::endlog;
+#endif
 		}
 	}
 

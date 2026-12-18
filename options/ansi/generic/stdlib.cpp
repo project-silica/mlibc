@@ -161,7 +161,7 @@ void *calloc(size_t count, size_t size) {
 
 void abort(void) {
 #if defined(__silica__)
-	mlibc::sysdep<Exit>(128 + 6);
+	mlibc::sysdep<Exit>(128 + SIGABRT);
 	__builtin_unreachable();
 #else
 	sigset_t set;
@@ -592,11 +592,13 @@ int posix_memalign(void **out, size_t align, size_t size) {
 		return EINVAL;
 	if(align & (align - 1)) // Make sure that align is a power of two.
 		return EINVAL;
+#if defined(__silica__)
+	auto p = getAllocator().allocate_aligned(size, align);
+#else
 	auto p = getAllocator().allocate(frg::max(align, size));
+#endif
 	if(!p)
 		return ENOMEM;
-	// Hope that the alignment was respected. This works on the current allocator.
-	// TODO: Make the allocator alignment-aware.
 	__ensure(!(reinterpret_cast<uintptr_t>(p) & (align - 1)));
 	*out = p;
 	return 0;
