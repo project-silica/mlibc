@@ -219,6 +219,13 @@ impl VaSpace {
     }
 
     /// Split any `FrameChunk` straddling `va` so no chunk crosses `va`.
+    ///
+    /// The pieces are new frames that are given the old frame's contents
+    /// through a scratch range of addresses; the old frame goes only once
+    /// every piece is where it was. Running out of memory (for a frame, or
+    /// for a page table) on the way leaves the old chunk where it was, with
+    /// what it holds, mapped as it was or, if even that cannot be had back,
+    /// kept unmapped: never refilled.
     fn split_chunk_at(&mut self, va: usize, prot: i32) -> Result<(), i32> {
         let Some((&c_start, c_len)) = self
             .chunks
@@ -232,47 +239,102 @@ impl VaSpace {
         if va <= c_start || va >= c_end {
             return Ok(());
         }
-        let old = self.chunks.remove(&c_start).unwrap();
-        let was_mapped = old.mapped;
-        // Read existing contents into a temporary heap buffer if readable/present,
-        // or map temporarily READ if it was unmapped (PROT_NONE with retained chunk).
-        let mut saved = alloc::vec![0u8; c_len];
-        if was_mapped {
-            // SAFETY: `c_start..c_end` is currently mapped readable (Silica always includes READ).
-            let src = unsafe { core::slice::from_raw_parts(c_start as *const u8, c_len) };
-            saved.copy_from_slice(src);
-        }
-        old.destroy();
 
-        // Re-populate `[c_start, va)` and `[va, c_end)` with naturally-aligned chunks.
-        let rights = prot_to_rights(prot);
-        let mut off = 0usize;
+        // The pieces: naturally aligned frames covering `[c_start, va)` and `[va, c_end)`.
+        let mut pieces: Vec<(usize, FrameChunk)> = Vec::new();
         for (seg_start, seg_end) in [(c_start, va), (va, c_end)] {
             let mut cur = seg_start;
             while cur < seg_end {
                 let bits = best_chunk_bits(cur, seg_end - cur);
-                let sz = 1usize << bits;
-                let obj = Object::new(ObjectType::Frame, bits).map_err(|_| ENOMEM)?;
-                let mut chunk = FrameChunk { obj, bits, mapped: false };
-                // Map RW first to restore saved bytes, then set final rights.
-                chunk.map_with(cur, Rights(Rights::READ.0 | Rights::WRITE.0))?;
-                // SAFETY: `cur..cur+sz` is mapped RW.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(saved.as_ptr().add(off), cur as *mut u8, sz);
-                }
-                if let Some(r) = rights {
-                    if r != Rights(Rights::READ.0 | Rights::WRITE.0) {
-                        chunk.map_with(cur, r)?;
-                    }
-                } else {
-                    chunk.unmap_if_mapped();
-                }
-                self.chunks.insert(cur, chunk);
-                cur += sz;
-                off += sz;
+                let Ok(obj) = Object::new(ObjectType::Frame, bits) else {
+                    destroy_pieces(pieces);
+                    return Err(ENOMEM);
+                };
+                pieces.push((cur, FrameChunk { obj, bits, mapped: false }));
+                cur += 1usize << bits;
             }
         }
+
+        // Scratch addresses aligned as the old frame is: the pieces at the
+        // same offsets in the first half, the old frame in the second when it
+        // is not mapped where it is.
+        let Some(scratch) = self.alloc_va(2 * c_len, c_len, 0) else {
+            destroy_pieces(pieces);
+            return Err(ENOMEM);
+        };
+        let copied = self.copy_into_pieces(c_start, scratch, &mut pieces);
+        self.release_va_range(scratch, scratch + 2 * c_len);
+        if let Err(e) = copied {
+            destroy_pieces(pieces);
+            return Err(e);
+        }
+
+        // The old frame makes way for the pieces.
+        let rights = prot_to_rights(prot);
+        let mut old = self.chunks.remove(&c_start).unwrap();
+        let was_mapped = old.mapped;
+        old.unmap_if_mapped();
+        if let Some(r) = rights {
+            for i in 0..pieces.len() {
+                let (at, ref mut piece) = pieces[i];
+                if let Err(e) = piece.map_with(at, r) {
+                    destroy_pieces(pieces);
+                    if was_mapped {
+                        // The page tables the pieces had are free again.
+                        let _ = old.map_with(c_start, r);
+                    }
+                    self.chunks.insert(c_start, old);
+                    return Err(e);
+                }
+            }
+        }
+        for (at, piece) in pieces {
+            self.chunks.insert(at, piece);
+        }
+        old.destroy();
         Ok(())
+    }
+
+    /// Copy what the chunk at `c_start` holds into `pieces` (its split, not
+    /// mapped), mapping them at the same offsets from `scratch` and, if the
+    /// chunk is not mapped, the chunk itself at `scratch` plus its size.
+    /// Leaves everything unmapped again but the chunk, as it was.
+    fn copy_into_pieces(&mut self, c_start: usize, scratch: usize, pieces: &mut [(usize, FrameChunk)]) -> Result<(), i32> {
+        let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+        let chunk = &self.chunks[&c_start];
+        let c_len = chunk.size();
+        let src = if chunk.mapped {
+            c_start
+        } else {
+            let at = scratch + c_len;
+            // SAFETY: the chunk is not mapped anywhere; this maps it at
+            // scratch addresses only this function uses.
+            sys::map(slots::ASPACE, chunk.obj.cap(), at, Rights::READ).map_err(|e| match e {
+                sys::Error::NoMemory => ENOMEM,
+                _ => EINVAL,
+            })?;
+            at
+        };
+        let mut result = Ok(());
+        for (at, piece) in pieces.iter_mut() {
+            let off = *at - c_start;
+            if let Err(e) = piece.map_with(scratch + off, rw) {
+                result = Err(e);
+                break;
+            }
+            // SAFETY: the chunk is mapped readable at `src` for `c_len`
+            // bytes and the piece writable at `scratch + off` for its size,
+            // which ends within `c_len`; the two ranges do not overlap.
+            unsafe {
+                core::ptr::copy_nonoverlapping((src + off) as *const u8, (scratch + off) as *mut u8, piece.size());
+            }
+            piece.unmap_if_mapped();
+        }
+        if src != c_start {
+            // SAFETY: only this function used the scratch mapping.
+            let _ = unsafe { sys::unmap(self.chunks[&c_start].obj.cap()) };
+        }
+        result
     }
 
     /// Ensure no VMA straddles `va` (splitting cleanly if needed).
@@ -382,6 +444,13 @@ impl VaSpace {
 }
 
 static VM: Lock<VaSpace> = Lock::new(VaSpace::new());
+
+/// Give back the frames of a split that did not happen.
+fn destroy_pieces(pieces: Vec<(usize, FrameChunk)>) {
+    for (_, piece) in pieces {
+        piece.destroy();
+    }
+}
 
 fn best_chunk_bits(va: usize, rem: usize) -> u8 {
     let mut bits = LARGE_BITS;
