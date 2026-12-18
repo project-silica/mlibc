@@ -5,23 +5,25 @@ use silica_pkg::app::{SLOT_BUNDLE, SLOT_CERTS, SLOT_FIRST_DIR, SLOT_FONTS};
 
 pub fn directories(
     list: &str,
+    app_manifest: bool,
     mut endpoint: impl FnMut(u64) -> bool,
 ) -> impl Iterator<Item = (&str, u64)> {
     let mut next = SLOT_FIRST_DIR;
     let mut has_bundle = false;
     let mut has_fonts = false;
     let mut has_certs = false;
+    let auto = if app_manifest {
+        [
+            Some("__auto_bundle__"),
+            Some("__auto_fonts__"),
+            Some("__auto_certs__"),
+        ]
+    } else {
+        [None, None, None]
+    };
     list.split(',')
         .map(Some)
-        .chain(
-            [
-                ("__auto_bundle__", SLOT_BUNDLE),
-                ("__auto_fonts__", SLOT_FONTS),
-                ("__auto_certs__", SLOT_CERTS),
-            ]
-            .into_iter()
-            .map(|(tag, _)| Some(tag)),
-        )
+        .chain(auto)
         .filter_map(move |item| {
             let item = item?;
             match item {

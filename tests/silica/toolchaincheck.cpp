@@ -1,0 +1,714 @@
+// Capability-native C++ orchestrator for `./tools/test.sh --guest toolchain`.
+// Compiled with Silica's own `clang++ -static-pie` and run directly by
+// unmodified Silica `init` against unmodified `fsd`, `netd`, and kernel.
+#if !defined(__silica__) || !defined(__ELF__)
+#error "Silica target identity macros missing"
+#endif
+#if defined(__linux__) || defined(linux) || defined(__linux) || defined(__gnu_linux__) || \
+    defined(__unix__) || defined(unix) || defined(__unix) || defined(_GNU_SOURCE)
+#error "Foreign Linux/Unix macro defined on Silica target"
+#endif
+
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <map>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+// Rights bitmask matching `silica_abi::Rights`.
+constexpr uint32_t R_READ  = 1;
+constexpr uint32_t R_WRITE = 2;
+constexpr uint32_t R_EXEC  = 4;
+constexpr uint32_t R_GRANT = 8;
+constexpr uint32_t R_CALL  = R_READ | R_WRITE | R_GRANT;
+
+// Kernel object types matching `mlibc/sysdeps/silica/rust/src/native.rs`.
+constexpr uint32_t OBJ_ENDPOINT     = 6;
+constexpr uint32_t OBJ_NOTIFICATION = 7;
+
+// Wait modes matching `native.rs`.
+constexpr uint32_t WAIT_FOREVER = 1;
+constexpr uint32_t WAIT_TIMED   = 2;
+
+constexpr uint64_t EXIT_LABEL  = 1;
+constexpr uint64_t FAULT_BADGE = 1ULL << 62;
+constexpr uint64_t SECOND_NS   = 1000000000ULL;
+
+struct NativeGrant {
+	uint64_t cap;
+	uint32_t rights;
+	uint32_t give;
+	uint64_t badge;
+};
+
+struct NativeSpawnEx {
+	const uint8_t *image_ptr;
+	size_t image_len;
+	uint64_t prepared_handle;
+	const uint8_t *interp_ptr;
+	size_t interp_len;
+	uint8_t mem_bits;
+	uint8_t aspace_bits;
+	uint8_t space_bits;
+	uint8_t stack_bits;
+	uint32_t isolated;
+	uint64_t id;
+	uint64_t exit_ep;
+	uint64_t fault_ep;
+	uint64_t sched_cap;
+	const uint64_t *sched_extra_ptr;
+	size_t sched_extra_count;
+	const NativeGrant *grants_ptr;
+	size_t grant_count;
+	const uint64_t *args_ptr;
+	const uint8_t *opts_ptr;
+	size_t opts_len;
+};
+
+using ServeCallback = size_t (*)(
+	void *ctx,
+	uint64_t badge,
+	const uint8_t *req_ptr,
+	size_t req_len,
+	const uint64_t *req_caps,
+	size_t req_cap_count,
+	uint8_t *rep_ptr,
+	size_t rep_cap,
+	uint64_t *rep_caps_out,
+	size_t *rep_cap_count_out
+);
+
+extern "C" {
+uint64_t __silica_sys_native_first_grant(void);
+int32_t __silica_sys_native_cap_inspect(uint64_t slot, uint32_t *ty_out, uint8_t *size_bits_out);
+uint64_t __silica_sys_native_cap_free_slot(void);
+void __silica_sys_native_cap_release_slot(uint64_t slot);
+int32_t __silica_sys_native_cap_derive(uint64_t dst_slot, uint64_t src_slot, uint32_t rights, uint64_t badge);
+int32_t __silica_sys_native_cap_delete(uint64_t slot);
+int32_t __silica_sys_native_cap_revoke(uint64_t slot);
+uint64_t __silica_sys_native_obj_new(uint32_t ty, uint8_t bits, uint64_t *slot_out);
+int32_t __silica_sys_native_obj_destroy(uint64_t handle_id);
+int32_t __silica_sys_native_notify_signal(uint64_t cap);
+int32_t __silica_sys_native_notify_wait(uint64_t cap, uint32_t wait_mode, uint64_t wait_ns, uint64_t *badge_out);
+uint64_t __silica_sys_native_mem_alloc(uint8_t bits, uint64_t *cap_out, size_t *addr_out);
+int32_t __silica_sys_native_mem_free(uint64_t handle_id);
+uint64_t __silica_sys_native_peer_map(uint64_t frame_cap, uint8_t bits, int32_t writable, size_t *addr_out);
+int32_t __silica_sys_native_peer_unmap(uint64_t handle_id);
+int32_t __silica_sys_native_ipc_call(
+	uint64_t endpoint,
+	const uint8_t *req_ptr, size_t req_len,
+	const uint64_t *req_caps, size_t req_cap_count,
+	uint8_t *rep_ptr, size_t rep_cap, size_t *rep_len_out,
+	uint64_t *rep_caps_out, size_t *rep_cap_count_out,
+	uint64_t limit_ns
+);
+int32_t __silica_sys_native_ipc_serve_until(uint64_t endpoint, uint64_t stop_note, void *ctx, ServeCallback cb);
+int32_t __silica_sys_native_raw_recv(
+	uint64_t ep, uint32_t wait_mode, uint64_t wait_ns,
+	uint64_t *badge_out, uint64_t *label_out, uint64_t *words_out
+);
+int32_t __silica_sys_native_proc_spawn_ex(const NativeSpawnEx *spec, uint64_t *child_out);
+int32_t __silica_sys_native_proc_destroy(uint64_t child_handle);
+int32_t __silica_sys_native_proc_answer_peer_fault(
+	uint64_t child_handle, uint64_t label, uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3
+);
+}
+
+// ---- Little-endian wire helpers (spec/IDL.md §3) ----------------------------
+
+void put_u16(std::vector<uint8_t> &b, uint16_t v) {
+	b.push_back(static_cast<uint8_t>(v & 0xff));
+	b.push_back(static_cast<uint8_t>((v >> 8) & 0xff));
+}
+void put_u32(std::vector<uint8_t> &b, uint32_t v) {
+	for (int i = 0; i < 4; i++)
+		b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xff));
+}
+void put_u64(std::vector<uint8_t> &b, uint64_t v) {
+	for (int i = 0; i < 8; i++)
+		b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xff));
+}
+uint32_t get_u32(const uint8_t *p) {
+	uint32_t v = 0;
+	std::memcpy(&v, p, 4);
+	return v;
+}
+uint16_t get_u16(const uint8_t *p) {
+	uint16_t v = 0;
+	std::memcpy(&v, p, 2);
+	return v;
+}
+uint64_t get_u64(const uint8_t *p) {
+	uint64_t v = 0;
+	std::memcpy(&v, p, 8);
+	return v;
+}
+
+std::vector<uint8_t> idl_req(uint32_t ord, const std::vector<uint8_t> &body) {
+	std::vector<uint8_t> msg;
+	msg.reserve(20 + body.size());
+	put_u32(msg, ord);
+	put_u16(msg, 0); // flags: request
+	put_u16(msg, 0); // status
+	put_u32(msg, 1); // version
+	put_u32(msg, static_cast<uint32_t>(4 + body.size()));
+	put_u32(msg, static_cast<uint32_t>(body.size()));
+	msg.insert(msg.end(), body.begin(), body.end());
+	return msg;
+}
+
+bool idl_call(
+	uint64_t ep,
+	uint32_t ord,
+	const std::vector<uint8_t> &body,
+	const std::vector<uint64_t> &req_caps,
+	std::vector<uint64_t> &rep_caps
+) {
+	auto req = idl_req(ord, body);
+	uint8_t rep[512];
+	size_t rep_len = 0;
+	uint64_t out_caps[4] = {};
+	size_t out_n = 0;
+	int32_t rc = __silica_sys_native_ipc_call(
+		ep, req.data(), req.size(),
+		req_caps.empty() ? nullptr : req_caps.data(), req_caps.size(),
+		rep, sizeof(rep), &rep_len,
+		out_caps, &out_n,
+		10 * SECOND_NS
+	);
+	if (rc != 0 || rep_len < 16)
+		return false;
+	uint16_t status = get_u16(rep + 6);
+	if (status != 0)
+		return false;
+	rep_caps.assign(out_caps, out_caps + out_n);
+	return true;
+}
+
+uint64_t derive_cap(uint64_t src, uint32_t rights, uint64_t badge = 0) {
+	uint64_t slot = __silica_sys_native_cap_free_slot();
+	if (slot == 0)
+		return 0;
+	if (__silica_sys_native_cap_derive(slot, src, rights, badge) != 0) {
+		__silica_sys_native_cap_release_slot(slot);
+		return 0;
+	}
+	return slot;
+}
+
+// ---- Minimal Directory / File / Tcp IDL clients -----------------------------
+
+uint64_t dir_create_dir(uint64_t dir_ep, const std::string &name) {
+	std::vector<uint8_t> body;
+	put_u32(body, static_cast<uint32_t>(name.size()));
+	body.insert(body.end(), name.begin(), name.end());
+	std::vector<uint64_t> caps;
+	if (!idl_call(dir_ep, 6, body, {}, caps) || caps.empty())
+		return 0;
+	return caps[0];
+}
+
+uint64_t dir_create_file(uint64_t dir_ep, const std::string &name) {
+	std::vector<uint8_t> body;
+	put_u32(body, static_cast<uint32_t>(name.size()));
+	body.insert(body.end(), name.begin(), name.end());
+	std::vector<uint64_t> caps;
+	if (!idl_call(dir_ep, 5, body, {}, caps) || caps.empty())
+		return 0;
+	return caps[0];
+}
+
+bool dir_has_file(uint64_t dir_ep, const std::string &name) {
+	std::vector<uint8_t> body;
+	put_u32(body, static_cast<uint32_t>(name.size()));
+	body.insert(body.end(), name.begin(), name.end());
+	put_u32(body, 1); // READ
+	std::vector<uint64_t> caps;
+	if (!idl_call(dir_ep, 3, body, {}, caps) || caps.empty())
+		return false;
+	for (uint64_t c : caps) {
+		__silica_sys_native_cap_delete(c);
+		__silica_sys_native_cap_release_slot(c);
+	}
+	return true;
+}
+
+uint64_t dir_restrict_ro(uint64_t dir_ep) {
+	std::vector<uint8_t> body;
+	put_u32(body, 1); // READ only
+	std::vector<uint64_t> caps;
+	if (!idl_call(dir_ep, 13, body, {}, caps) || caps.empty())
+		return 0;
+	return caps[0];
+}
+
+bool dir_watch(uint64_t dir_ep, uint64_t note_cap) {
+	uint64_t lent = derive_cap(note_cap, R_WRITE);
+	if (!lent)
+		return false;
+	std::vector<uint8_t> body = { 0 }; // cap index 0
+	std::vector<uint64_t> caps;
+	return idl_call(dir_ep, 14, body, { lent }, caps);
+}
+
+bool file_write_all(uint64_t file_ep, const uint8_t *data, size_t len) {
+	size_t off = 0;
+	while (off < len) {
+		size_t chunk = len - off;
+		if (chunk > 4096)
+			chunk = 4096;
+		std::vector<uint8_t> body;
+		body.reserve(12 + chunk);
+		put_u64(body, static_cast<uint64_t>(off));
+		put_u32(body, static_cast<uint32_t>(chunk));
+		body.insert(body.end(), data + off, data + off + chunk);
+		std::vector<uint64_t> caps;
+		if (!idl_call(file_ep, 3, body, {}, caps))
+			return false;
+		off += chunk;
+	}
+	return true;
+}
+
+bool write_dir_file(uint64_t dir_ep, const std::string &name, const uint8_t *data, size_t len) {
+	uint64_t f = dir_create_file(dir_ep, name);
+	if (!f)
+		return false;
+	bool ok = file_write_all(f, data, len);
+	__silica_sys_native_cap_delete(f);
+	__silica_sys_native_cap_release_slot(f);
+	return ok;
+}
+
+uint64_t tcp_open_dns(uint64_t tcp_ep) {
+	std::vector<uint64_t> caps;
+	if (!idl_call(tcp_ep, 12, {}, {}, caps) || caps.empty())
+		return 0;
+	return caps[0];
+}
+
+// ---- Minimal `silica.pkg.Loader` server for dynamic PIE tests ---------------
+
+struct LoadedLib {
+	uint64_t mem_handle = 0;
+	uint64_t frame_cap = 0;
+	uint64_t byte_len = 0;
+};
+
+struct LoaderState {
+	std::map<std::string, LoadedLib> libs;
+};
+
+size_t loader_serve_cb(
+	void *ctx,
+	uint64_t /*badge*/,
+	const uint8_t *req_ptr,
+	size_t req_len,
+	const uint64_t *req_caps,
+	size_t req_cap_count,
+	uint8_t *rep_ptr,
+	size_t rep_cap,
+	uint64_t *rep_caps_out,
+	size_t *rep_cap_count_out
+) {
+	for (size_t i = 0; i < req_cap_count; i++) {
+		__silica_sys_native_cap_delete(req_caps[i]);
+		__silica_sys_native_cap_release_slot(req_caps[i]);
+	}
+	*rep_cap_count_out = 0;
+
+	auto write_err = [&](uint32_t ord, uint16_t status, uint32_t err_code) -> size_t {
+		std::vector<uint8_t> out;
+		put_u32(out, ord);
+		put_u16(out, 1); // reply
+		put_u16(out, status);
+		put_u32(out, 1); // version
+		if (status == 1) {
+			put_u32(out, 8);
+			put_u32(out, 4);
+			put_u32(out, err_code);
+		} else {
+			put_u32(out, 0);
+		}
+		if (out.size() > rep_cap)
+			return 0;
+		std::memcpy(rep_ptr, out.data(), out.size());
+		return out.size();
+	};
+
+	if (req_len < 20)
+		return write_err(0, 3, 0);
+	uint32_t ord = get_u32(req_ptr);
+	if (ord != 1)
+		return write_err(ord, 2, 0);
+	uint32_t body_len = get_u32(req_ptr + 16);
+	if (20 + body_len > req_len || body_len < 4)
+		return write_err(ord, 3, 0);
+	uint32_t slen = get_u32(req_ptr + 20);
+	if (4 + slen > body_len)
+		return write_err(ord, 3, 0);
+	std::string soname(reinterpret_cast<const char *>(req_ptr + 24), slen);
+
+	auto *state = static_cast<LoaderState *>(ctx);
+	auto it = state->libs.find(soname);
+	if (it == state->libs.end())
+		return write_err(ord, 1, 1); // Error::NotFound
+
+	uint64_t derived = derive_cap(it->second.frame_cap, R_READ | R_EXEC);
+	if (!derived)
+		return write_err(ord, 1, 3); // Error::Io
+
+	std::vector<uint8_t> out;
+	put_u32(out, ord);
+	put_u16(out, 1); // reply
+	put_u16(out, 0); // ok
+	put_u32(out, 1); // version
+	put_u32(out, 13); // payload: 4 + 8 + 1
+	put_u32(out, 9);  // field list body: u64 len + u8 cap_idx
+	put_u64(out, it->second.byte_len);
+	out.push_back(0); // cap index 0
+	if (out.size() > rep_cap) {
+		__silica_sys_native_cap_delete(derived);
+		__silica_sys_native_cap_release_slot(derived);
+		return 0;
+	}
+	std::memcpy(rep_ptr, out.data(), out.size());
+	rep_caps_out[0] = derived;
+	*rep_cap_count_out = 1;
+	return out.size();
+}
+
+// ---- Bundle unpacker --------------------------------------------------------
+
+std::map<std::string, std::vector<uint8_t>> unpack_bundle(uint64_t frame_slot) {
+	std::map<std::string, std::vector<uint8_t>> out;
+	uint32_t ty = 0;
+	uint8_t bits = 0;
+	if (__silica_sys_native_cap_inspect(frame_slot, &ty, &bits) != 0 || bits >= 40)
+		return out;
+	size_t addr = 0;
+	uint64_t map_h = __silica_sys_native_peer_map(frame_slot, bits, 0, &addr);
+	if (!map_h)
+		return out;
+	const uint8_t *base = reinterpret_cast<const uint8_t *>(addr);
+	size_t total = static_cast<size_t>(1) << bits;
+	size_t off = 0;
+	if (total >= 4) {
+		uint32_t count = get_u32(base);
+		off = 4;
+		for (uint32_t i = 0; i < count && off + 4 <= total; i++) {
+			uint32_t nlen = get_u32(base + off);
+			off += 4;
+			if (off + nlen + 8 > total)
+				break;
+			std::string name(reinterpret_cast<const char *>(base + off), nlen);
+			off += nlen;
+			uint64_t flen = get_u64(base + off);
+			off += 8;
+			if (off + flen > total)
+				break;
+			out.emplace(std::move(name), std::vector<uint8_t>(base + off, base + off + flen));
+			off += static_cast<size_t>(flen);
+		}
+	}
+	__silica_sys_native_peer_unmap(map_h);
+	return out;
+}
+
+uint8_t bits_for_size(size_t n) {
+	uint8_t b = 12;
+	while ((static_cast<size_t>(1) << b) < n && b < 30)
+		b++;
+	return b;
+}
+
+bool add_loader_lib(LoaderState &st, const std::string &name, const std::vector<uint8_t> &bytes) {
+	uint8_t bits = bits_for_size(bytes.size());
+	uint64_t cap = 0;
+	size_t addr = 0;
+	uint64_t h = __silica_sys_native_mem_alloc(bits, &cap, &addr);
+	if (!h)
+		return false;
+	std::memcpy(reinterpret_cast<void *>(addr), bytes.data(), bytes.size());
+	st.libs[name] = LoadedLib{ h, cap, static_cast<uint64_t>(bytes.size()) };
+	return true;
+}
+
+// Synthesize a minimal hostile ELF64 DSO with a PF_W | PF_X PT_LOAD segment.
+std::vector<uint8_t> make_hostile_wx_dso() {
+	std::vector<uint8_t> elf(4096, 0);
+	const uint8_t ident[16] = { 0x7f, 'E', 'L', 'F', 2, 1, 1, 0 };
+	std::memcpy(elf.data(), ident, 16);
+	uint16_t e_type = 3; // ET_DYN
+#if defined(__x86_64__)
+	uint16_t e_machine = 62;
+#elif defined(__aarch64__)
+	uint16_t e_machine = 183;
+#else
+#error "unsupported arch"
+#endif
+	uint32_t e_version = 1;
+	uint64_t e_phoff = 64;
+	uint16_t e_ehsize = 64, e_phentsize = 56, e_phnum = 1;
+	std::memcpy(elf.data() + 16, &e_type, 2);
+	std::memcpy(elf.data() + 18, &e_machine, 2);
+	std::memcpy(elf.data() + 20, &e_version, 4);
+	std::memcpy(elf.data() + 32, &e_phoff, 8);
+	std::memcpy(elf.data() + 52, &e_ehsize, 2);
+	std::memcpy(elf.data() + 54, &e_phentsize, 2);
+	std::memcpy(elf.data() + 56, &e_phnum, 2);
+
+	// PT_LOAD with PF_R | PF_W | PF_X (7) — forbidden by W^X!
+	uint32_t p_type = 1;
+	uint32_t p_flags = 7;
+	uint64_t p_offset = 0, p_vaddr = 0, p_paddr = 0, p_filesz = 4096, p_memsz = 4096, p_align = 4096;
+	uint8_t *ph = elf.data() + 64;
+	std::memcpy(ph + 0, &p_type, 4);
+	std::memcpy(ph + 4, &p_flags, 4);
+	std::memcpy(ph + 8, &p_offset, 8);
+	std::memcpy(ph + 16, &p_vaddr, 8);
+	std::memcpy(ph + 24, &p_paddr, 8);
+	std::memcpy(ph + 32, &p_filesz, 8);
+	std::memcpy(ph + 40, &p_memsz, 8);
+	std::memcpy(ph + 48, &p_align, 8);
+	return elf;
+}
+
+int run_child(
+	const char *label,
+	const std::vector<uint8_t> &image,
+	const std::vector<uint8_t> *interp,
+	uint8_t mem_bits,
+	uint64_t id,
+	const std::vector<NativeGrant> &grants,
+	const std::string &opts,
+	uint64_t watch_dir_ep = 0,
+	uint64_t revoke_gate_cap = 0
+) {
+	uint64_t exit_ep = 0;
+	uint64_t exit_obj = __silica_sys_native_obj_new(OBJ_ENDPOINT, 0, &exit_ep);
+	if (!exit_obj) {
+		std::cout << "toolchaincheck: failed to create exit endpoint for " << label << "\n" << std::flush;
+		return -1;
+	}
+
+	uint64_t watch_note = 0;
+	uint64_t watch_obj = 0;
+	std::atomic<bool> stop_watch{false};
+	std::thread watcher;
+	if (watch_dir_ep && revoke_gate_cap) {
+		watch_obj = __silica_sys_native_obj_new(OBJ_NOTIFICATION, 0, &watch_note);
+		if (watch_obj && dir_watch(watch_dir_ep, watch_note)) {
+			watcher = std::thread([&, watch_dir_ep, revoke_gate_cap, watch_note]() {
+				while (!stop_watch.load(std::memory_order_acquire)) {
+					uint64_t bits = 0;
+					int32_t r = __silica_sys_native_notify_wait(watch_note, WAIT_FOREVER, 0, &bits);
+					if (stop_watch.load(std::memory_order_acquire))
+						break;
+					if (r == 0 && dir_has_file(watch_dir_ep, "ready")) {
+						__silica_sys_native_cap_revoke(revoke_gate_cap);
+						std::cout << "toolchaincheck: revoked work dir for " << label << "\n" << std::flush;
+						break;
+					}
+				}
+			});
+		}
+	}
+
+	NativeSpawnEx spec{};
+	spec.image_ptr = image.data();
+	spec.image_len = image.size();
+	spec.interp_ptr = interp ? interp->data() : nullptr;
+	spec.interp_len = interp ? interp->size() : 0;
+	spec.mem_bits = mem_bits;
+	spec.aspace_bits = 17;
+	spec.id = id;
+	spec.exit_ep = exit_ep;
+	spec.fault_ep = exit_ep;
+	spec.grants_ptr = grants.empty() ? nullptr : grants.data();
+	spec.grant_count = grants.size();
+	spec.opts_ptr = opts.empty() ? nullptr : reinterpret_cast<const uint8_t *>(opts.data());
+	spec.opts_len = opts.size();
+
+	uint64_t child_h = 0;
+	int32_t sr = __silica_sys_native_proc_spawn_ex(&spec, &child_h);
+	if (sr != 0) {
+		std::cout << "toolchaincheck: spawn failed for " << label << " rc=" << sr << "\n" << std::flush;
+		stop_watch.store(true, std::memory_order_release);
+		if (watch_note) __silica_sys_native_notify_signal(watch_note);
+		if (watcher.joinable()) watcher.join();
+		if (watch_obj) __silica_sys_native_obj_destroy(watch_obj);
+		__silica_sys_native_obj_destroy(exit_obj);
+		return -1;
+	}
+
+	int exit_code = -1;
+	while (true) {
+		uint64_t badge = 0, msg_label = 0, words[4] = {};
+		int32_t rr = __silica_sys_native_raw_recv(exit_ep, WAIT_TIMED, 45 * SECOND_NS, &badge, &msg_label, words);
+		if (rr != 0) {
+			std::cout << "toolchaincheck: timed out waiting for " << label << " rc=" << rr << "\n" << std::flush;
+			break;
+		}
+		if (badge == (id | FAULT_BADGE)) {
+			if (__silica_sys_native_proc_answer_peer_fault(child_h, msg_label, words[0], words[1], words[2], words[3]))
+				continue;
+			std::cout << "toolchaincheck: child " << label << " faulted ip=0x"
+			          << std::hex << words[0] << " addr=0x" << words[1] << std::dec << "\n" << std::flush;
+			break;
+		}
+		if (badge == id && msg_label == EXIT_LABEL) {
+			exit_code = static_cast<int>(static_cast<int64_t>(words[0]));
+			break;
+		}
+	}
+
+	stop_watch.store(true, std::memory_order_release);
+	if (watch_note) __silica_sys_native_notify_signal(watch_note);
+	if (watcher.joinable()) watcher.join();
+	if (watch_obj) __silica_sys_native_obj_destroy(watch_obj);
+	__silica_sys_native_proc_destroy(child_h);
+	__silica_sys_native_obj_destroy(exit_obj);
+	return exit_code;
+}
+
+} // namespace
+
+int main() {
+	uint64_t first = __silica_sys_native_first_grant();
+	uint64_t root_dir = first + 0;
+	uint64_t tcp_cap  = first + 1;
+	uint64_t bundle_cap = first + 2;
+
+	auto files = unpack_bundle(bundle_cap);
+	std::cout << "toolchaincheck: unpacked " << files.size() << " artifacts\n" << std::flush;
+	if (!files.count("test-cxx-dyn") || !files.count("test-c-static-pie") ||
+	    !files.count("test-zero-cap") || !files.count("ld-silica.so") ||
+	    !files.count("libc.so") || !files.count("libunwind.so.1") ||
+	    !files.count("libc++abi.so.1") || !files.count("libc++.so.1") ||
+	    !files.count("libplugin.so") || !files.count("libdirplugin.so")) {
+		std::cout << "toolchaincheck: missing required bundle artifacts\n" << std::flush;
+		std::cout << "toolchaincheck: done\n" << std::flush;
+		return 1;
+	}
+
+	// Start in-process `silica.pkg.Loader` server for dynamic PIE children.
+	LoaderState loader_state;
+	for (const char *so : { "libc.so", "libunwind.so.1", "libc++abi.so.1", "libc++.so.1", "libplugin.so" }) {
+		if (!add_loader_lib(loader_state, so, files[so])) {
+			std::cout << "toolchaincheck: failed to stage " << so << "\n" << std::flush;
+			std::cout << "toolchaincheck: done\n" << std::flush;
+			return 1;
+		}
+	}
+	uint64_t loader_ep = 0, stop_note = 0;
+	uint64_t loader_obj = __silica_sys_native_obj_new(OBJ_ENDPOINT, 0, &loader_ep);
+	uint64_t stop_obj   = __silica_sys_native_obj_new(OBJ_NOTIFICATION, 0, &stop_note);
+	std::thread loader_thread([&]() {
+		__silica_sys_native_ipc_serve_until(loader_ep, stop_note, &loader_state, loader_serve_cb);
+	});
+
+	// Prepare `tc-work` and `tc-ro` sandbox directories.
+	uint64_t work_dir = dir_create_dir(root_dir, "tc-work");
+	uint64_t ro_full  = dir_create_dir(root_dir, "tc-ro");
+	uint64_t ro_dir   = ro_full ? dir_restrict_ro(ro_full) : 0;
+	const char given[] = "given by the parent\n";
+	const char ro_txt[] = "read only\n";
+	auto badwx = make_hostile_wx_dso();
+	bool fs_ok = work_dir && ro_full && ro_dir &&
+		write_dir_file(work_dir, "given.txt", reinterpret_cast<const uint8_t *>(given), sizeof(given) - 1) &&
+		write_dir_file(work_dir, "libdirplugin.so", files["libdirplugin.so"].data(), files["libdirplugin.so"].size()) &&
+		write_dir_file(work_dir, "libbadwx.so", badwx.data(), badwx.size()) &&
+		write_dir_file(ro_full, "readme.txt", reinterpret_cast<const uint8_t *>(ro_txt), sizeof(ro_txt) - 1);
+
+	uint64_t dns_cap = tcp_open_dns(tcp_cap);
+
+	// 1. Dynamic PIE C++20 program (`test-cxx-dyn`) with Loader, FS grants + live revoke, TCP/UDP/DNS.
+	int rc_cxx = -1;
+	if (fs_ok && dns_cap) {
+		uint64_t work_gate = derive_cap(work_dir, R_CALL);
+		std::vector<NativeGrant> grants = {
+			NativeGrant{ work_gate, R_CALL, 0, 0 },
+			NativeGrant{ ro_dir,    R_CALL, 0, 0 },
+			NativeGrant{ tcp_cap,   R_CALL, 0, 0 },
+			NativeGrant{ dns_cap,   R_CALL, 0, 0 },
+			NativeGrant{ loader_ep, R_CALL, 0, 0 },
+		};
+		std::string opts = "dirs=work:0,ro:1 tcp=2 dns=3 loader=4 LD_PRELOAD=evil.so LD_LIBRARY_PATH=/work";
+		rc_cxx = run_child(
+			"cxx_dyn",
+			files["test-cxx-dyn"],
+			&files["ld-silica.so"],
+			25,
+			101,
+			grants,
+			opts,
+			work_dir,
+			work_gate
+		);
+		__silica_sys_native_cap_delete(work_gate);
+		__silica_sys_native_cap_release_slot(work_gate);
+	}
+	if (rc_cxx == 0)
+		std::cout << "TEST toolchain.cxx_dyn PASS\n" << std::flush;
+	else
+		std::cout << "TEST toolchain.cxx_dyn FAIL rc=" << rc_cxx << "\n" << std::flush;
+
+	// 2. Static PIE C11 program (`test-c-static-pie`) with fresh `tc-work-c` + `tc-ro`.
+	uint64_t work_c = dir_create_dir(root_dir, "tc-work-c");
+	int rc_c = -1;
+	if (work_c && ro_dir &&
+	    write_dir_file(work_c, "given.txt", reinterpret_cast<const uint8_t *>(given), sizeof(given) - 1)) {
+		std::vector<NativeGrant> grants = {
+			NativeGrant{ work_c, R_CALL, 0, 0 },
+			NativeGrant{ ro_dir, R_CALL, 0, 0 },
+		};
+		rc_c = run_child(
+			"c_static_pie",
+			files["test-c-static-pie"],
+			nullptr,
+			24,
+			102,
+			grants,
+			"dirs=work:0,ro:1"
+		);
+	}
+	if (rc_c == 0)
+		std::cout << "TEST toolchain.c_static_pie PASS\n" << std::flush;
+	else
+		std::cout << "TEST toolchain.c_static_pie FAIL rc=" << rc_c << "\n" << std::flush;
+
+	// 3. Zero-capability C++ program (`test-zero-cap`) with ZERO grants.
+	int rc_zero = run_child(
+		"zero_cap",
+		files["test-zero-cap"],
+		nullptr,
+		23,
+		103,
+		{},
+		""
+	);
+	if (rc_zero == 0)
+		std::cout << "TEST toolchain.zero_cap PASS\n" << std::flush;
+	else
+		std::cout << "TEST toolchain.zero_cap FAIL rc=" << rc_zero << "\n" << std::flush;
+
+	// Clean up loader server thread.
+	__silica_sys_native_notify_signal(stop_note);
+	if (loader_thread.joinable())
+		loader_thread.join();
+	__silica_sys_native_obj_destroy(loader_obj);
+	__silica_sys_native_obj_destroy(stop_obj);
+	for (auto &kv : loader_state.libs)
+		__silica_sys_native_mem_free(kv.second.mem_handle);
+
+	std::cout << "toolchaincheck: done\n" << std::flush;
+	return (rc_cxx == 0 && rc_c == 0 && rc_zero == 0) ? 0 : 1;
+}

@@ -87,6 +87,7 @@ pub enum Obj {
     /// Read-only executable shared-library ELF image returned by `silica.pkg.Loader`.
     LoaderFrame {
         frame: Handle,
+        mapped: Option<(silica_rt::mem::Lent, usize)>,
         len: u64,
         pos: u64,
     },
@@ -170,8 +171,9 @@ pub fn start() {
     }
     let mut dirs = ROOTS.lock();
     let list = silica_rt::option("dirs").unwrap_or_default();
+    let app_manifest = silica_rt::option("app_id").is_some();
     let endpoint = |n| sys::inspect_slot(slots::SPACE, slots::FIRST_GRANT + n).ok().flatten().is_some_and(|i| i.ty == ObjectType::Endpoint);
-    for (name, n) in crate::dir_grants::directories(list, endpoint) {
+    for (name, n) in crate::dir_grants::directories(list, app_manifest, endpoint) {
         let cap = Cap(slots::FIRST_GRANT + n);
         // Probe read-only status once at startup: `bundle:ro` and `:r` grants have no write scope.
         let readonly = name == "bundle" || probe_dir_readonly(cap);
@@ -868,7 +870,7 @@ pub fn read(fd: i32, out: &mut [u8]) -> Result<usize, i32> {
             let n = read_file_at(f, pos, bulk, out)?;
             lock.kept().map(|()| n)
         }
-        Obj::LoaderFrame { frame, len, pos } => read_loader_frame(frame.cap(), *len, pos, out),
+        Obj::LoaderFrame { frame, mapped, len, pos } => read_loader_frame(frame.cap(), mapped, *len, pos, out),
         Obj::Dir { .. } | Obj::Names { .. } => Err(EISDIR),
     }
 }
@@ -882,9 +884,9 @@ pub fn pread(fd: i32, out: &mut [u8], offset: u64) -> Result<usize, i32> {
             let n = read_file_at(f, &mut tmp, bulk, out)?;
             lock.kept().map(|()| n)
         }
-        Obj::LoaderFrame { frame, len, .. } => {
+        Obj::LoaderFrame { frame, mapped, len, .. } => {
             let mut tmp = offset;
-            read_loader_frame(frame.cap(), *len, &mut tmp, out)
+            read_loader_frame(frame.cap(), mapped, *len, &mut tmp, out)
         }
         Obj::Dir { .. } | Obj::Names { .. } => Err(EISDIR),
         _ => Err(ESPIPE),
@@ -951,18 +953,31 @@ pub fn seek(fd: i32, offset: i64, whence: i32) -> Result<i64, i32> {
     Ok(at)
 }
 
-fn read_loader_frame(frame: Cap, len: u64, pos: &mut u64, out: &mut [u8]) -> Result<usize, i32> {
+fn read_loader_frame(
+    frame: Cap,
+    mapped: &mut Option<(silica_rt::mem::Lent, usize)>,
+    len: u64,
+    pos: &mut u64,
+    out: &mut [u8],
+) -> Result<usize, i32> {
     if out.is_empty() || *pos >= len {
         return Ok(0);
     }
+    if mapped.is_none() {
+        let info = sys::inspect_slot(slots::SPACE, frame.0).ok().flatten().ok_or(EIO)?;
+        if info.bits >= 48 {
+            return Err(EIO);
+        }
+        let frame_size = 1usize << info.bits;
+        let lent = silica_rt::mem::Lent::map(frame, info.bits, Rights::READ).map_err(|_| EIO)?;
+        *mapped = Some((lent, frame_size));
+    }
+    let (lent, frame_size) = mapped.as_ref().ok_or(EIO)?;
     let avail = (len - *pos) as usize;
     let n = out.len().min(avail);
-    let info = sys::inspect_slot(slots::SPACE, frame.0).ok().flatten().ok_or(EIO)?;
-    let frame_size = 1usize << info.bits;
     let off = *pos as usize;
     let copy_n = n.min(frame_size.saturating_sub(off));
-    let mapped = silica_rt::mem::Lent::map(frame, info.bits, Rights::READ).map_err(|_| EIO)?;
-    mapped.region().read_bytes(off, &mut out[..copy_n]);
+    lent.region().read_bytes(off, &mut out[..copy_n]);
     *pos += copy_n as u64;
     Ok(copy_n)
 }

@@ -278,6 +278,14 @@ int lookup_name_dns(struct lookup_result &buf, const char *name,
 }
 
 int lookup_addr_dns(frg::span<char> name, frg::array<uint8_t, 16> &addr, int family) {
+#if defined(__silica__)
+	// Silica has no ambient /etc/resolv.conf or raw DNS UDP fallback; reverse
+	// lookups fall back cleanly to numeric formatting unless NI_NAMEREQD is set.
+	(void)name;
+	(void)addr;
+	(void)family;
+	return 0;
+#else
 	frg::string<MemoryAllocator> request{getAllocator()};
 
 	int num_q = 1;
@@ -431,22 +439,37 @@ int lookup_addr_dns(frg::span<char> name, frg::array<uint8_t, 16> &addr, int fam
 		return -EAI_AGAIN;
 
 	return 0;
+#endif
 }
 
 int lookup_name_hosts(struct lookup_result &buf, const char *name,
 		frg::string<MemoryAllocator> &canon_name, int family) {
 #if defined(__silica__)
-	if (strcmp(name, "localhost") == 0 && (family == AF_UNSPEC || family == AF_INET)) {
-		struct dns_addr_buf entry{};
-		entry.name = frg::string<MemoryAllocator>{"localhost", getAllocator()};
-		entry.family = AF_INET;
-		entry.addr[0] = 127;
-		entry.addr[1] = 0;
-		entry.addr[2] = 0;
-		entry.addr[3] = 1;
-		buf.buf.push_back(std::move(entry));
-		canon_name = frg::string<MemoryAllocator>{"localhost", getAllocator()};
-		return 1;
+	if (strcmp(name, "localhost") == 0) {
+		int added = 0;
+		if (family == AF_UNSPEC || family == AF_INET) {
+			struct dns_addr_buf entry{};
+			entry.name = frg::string<MemoryAllocator>{"localhost", getAllocator()};
+			entry.family = AF_INET;
+			entry.addr[0] = 127;
+			entry.addr[1] = 0;
+			entry.addr[2] = 0;
+			entry.addr[3] = 1;
+			buf.buf.push_back(std::move(entry));
+			added++;
+		}
+		if (family == AF_UNSPEC || family == AF_INET6) {
+			struct dns_addr_buf entry{};
+			entry.name = frg::string<MemoryAllocator>{"localhost", getAllocator()};
+			entry.family = AF_INET6;
+			entry.addr[15] = 1;
+			buf.buf.push_back(std::move(entry));
+			added++;
+		}
+		if (added > 0) {
+			canon_name = frg::string<MemoryAllocator>{"localhost", getAllocator()};
+			return added;
+		}
 	}
 	return 0;
 #else
@@ -518,6 +541,24 @@ int lookup_name_hosts(struct lookup_result &buf, const char *name,
 }
 
 int lookup_addr_hosts(frg::span<char> name, frg::array<uint8_t, 16> &addr, int family) {
+#if defined(__silica__)
+	bool is_loopback = false;
+	if (family == AF_INET) {
+		is_loopback = addr[0] == 127 && addr[1] == 0 && addr[2] == 0 && addr[3] == 1;
+	} else if (family == AF_INET6) {
+		is_loopback = addr[15] == 1;
+		for (int i = 0; i < 15 && is_loopback; i++)
+			is_loopback = (addr[i] == 0);
+	}
+	if (is_loopback) {
+		constexpr const char local[] = "localhost";
+		if (name.size() < sizeof(local))
+			return -EAI_OVERFLOW;
+		memcpy(name.data(), local, sizeof(local));
+		return 1;
+	}
+	return 0;
+#else
 	auto file = fopen("/etc/hosts", "r");
 	if (!file) {
 		switch (errno) {
@@ -568,6 +609,7 @@ int lookup_addr_hosts(frg::span<char> name, frg::array<uint8_t, 16> &addr, int f
 		return 1;
 	}
 	return 0;
+#endif
 }
 
 int lookup_name_null(struct lookup_result &buf, int flags, int family) {

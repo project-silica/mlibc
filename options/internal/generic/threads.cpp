@@ -8,6 +8,10 @@
 #include <mlibc/debug.hpp>
 #include <mlibc/lock.hpp>
 #include <mlibc/threads.hpp>
+
+#if defined(__silica__)
+extern "C" void __silica_sys_threads_reap_wait(void);
+#endif
 #include <mlibc/tcb.hpp>
 #include <mlibc/time-helpers.hpp>
 #include <stdlib.h>
@@ -178,6 +182,9 @@ int thread_join(struct __mlibc_thread_data *thread, void *ret) {
 
 	// Nobody needs the TCB any more: it goes once the thread has left it.
 	__atomic_store_n(&tcb->isJoinable, 0, __ATOMIC_RELEASE);
+#if defined(__silica__)
+	__silica_sys_threads_reap_wait();
+#endif
 
 	return 0;
 }

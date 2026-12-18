@@ -69,7 +69,12 @@ int chown(const char *path, uid_t uid, gid_t gid) {
 size_t confstr(int name, char *buf, size_t len) {
 	const char *str = "";
 	if (name == _CS_PATH) {
+#if defined(__silica__)
+		errno = EINVAL;
+		return 0;
+#else
 		str = "/bin:/usr/bin";
+#endif
 	} else if(name == _CS_GNU_LIBPTHREAD_VERSION) {
 		// We are not glibc, so we can return 0 here.
 		return 0;
@@ -1377,6 +1382,7 @@ int execve(const char *path, char *const argv[], char *const envp[]) {
 	return -1;
 }
 
+#if !defined(__silica__)
 gid_t getgid(void) {
 	if constexpr (!mlibc::IsImplemented<GetGid>) {
 		MLIBC_MISSING_SYSDEP();
@@ -1412,6 +1418,7 @@ uid_t geteuid(void) {
 		return mlibc::sysdep_or_panic<GetEuid>();
 	}
 }
+#endif
 
 pid_t getpid(void) {
 	if constexpr (!mlibc::IsImplemented<GetPid>) {
@@ -1422,6 +1429,7 @@ pid_t getpid(void) {
 	}
 }
 
+#if !defined(__silica__)
 pid_t getppid(void) {
 	if constexpr (!mlibc::IsImplemented<GetPpid>) {
 		MLIBC_MISSING_SYSDEP();
@@ -1430,6 +1438,7 @@ pid_t getppid(void) {
 		return mlibc::sysdep_or_panic<GetPpid>();
 	}
 }
+#endif
 
 int access(const char *path, int mode) {
 	if(int e = mlibc::sysdep_or_enosys<Access>(path, mode); e) {
@@ -1443,6 +1452,9 @@ namespace {
 	FILE *user_shell_global_file; // Used by setusershell/getusershell/endusershell.
 
 	bool user_shell_open_global_file() {
+#if defined(__silica__)
+		return false;
+#else
 		if(!user_shell_global_file) {
 			user_shell_global_file = fopen("/etc/shells", "r");
 			if(!user_shell_global_file) {
@@ -1457,6 +1469,7 @@ namespace {
 		}
 
 		return true;
+#endif
 	}
 
 	void user_shell_close_global_file() {
@@ -1541,7 +1554,16 @@ int daemon(int nochdir, int noclose) {
 }
 
 char *ctermid(char *s) {
+#if defined(__silica__)
+	static char empty[] = "";
+	if (s) {
+		s[0] = '\0';
+		return s;
+	}
+	return empty;
+#else
 	return s ? strcpy(s, "/dev/tty") : const_cast<char *>("/dev/tty");
+#endif
 }
 
 int setresuid(uid_t ruid, uid_t euid, uid_t suid) {

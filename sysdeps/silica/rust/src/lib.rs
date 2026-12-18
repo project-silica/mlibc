@@ -265,6 +265,11 @@ pub extern "C" fn __silica_sys_malloc(size: usize) -> *mut c_void {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn __silica_sys_malloc_aligned(size: usize, align: usize) -> *mut c_void {
+    mem::heap_malloc_aligned(size, align) as *mut c_void
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn __silica_sys_free(ptr: *mut c_void) {
     // SAFETY: caller's heap pointer.
     unsafe { mem::heap_free(ptr as *mut u8) };
@@ -357,6 +362,7 @@ pub unsafe extern "C" fn __silica_sys_thread_spawn(
     entry: *mut c_void,
     user_arg: *mut c_void,
     tcb: *mut c_void,
+    tp: *mut c_void,
     stack_top: *mut c_void,
     stack_alloc_base: *mut c_void,
     stack_alloc_len: usize,
@@ -370,6 +376,7 @@ pub unsafe extern "C" fn __silica_sys_thread_spawn(
         entry,
         user_arg,
         tcb,
+        tp,
         stack_top,
         stack_alloc_base,
         stack_alloc_len,
@@ -385,7 +392,12 @@ pub unsafe extern "C" fn __silica_sys_thread_spawn(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_threads_reap() {
-    threads::reap_dead()
+    threads::reap_dead(false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __silica_sys_threads_reap_wait() {
+    threads::reap_dead(true)
 }
 
 #[unsafe(no_mangle)]
@@ -793,6 +805,11 @@ pub unsafe extern "C" fn __silica_sys_renameat(
 #[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_flock(fd: i32, operation: i32) -> i32 {
     flock::flock(fd, operation).err().unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __silica_sys_flock_timed(fd: i32, operation: i32, timeout_ns: u64) -> i32 {
+    flock::flock_timed(fd, operation, timeout_ns).err().unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]

@@ -272,32 +272,52 @@ pub fn wake_pollers() {
 
 fn tcp_cap() -> Result<Cap, i32> {
     if let Some(g) = silica_rt::option("tcp").and_then(|v| v.parse::<u64>().ok()) {
-        return Ok(Cap(slots::FIRST_GRANT + g));
+        let slot = slots::FIRST_GRANT + g;
+        if sys::inspect_slot(slots::SPACE, slot)
+            .ok()
+            .flatten()
+            .is_some_and(|i| i.ty == ObjectType::Endpoint)
+        {
+            return Ok(Cap(slot));
+        }
+        return Err(EACCES);
     }
     // AppManifest (`silica-pkg` / `sessiond`) passes `net:*` at grant slot 4.
-    let slot = slots::FIRST_GRANT + 4;
-    if sys::inspect_slot(slots::SPACE, slot)
-        .ok()
-        .flatten()
-        .is_some_and(|i| i.ty == ObjectType::Endpoint)
-    {
-        return Ok(Cap(slot));
+    if silica_rt::option("app_id").is_some() {
+        let slot = slots::FIRST_GRANT + 4;
+        if sys::inspect_slot(slots::SPACE, slot)
+            .ok()
+            .flatten()
+            .is_some_and(|i| i.ty == ObjectType::Endpoint)
+        {
+            return Ok(Cap(slot));
+        }
     }
     Err(EACCES)
 }
 
 fn dns_cap() -> Result<Cap, i32> {
     if let Some(g) = silica_rt::option("dns").and_then(|v| v.parse::<u64>().ok()) {
-        return Ok(Cap(slots::FIRST_GRANT + g));
+        let slot = slots::FIRST_GRANT + g;
+        if sys::inspect_slot(slots::SPACE, slot)
+            .ok()
+            .flatten()
+            .is_some_and(|i| i.ty == ObjectType::Endpoint)
+        {
+            return Ok(Cap(slot));
+        }
+        return Err(EACCES);
     }
     // AppManifest (`silica-pkg` / `sessiond`) passes `net:dns` at grant slot 3.
-    let slot = slots::FIRST_GRANT + 3;
-    if sys::inspect_slot(slots::SPACE, slot)
-        .ok()
-        .flatten()
-        .is_some_and(|i| i.ty == ObjectType::Endpoint)
-    {
-        return Ok(Cap(slot));
+    if silica_rt::option("app_id").is_some() {
+        let slot = slots::FIRST_GRANT + 3;
+        if sys::inspect_slot(slots::SPACE, slot)
+            .ok()
+            .flatten()
+            .is_some_and(|i| i.ty == ObjectType::Endpoint)
+        {
+            return Ok(Cap(slot));
+        }
     }
     Err(EACCES)
 }

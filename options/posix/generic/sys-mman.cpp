@@ -114,6 +114,13 @@ namespace {
 } // namespace
 
 int shm_open(const char *name, int flags, mode_t mode) {
+#if defined(__silica__)
+	(void)name;
+	(void)flags;
+	(void)mode;
+	errno = ENOSYS;
+	return -1;
+#else
 	int cs;
 	char buf[NAME_MAX + 10];
 	if(!(name = shm_mapname(name, buf)))
@@ -122,13 +129,20 @@ int shm_open(const char *name, int flags, mode_t mode) {
 	int fd = open(name, flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, mode);
 	pthread_setcancelstate(cs, nullptr);
 	return fd;
+#endif
 }
 
 int shm_unlink(const char *name) {
+#if defined(__silica__)
+	(void)name;
+	errno = ENOSYS;
+	return -1;
+#else
 	char buf[NAME_MAX + 10];
 	if(!(name = shm_mapname(name, buf)))
 		return -1;
 	return unlink(name);
+#endif
 }
 
 #if __MLIBC_LINUX_OPTION

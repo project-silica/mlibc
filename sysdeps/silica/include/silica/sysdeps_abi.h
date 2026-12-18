@@ -48,6 +48,7 @@ uint64_t __silica_sys_mem_available(void);
 
 /* Memory (backed by process Untyped + Frame mapping, W^X enforced) */
 void *__silica_sys_malloc(size_t size);
+void *__silica_sys_malloc_aligned(size_t size, size_t align);
 void __silica_sys_free(void *ptr);
 int32_t __silica_sys_anon_alloc(size_t size, void **out);
 int32_t __silica_sys_anon_free(void *ptr, size_t size);
@@ -57,18 +58,20 @@ int32_t __silica_sys_vm_protect(void *ptr, size_t size, int32_t prot);
 int32_t __silica_sys_vm_madvise(void *ptr, size_t size, int32_t advice);
 
 /* Threads, TLS/TCB, futex */
-int32_t __silica_sys_tcb_set(void *tcb);
+int32_t __silica_sys_tcb_set(void *tp);
 int32_t __silica_sys_thread_spawn(
 	void (*enter)(void *, void *, void *),
 	void *entry,
 	void *user_arg,
 	void *tcb,
+	void *tp,
 	void *stack_top,
 	void *stack_alloc_base,
 	size_t stack_alloc_len,
 	int32_t *tid_out
 );
 void __silica_sys_threads_reap(void); /* takes back the memory of threads that ended */
+void __silica_sys_threads_reap_wait(void); /* blocks until exited threads park and reclaims them */
 _Noreturn void __silica_sys_thread_exit(void);
 int32_t __silica_sys_main_stack_info(void **stack_base_out, size_t *stack_size_out);
 int32_t __silica_sys_futex_wait(int32_t *word, int32_t expected, int32_t has_timeout, int64_t secs, int64_t nanos);
@@ -100,6 +103,7 @@ int32_t __silica_sys_mkdirat(int32_t dirfd, const char *path, uint32_t mode);
 int32_t __silica_sys_unlinkat(int32_t dirfd, const char *path, int32_t flags);
 int32_t __silica_sys_renameat(int32_t olddirfd, const char *old_path, int32_t newdirfd, const char *new_path, int32_t replace);
 int32_t __silica_sys_flock(int32_t fd, int32_t operation);
+int32_t __silica_sys_flock_timed(int32_t fd, int32_t operation, uint64_t timeout_ns);
 int32_t __silica_sys_getcwd(char *buf, size_t size);
 int32_t __silica_sys_chdir(const char *path);
 int32_t __silica_sys_pipe(int32_t fds[2], int32_t flags);

@@ -11,10 +11,13 @@
 #include <mlibc/all-sysdeps.hpp>
 #include <mlibc/tcb.hpp>
 #include <poll.h>
+#include <silica/flock.h>
+#include <silica/futex.h>
 #include <silica/sysdeps_abi.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -37,7 +40,14 @@ void Sysdeps<LibcLog>::operator()(const char *msg) {
 }
 
 int Sysdeps<TcbSet>::operator()(void *pointer) {
-	return __silica_sys_tcb_set(pointer);
+	if (!pointer)
+		return EINVAL;
+#if defined(__aarch64__)
+	void *tp = reinterpret_cast<char *>(pointer) + sizeof(Tcb) - TP_TCB_OFFSET;
+#else
+	void *tp = pointer;
+#endif
+	return __silica_sys_tcb_set(tp);
 }
 
 [[noreturn]] void Sysdeps<Exit>::operator()(int status) {
@@ -53,73 +63,8 @@ pid_t Sysdeps<GetPid>::operator()() {
 	return static_cast<pid_t>(__silica_sys_getpid());
 }
 
-pid_t Sysdeps<GetPpid>::operator()() {
-	return 1;
-}
-
 pid_t Sysdeps<GetTid>::operator()() {
 	return static_cast<pid_t>(__silica_sys_gettid());
-}
-
-/* Silica has zero ambient Unix root/UID authority; expose a constant unprivileged ID. */
-uid_t Sysdeps<GetUid>::operator()() {
-	return 1000;
-}
-
-uid_t Sysdeps<GetEuid>::operator()() {
-	return 1000;
-}
-
-gid_t Sysdeps<GetGid>::operator()() {
-	return 1000;
-}
-
-gid_t Sysdeps<GetEgid>::operator()() {
-	return 1000;
-}
-
-int Sysdeps<GetPriority>::operator()(int which, id_t who, int *value) {
-	(void)which;
-	(void)who;
-	if (!value)
-		return EFAULT;
-	*value = 0;
-	return 0;
-}
-
-int Sysdeps<SetPriority>::operator()(int which, id_t who, int prio) {
-	(void)which;
-	(void)who;
-	(void)prio;
-	return 0;
-}
-
-int Sysdeps<Sigprocmask>::operator()(int how, const sigset_t *__restrict set, sigset_t *__restrict retrieve) {
-#ifdef MLIBC_BUILDING_RTLD
-	static sigset_t current_mask{};
-#else
-	static thread_local sigset_t current_mask{};
-#endif
-	if (retrieve)
-		*retrieve = current_mask;
-	if (!set)
-		return 0;
-	constexpr size_t words = sizeof(current_mask.__sig) / sizeof(current_mask.__sig[0]);
-	switch (how) {
-		case SIG_BLOCK:
-			for (size_t i = 0; i < words; i++)
-				current_mask.__sig[i] |= set->__sig[i];
-			return 0;
-		case SIG_UNBLOCK:
-			for (size_t i = 0; i < words; i++)
-				current_mask.__sig[i] &= ~set->__sig[i];
-			return 0;
-		case SIG_SETMASK:
-			current_mask = *set;
-			return 0;
-		default:
-			return EINVAL;
-	}
 }
 
 pid_t Sysdeps<FutexTid>::operator()() {
@@ -164,7 +109,19 @@ int Sysdeps<GetRusage>::operator()(int scope, struct rusage *usage) {
 }
 
 int Sysdeps<ClockGetres>::operator()(int clock, time_t *secs, long *nanos) {
-	(void)clock;
+	switch (clock) {
+		case CLOCK_REALTIME:
+		case CLOCK_REALTIME_COARSE:
+		case CLOCK_MONOTONIC:
+		case CLOCK_MONOTONIC_RAW:
+		case CLOCK_MONOTONIC_COARSE:
+		case CLOCK_BOOTTIME:
+		case CLOCK_PROCESS_CPUTIME_ID:
+		case CLOCK_THREAD_CPUTIME_ID:
+			break;
+		default:
+			return EINVAL;
+	}
 	if (secs)
 		*secs = 0;
 	if (nanos)
@@ -743,15 +700,30 @@ int Sysdeps<GetRlimit>::operator()(int resource, struct rlimit *limit) {
 		limit->rlim_cur = OPEN_MAX;
 		limit->rlim_max = OPEN_MAX;
 		return 0;
-	case RLIMIT_STACK:
-		limit->rlim_cur = 8 * 1024 * 1024;
-		limit->rlim_max = RLIM_INFINITY;
+	case RLIMIT_STACK: {
+		void *stack_base = nullptr;
+		size_t stack_size = 0;
+		if (__silica_sys_main_stack_info(&stack_base, &stack_size) != 0 || stack_size == 0) {
+			uint64_t avail = __silica_sys_mem_available();
+			stack_size = avail >= (16ULL << 20) ? 0x80000 : 0x10000;
+		}
+		limit->rlim_cur = stack_size;
+		limit->rlim_max = stack_size;
 		return 0;
+	}
 	case RLIMIT_AS:
-	case RLIMIT_DATA:
+	case RLIMIT_DATA: {
+		uint64_t avail = __silica_sys_mem_available();
+		limit->rlim_cur = avail;
+		limit->rlim_max = avail;
+		return 0;
+	}
+	case RLIMIT_CORE:
+		limit->rlim_cur = 0;
+		limit->rlim_max = 0;
+		return 0;
 	case RLIMIT_FSIZE:
 	case RLIMIT_CPU:
-	case RLIMIT_CORE:
 		limit->rlim_cur = RLIM_INFINITY;
 		limit->rlim_max = RLIM_INFINITY;
 		return 0;
@@ -761,3 +733,49 @@ int Sysdeps<GetRlimit>::operator()(int resource, struct rlimit *limit) {
 }
 
 } // namespace mlibc
+
+#ifndef MLIBC_BUILDING_RTLD
+extern "C" ssize_t getrandom(void *buffer, size_t length, unsigned int flags) {
+	if (flags & ~(GRND_NONBLOCK | GRND_RANDOM)) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (length == 0)
+		return 0;
+	if (!buffer) {
+		errno = EFAULT;
+		return -1;
+	}
+	uint8_t *out = static_cast<uint8_t *>(buffer);
+	size_t done = 0;
+	while (done < length) {
+		size_t chunk = length - done;
+		if (chunk > 256)
+			chunk = 256;
+		int err = __silica_sys_getentropy(out + done, chunk);
+		if (err) {
+			errno = err;
+			return done > 0 ? static_cast<ssize_t>(done) : -1;
+		}
+		done += chunk;
+	}
+	return static_cast<ssize_t>(done);
+}
+
+extern "C" int silica_futex_wait(const int *word, int expected, int has_timeout, int64_t secs, int64_t nanos) {
+	return __silica_sys_futex_wait(const_cast<int32_t *>(word), expected, has_timeout, secs, nanos);
+}
+
+extern "C" int silica_futex_wake(const int *word, int all) {
+	return __silica_sys_futex_wake(const_cast<int32_t *>(word), all);
+}
+
+extern "C" int silica_flock_timed(int fd, int operation, uint64_t timeout_ns) {
+	int err = __silica_sys_flock_timed(fd, operation, timeout_ns);
+	if (err) {
+		errno = err;
+		return -1;
+	}
+	return 0;
+}
+#endif

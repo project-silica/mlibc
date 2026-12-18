@@ -39,13 +39,6 @@ const LARGE_BITS: u8 = sys::LARGE_BITS; // 21 (2 MiB)
 const VA_BASE: usize = 0x0000_2000_0000_0000;
 const VA_END: usize = 0x0000_5000_0000_0000;
 
-struct AnonBlock {
-    ptr: usize,
-    size: usize,
-}
-
-static ANON_BLOCKS: Lock<Vec<AnonBlock>> = Lock::new(Vec::new());
-
 struct FrameChunk {
     obj: Object,
     bits: u8,
@@ -90,6 +83,7 @@ struct Vma {
 
 struct VaSpace {
     initialized: bool,
+    aslr_base: usize,
     free: BTreeMap<usize, usize>, // start -> len
     vmas: BTreeMap<usize, Vma>,   // start -> Vma
     chunks: BTreeMap<usize, FrameChunk>, // chunk_va -> FrameChunk
@@ -99,6 +93,7 @@ impl VaSpace {
     const fn new() -> Self {
         Self {
             initialized: false,
+            aslr_base: VA_BASE,
             free: BTreeMap::new(),
             vmas: BTreeMap::new(),
             chunks: BTreeMap::new(),
@@ -108,6 +103,13 @@ impl VaSpace {
     fn ensure_init(&mut self) {
         if !self.initialized {
             self.free.insert(VA_BASE, VA_END - VA_BASE);
+            // Randomize initial VA cursor across the lower half of the 48 TiB arena
+            // (2 MiB aligned) so both `mmap` and `ld-silica.so` DSOs have real ASLR.
+            let mut rnd = [0u8; 8];
+            silica_rt::random::fill(&mut rnd);
+            let span_2m = (VA_END - VA_BASE) / (2 * (1usize << LARGE_BITS));
+            let offset_2m = (u64::from_le_bytes(rnd) as usize) % span_2m.max(1);
+            self.aslr_base = VA_BASE + (offset_2m << LARGE_BITS);
             self.initialized = true;
         }
     }
@@ -137,17 +139,25 @@ impl VaSpace {
                 }
             }
         }
-        // First-fit aligned search.
-        let mut chosen: Option<(usize, usize, usize, usize)> = None;
-        for (&f_start, &f_len) in &self.free {
-            let aligned = f_start.checked_add(align - 1)? & !(align - 1);
-            let Some(end) = aligned.checked_add(len) else { continue };
-            if end <= f_start + f_len {
-                chosen = Some((f_start, f_len, aligned, end));
-                break;
+        // First-fit aligned search starting at `aslr_base` (wrapping to `VA_BASE`),
+        // recycling freed VA space immediately at the randomized process base.
+        let find_from = |min_addr: usize| -> Option<(usize, usize, usize, usize)> {
+            for (&f_start, &f_len) in &self.free {
+                let f_end = f_start + f_len;
+                if f_end <= min_addr {
+                    continue;
+                }
+                let base = f_start.max(min_addr);
+                let aligned = base.checked_add(align - 1)? & !(align - 1);
+                let Some(end) = aligned.checked_add(len) else { continue };
+                if end <= f_end {
+                    return Some((f_start, f_len, aligned, end));
+                }
             }
-        }
-        let (f_start, f_len, aligned, end) = chosen?;
+            None
+        };
+        let (f_start, f_len, aligned, end) =
+            find_from(self.aslr_base).or_else(|| find_from(VA_BASE))?;
         self.carve_free(f_start, f_len, aligned, end);
         Some(aligned)
     }
@@ -493,6 +503,17 @@ pub fn heap_malloc(size: usize) -> *mut u8 {
     unsafe { alloc::alloc::alloc(layout) }
 }
 
+pub fn heap_malloc_aligned(size: usize, align: usize) -> *mut u8 {
+    if !align.is_power_of_two() {
+        return core::ptr::null_mut();
+    }
+    let req = size.max(1);
+    let eff_align = align.max(16);
+    let Ok(layout) = Layout::from_size_align(req, eff_align) else { return core::ptr::null_mut() };
+    // SAFETY: `req > 0` and `eff_align` is a valid power of two.
+    unsafe { alloc::alloc::alloc(layout) }
+}
+
 pub unsafe fn heap_free(ptr: *mut u8) {
     if ptr.is_null() {
         return;
@@ -548,7 +569,6 @@ pub fn anon_alloc(size: usize) -> Result<*mut u8, i32> {
     if ptr.is_null() {
         return Err(ENOMEM);
     }
-    ANON_BLOCKS.lock().push(AnonBlock { ptr: ptr as usize, size: aligned });
     Ok(ptr)
 }
 
@@ -556,17 +576,9 @@ pub fn anon_free(ptr: *mut u8, size: usize) -> Result<(), i32> {
     if ptr.is_null() || size == 0 {
         return Ok(());
     }
-    let addr = ptr as usize;
-    let removed = {
-        let mut blocks = ANON_BLOCKS.lock();
-        blocks.iter().position(|b| b.ptr == addr).map(|i| blocks.swap_remove(i))
-    };
-    if let Some(b) = removed {
-        if let Ok(layout) = Layout::from_size_align(b.size, PAGE_SIZE) {
-            // SAFETY: `b.ptr` was allocated with `layout` in `anon_alloc`.
-            unsafe { alloc::alloc::dealloc(b.ptr as *mut u8, layout) };
-        }
-    }
+    // SAFETY: `ptr` was allocated from `silica_rt::HEAP` in `anon_alloc`; `heap_free`
+    // frees unsized allocations in O(1) without an auxiliary metadata list.
+    unsafe { silica_rt::mem::heap_free(ptr) };
     Ok(())
 }
 
@@ -596,6 +608,12 @@ pub fn vm_map(hint: *mut u8, size: usize, prot: i32, flags: i32, fd: i32, offset
     let fixed_noreplace = (flags & MAP_FIXED_NOREPLACE) != 0;
     if (fixed || fixed_noreplace) && (hint_addr == 0 || (hint_addr & (PAGE_SIZE - 1)) != 0) {
         return Err(EINVAL);
+    }
+    if fixed || fixed_noreplace {
+        let end = hint_addr.checked_add(aligned_len).ok_or(ENOMEM)?;
+        if hint_addr < VA_BASE || end > VA_END {
+            return Err(EINVAL);
+        }
     }
 
     let start = {
@@ -671,6 +689,9 @@ pub fn vm_unmap(ptr: *mut u8, size: usize) -> Result<(), i32> {
     }
     let aligned_len = size.checked_add(PAGE_SIZE - 1).ok_or(EINVAL)? & !(PAGE_SIZE - 1);
     let end = start.checked_add(aligned_len).ok_or(EINVAL)?;
+    if start < VA_BASE || end > VA_END {
+        return Err(EINVAL);
+    }
     let mut vm = VM.lock();
     vm.unmap_and_remove(start, end, true)
 }
@@ -686,6 +707,9 @@ pub fn vm_protect(ptr: *mut u8, size: usize, prot: i32) -> Result<(), i32> {
     validate_prot(prot)?;
     let aligned_len = size.checked_add(PAGE_SIZE - 1).ok_or(EINVAL)? & !(PAGE_SIZE - 1);
     let end = start.checked_add(aligned_len).ok_or(EINVAL)?;
+    if start < VA_BASE || end > VA_END {
+        return Err(ENOMEM);
+    }
 
     let mut vm = VM.lock();
     let p_start = vm.vma_prot_at(start);
@@ -736,6 +760,9 @@ pub fn vm_madvise(ptr: *mut u8, size: usize, advice: i32) -> Result<(), i32> {
     }
     let aligned_len = size.checked_add(PAGE_SIZE - 1).ok_or(EINVAL)? & !(PAGE_SIZE - 1);
     let end = start.checked_add(aligned_len).ok_or(EINVAL)?;
+    if start < VA_BASE || end > VA_END {
+        return Err(ENOMEM);
+    }
 
     let mut vm = VM.lock();
     let p_start = vm.vma_prot_at(start);

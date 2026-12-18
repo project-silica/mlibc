@@ -287,12 +287,21 @@ char *realpath(const char *path, char *out) {
 			return 0;
 		}else if(s_view == "..") {
 			// Remove a single segment from resolv.
+#if defined(__silica__)
+			// Never allow `..` to escape above a granted directory root (`/<grant>`).
+			auto slash = resolv.size() > 1 ? strrchr(resolv.data(), '/') : nullptr;
+			if(!slash || slash == resolv.data())
+				return EACCES;
+			resolv.resize((slash - resolv.data()) + 1);
+			*slash = 0;
+#else
 			if(resolv.size() > 1) {
 				auto slash = strrchr(resolv.data(), '/');
 				__ensure(slash); // We never remove the leading sla.
 				resolv.resize((slash - resolv.data()) + 1);
 				*slash = 0; // Replace the slash by a null-terminator.
 			}
+#endif
 			return 0;
 		}
 
@@ -457,6 +466,11 @@ char *ptsname(int fd) {
 }
 
 int posix_openpt(int flags) {
+#if defined(__silica__)
+	(void)flags;
+	errno = ENOSYS;
+	return -1;
+#else
 	int fd, e;
 
 	if constexpr (mlibc::IsImplemented<Openpt>) {
@@ -471,6 +485,7 @@ int posix_openpt(int flags) {
 	} else {
 		return fd;
 	}
+#endif
 }
 
 int unlockpt(int fd) {
@@ -483,7 +498,12 @@ int unlockpt(int fd) {
 }
 
 int grantpt(int) {
+#if defined(__silica__)
+	errno = ENOSYS;
+	return -1;
+#else
 	return 0;
+#endif
 }
 
 double strtod_l(const char *__restrict__ nptr, char ** __restrict__ endptr, locale_t loc) {

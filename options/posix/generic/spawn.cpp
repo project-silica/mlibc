@@ -132,6 +132,10 @@ int child(void *args_vp) {
 	}
 
 	if(flags & POSIX_SPAWN_RESETIDS) {
+#ifdef __silica__
+		ret = ENOSYS;
+		goto fail;
+#else
 		if(int e = mlibc::sysdep_or_enosys<SetGid>(getgid()); e) {
 			ret = e;
 			goto fail;
@@ -140,6 +144,7 @@ int child(void *args_vp) {
 			ret = e;
 			goto fail;
 		}
+#endif
 	}
 
 	if(fa) {
@@ -264,18 +269,19 @@ int posix_spawn_impl(pid_t *__restrict res, const char *__restrict path,
 	 * by abort and against leaking the pipe fd to fork-without-exec. */
 	//LOCK(__abort_lock);
 
+	if constexpr (!mlibc::IsImplemented<Fork>)
+		return ENOSYS;
+
 	if(pipe2(args.p, O_CLOEXEC)) {
 		//UNLOCK(__abort_lock);
 		ec = errno;
 		goto fail;
 	}
-	// TODO: do not leak fds on fork() failure
-
-	/* Mlibc change: We use fork + execve, as clone is not implemented.
-	 * This yields the same result in the end. */
-	//pid = clone(child, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD, &args);
-	if(ec = mlibc::sysdep_or_enosys<Fork>(&pid); ec)
+	if(ec = mlibc::sysdep_or_enosys<Fork>(&pid); ec) {
+		close(args.p[0]);
+		close(args.p[1]);
 		goto fail;
+	}
 
 	if(!pid) {
 		auto self = mlibc::get_current_tcb();

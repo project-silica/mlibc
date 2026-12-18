@@ -344,9 +344,11 @@ long fpathconf(int __fd, int __name);
 int fsync(int __fd);
 int ftruncate(int __fd, off_t __size);
 char *getcwd(char *__buffer, size_t __size);
+#if !defined(__silica__)
 gid_t getegid(void);
 uid_t geteuid(void);
 gid_t getgid(void);
+#endif
 int getgroups(int __size, gid_t __list[]);
 int gethostname(char *__buffer, size_t __max_length);
 char *getlogin(void);
@@ -355,9 +357,13 @@ int getopt(int __argc, char *const __argv[], const char *__optstring);
 pid_t getpgid(pid_t __pid);
 pid_t getpgrp(void);
 pid_t getpid(void);
+#if !defined(__silica__)
 pid_t getppid(void);
+#endif
 pid_t getsid(pid_t __pid);
+#if !defined(__silica__)
 uid_t getuid(void);
+#endif
 int isatty(int __fd);
 int lchown(const char *__path, uid_t __uid, gid_t __gid);
 int link(const char *__oldpath, const char *__newpath);

@@ -16,7 +16,9 @@ extern "C" {
 #endif
 
 #if defined(_DEFAULT_SOURCE) || (defined(__MLIBC_XOPEN) && __MLIBC_XOPEN < 800)
+#if !defined(__silica__)
 #define P_tmpdir "/tmp"
+#endif
 
 char *tempnam(const char *__dir, const char *__pfx);
 #endif /* defined(_DEFAULT_SOURCE) || (defined(__MLIBC_XOPEN) && __MLIBC_XOPEN < 800) */

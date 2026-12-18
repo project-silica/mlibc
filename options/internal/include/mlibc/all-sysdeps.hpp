@@ -51,7 +51,9 @@ inline sysdep_return_t<Tag, Args...> sysdep_or_enosys(Args &&...args) {
 	if constexpr (IsImplemented<Tag>) {
 		return Sysdeps<Tag>::operator()(std::forward<Args>(args)...);
 	} else {
+#ifndef __silica__
 		__ensure_warn("Library function fails due to missing sysdep", __FILE__, __LINE__, __PRETTY_FUNCTION__);
+#endif
 		return ENOSYS;
 	}
 }

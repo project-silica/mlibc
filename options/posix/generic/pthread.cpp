@@ -648,12 +648,14 @@ int pthread_setcancelstate(int state, int *oldstate) {
 			if (mlibc::tcb_async_cancelled(new_value))
 				__mlibc_do_cancel();
 
-			sigset_t set = {};
-			sigaddset(&set, SIGCANCEL);
-			if (mlibc::tcb_cancel_enabled(new_value))
-				sigprocmask(SIG_UNBLOCK, &set, nullptr);
-			else
-				sigprocmask(SIG_BLOCK, &set, nullptr);
+			if constexpr (mlibc::IsImplemented<Sigprocmask>) {
+				sigset_t set = {};
+				sigaddset(&set, SIGCANCEL);
+				if (mlibc::tcb_cancel_enabled(new_value))
+					sigprocmask(SIG_UNBLOCK, &set, nullptr);
+				else
+					sigprocmask(SIG_BLOCK, &set, nullptr);
+			}
 			break;
 		}
 

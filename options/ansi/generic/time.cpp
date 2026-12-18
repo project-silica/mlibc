@@ -446,13 +446,21 @@ frg::string<MemoryAllocator> parse_tzfile_path(const char *tz) {
 	if (*tz == '/') {
 		path += tz;
 	} else if (*tz == '.') {
+#if defined(__silica__)
+		return path;
+#else
 		// FIXME: Figure out what we actually need to do in this case, consider
 		//        supporting relative paths or defaulting to UTC instead.
 		mlibc::infoLogger() << "mlibc: relative path in TZ not supported, "
 			"defaulting to /etc/localtime" << frg::endlog;
 		path += "/etc/localtime";
+#endif
 	} else {
 		const char *tzdir = getenv("TZDIR");
+#if defined(__silica__)
+		if (tzdir == nullptr || *tzdir != '/')
+			return path;
+#else
 		if (tzdir == nullptr || *tzdir == '\0') {
 			tzdir = "/usr/share/zoneinfo";
 		} else if (*tzdir != '/') {
@@ -460,6 +468,7 @@ frg::string<MemoryAllocator> parse_tzfile_path(const char *tz) {
 				"supported, defaulting to /usr/share/zoneinfo" << frg::endlog;
 			tzdir = "/usr/share/zoneinfo";
 		}
+#endif
 
 		path += tzdir;
 		path += "/";
@@ -471,6 +480,8 @@ frg::string<MemoryAllocator> parse_tzfile_path(const char *tz) {
 
 bool parse_tzfile(const char *tz) {
 	frg::string<MemoryAllocator> path = parse_tzfile_path(tz);
+	if (path.empty())
+		return true;
 
 	// Check if file exists, otherwise fallback to the default.
 	if constexpr (!mlibc::IsImplemented<Stat>) {
@@ -552,10 +563,15 @@ bool parse_tzfile(const char *tz) {
 // information might be missing from the tzinfo file
 void do_tzset(void) {
 	const char *tz = getenv("TZ");
+#if defined(__silica__)
+	if (tz == nullptr || *tz == '\0')
+		tz = "UTC0";
+#else
 	if (tz == nullptr)
 		tz = "/etc/localtime";
 	if (*tz == '\0')
 		tz = "UTC0";
+#endif
 
 	size_t tz_name_max = TZNAME_MAX;
 #if __MLIBC_POSIX_OPTION

@@ -324,12 +324,18 @@ void openLocaleDatabase() {
 					off += end + 1;
 			}
 		}
+#if !defined(__silica__)
 		locpaths.push_back(frg::string<MemoryAllocator>{"/usr/lib/locale", getAllocator()});
 		locpaths.push_back(frg::string<MemoryAllocator>{"/usr/share/i18n/locales", getAllocator()});
+#endif
 	}
 
 	if (!cachedLocpath.empty())
 		return;
+
+#if defined(__silica__)
+	return;
+#endif
 
 	if (localeArchive)
 		return;

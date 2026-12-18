@@ -94,6 +94,14 @@ fn derived(make: impl FnOnce(Cap) -> Result<(), sys::Error>) -> Result<Handle, i
 }
 
 pub fn flock(fd: i32, operation: i32) -> Result<(), i32> {
+    flock_inner(fd, operation, None)
+}
+
+pub fn flock_timed(fd: i32, operation: i32, timeout_ns: u64) -> Result<(), i32> {
+    flock_inner(fd, operation, Some(timeout_ns))
+}
+
+fn flock_inner(fd: i32, operation: i32, timeout_ns: Option<u64>) -> Result<(), i32> {
     let file = crate::fs::get(fd)?;
     let lock = match &*file.lock() {
         crate::fs::Obj::File { lock, .. } => lock.clone(),
@@ -119,6 +127,7 @@ pub fn flock(fd: i32, operation: i32) -> Result<(), i32> {
         // each kept theirs would wait for each other.
         *held = None;
     }
+    let deadline = timeout_ns.map(|ns| crate::threads::now().saturating_add(ns));
     loop {
         let note = Note::new()?;
         let holder = derived(|slot| sys::cap_derive(slots::SPACE, slot.0, note.cap(), Rights::WRITE, LOCKED))?;
@@ -138,7 +147,20 @@ pub fn flock(fd: i32, operation: i32) -> Result<(), i32> {
             let there = sys::inspect_slot(slots::SPACE, answer.service.cap().0).is_ok_and(|s| s.is_some());
             if there { return Err(ENOMEM) } else { continue };
         };
-        let signals = sys::recv(note.cap(), Wait::Forever).map_err(|_| EIO)?.signals().unwrap_or(0);
+        let wait_mode = match deadline {
+            Some(d) => {
+                if crate::threads::now() >= d {
+                    return Err(ETIMEDOUT);
+                }
+                Wait::Until(d.max(2))
+            }
+            None => Wait::Forever,
+        };
+        let signals = match sys::recv(note.cap(), wait_mode) {
+            Ok(m) => m.signals().unwrap_or(0),
+            Err(sys::Error::Timeout) => return Err(ETIMEDOUT),
+            Err(_) => return Err(EIO),
+        };
         if signals & GONE == 0 {
             *lock.held.lock() = Some(Held { shared, service: answer.service, _note: note });
             return Ok(());

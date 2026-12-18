@@ -783,7 +783,21 @@ FILE *tmpfile(void) {
 	MLIBC_CHECK_OR_ENOSYS(mlibc::IsImplemented<Unlinkat>, nullptr);
 
 	int fd = 0;
+#if defined(__silica__)
+	const char *dir = getenv("TMPDIR");
+	if (!dir || !dir[0]) {
+		errno = ENOENT;
+		return nullptr;
+	}
+	char pattern[PATH_MAX];
+	int n = snprintf(pattern, sizeof(pattern), "%s/tmpfile_XXXXXX", dir);
+	if (n < 0 || static_cast<size_t>(n) >= sizeof(pattern)) {
+		errno = ENAMETOOLONG;
+		return nullptr;
+	}
+#else
 	char pattern[] = "/tmp/tmpfile_XXXXXX";
+#endif
 	int res = mlibc::mkostemps(pattern, 0, 0, &fd);
 	if (res)
 		return nullptr;
@@ -802,11 +816,24 @@ FILE *tmpfile(void) {
 char *tmpnam(char *buf) {
 	static thread_local char internalBuffer[L_tmpnam];
 	char *result = buf ? buf : internalBuffer;
+#if defined(__silica__)
+	const char *dir = getenv("TMPDIR");
+	if (!dir || !dir[0]) {
+		errno = ENOENT;
+		return nullptr;
+	}
+#endif
 
 	for (size_t i = 0; i < 100; i++) {
+#if defined(__silica__)
+		int ret = snprintf(result, L_tmpnam, "%s/tmpnam_%06X", dir, rand() & 0xFFFFFF);
+		if (ret < 0 || static_cast<size_t>(ret) >= L_tmpnam)
+			return nullptr;
+#else
 		int ret = snprintf(result, L_tmpnam, "/tmp/tmpnam_%06X", rand() & 0xFFFFFF);
 		if (ret < 18)
 			return nullptr;
+#endif
 
 		int fd;
 		ret = mlibc::sysdep<Open>(result, O_RDONLY, 0666, &fd);
