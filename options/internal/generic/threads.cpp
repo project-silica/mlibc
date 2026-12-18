@@ -114,6 +114,10 @@ int thread_create(struct __mlibc_thread_data **__restrict thread, const struct _
 	// when the stack is allocated. Currently this isn't propagated to the TCB,
 	// but it should be.
 	void *stack = attr.__stackaddr;
+	// A size of 0 asks the system for its own: a size asked for is taken as
+	// it is, even one equal to the default an attribute starts out with.
+	if (!attr.__stacksize_named)
+		attr.__stacksize = 0;
 	if (!IsImplemented<PrepareStack>) {
 		MLIBC_MISSING_SYSDEP();
 		return ENOSYS;
@@ -588,6 +592,7 @@ __mlibc_threadattr::__mlibc_threadattr(const __mlibc_threadattr &other) {
 	__guardsize = other.__guardsize;
 	__stackaddr = other.__stackaddr;
 	__stacksize = other.__stacksize;
+	__stacksize_named = other.__stacksize_named;
 	__detachstate = other.__detachstate;
 	__inheritsched = other.__inheritsched;
 	__scope = other.__scope;
@@ -622,6 +627,7 @@ __mlibc_threadattr &__mlibc_threadattr::operator=(const __mlibc_threadattr &othe
 	__guardsize = other.__guardsize;
 	__stackaddr = other.__stackaddr;
 	__stacksize = other.__stacksize;
+	__stacksize_named = other.__stacksize_named;
 	__detachstate = other.__detachstate;
 	__inheritsched = other.__inheritsched;
 	__scope = other.__scope;
