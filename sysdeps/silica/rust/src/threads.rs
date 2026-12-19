@@ -36,7 +36,9 @@ pub struct Record {
 impl Record {
     /// The thread's own capability.
     pub fn cap(&self) -> Cap {
-        self.thread.as_ref().map_or(silica_rt::slots::THREAD, Thread::cap)
+        self.thread
+            .as_ref()
+            .map_or(silica_rt::slots::THREAD, Thread::cap)
     }
 }
 
@@ -57,8 +59,34 @@ const FUTEX_BUCKETS: usize = 64;
 
 static NEXT_TID: AtomicI32 = AtomicI32::new(2);
 static LIVE_THREADS: AtomicUsize = AtomicUsize::new(1);
-static WAITERS: [SpinLock<Vec<(usize, Ptr)>>; FUTEX_BUCKETS] = [const { SpinLock::new(Vec::new()) }; FUTEX_BUCKETS];
+static LIVE_MAP: SpinLock<Vec<(i32, Cap)>> = SpinLock::new(Vec::new());
+static WAITERS: [SpinLock<Vec<(usize, Ptr)>>; FUTEX_BUCKETS] =
+    [const { SpinLock::new(Vec::new()) }; FUTEX_BUCKETS];
 static DEAD: Lock<Vec<OwnedRec>> = Lock::new(Vec::new());
+
+/// Donate the calling thread's scheduling urgency to the live thread `tid`
+/// (`ThreadControl(3)`) for priority-inheritance futexes.
+pub fn donate_to_tid(tid: i32) {
+    if tid <= 0 {
+        return;
+    }
+    let cap = if tid == 1 {
+        Some(silica_rt::slots::THREAD)
+    } else {
+        let map = LIVE_MAP.lock();
+        map.iter().find(|(t, _)| *t == tid).map(|(_, c)| *c)
+    };
+    if let Some(c) = cap {
+        let _ = sys::thread_donate(c);
+    }
+}
+
+/// Clear any inherited priority boost on the calling thread (`ThreadControl(4)`).
+pub fn clear_my_boost() {
+    if is_ready() {
+        let _ = sys::thread_clear_boost(me().cap());
+    }
+}
 /// Control blocks of threads that are gone and not joined yet.
 static UNJOINED: Lock<Vec<usize>> = Lock::new(Vec::new());
 
@@ -181,11 +209,14 @@ fn new_record(
 
 /// Bootstrap the main thread's `Record` before `mlibc` installs its full `Tcb`.
 pub fn start_main() {
-    let rec = Box::into_raw(new_record(1, None, 0, 0, 0, 0, 0).unwrap_or_else(|| silica_rt::exit(-12)));
+    let rec =
+        Box::into_raw(new_record(1, None, 0, 0, 0, 0, 0).unwrap_or_else(|| silica_rt::exit(-12)));
     let tp = block::thread_pointer();
     // SAFETY: `silica_rt` initialized the main thread's block at `tp`; write `rec` into `block::RUNTIME`.
     unsafe {
-        (tp as *mut usize).byte_offset(block::WORD_AT[block::RUNTIME]).write(rec as usize);
+        (tp as *mut usize)
+            .byte_offset(block::WORD_AT[block::RUNTIME])
+            .write(rec as usize);
     }
 }
 
@@ -223,7 +254,10 @@ pub fn reap_dead(wait_parked: bool) {
                 continue;
             }
             if let Some(t) = &rec.thread {
-                let parked = || sys::inspect_thread(t.cap()).is_ok_and(|info| info.state == sys::THREAD_RECEIVING);
+                let parked = || {
+                    sys::inspect_thread(t.cap())
+                        .is_ok_and(|info| info.state == sys::THREAD_RECEIVING)
+                };
                 if !parked() {
                     if !wait_parked {
                         i += 1;
@@ -266,7 +300,13 @@ extern "C" fn thread_trampoline(rec_addr: usize) -> ! {
     let rec = unsafe { &*(rec_addr as *const Record) };
     if let Some(enter) = rec.enter {
         // SAFETY: `enter` is `__mlibc_enter_thread(entry, user_arg, tcb)`.
-        unsafe { enter(rec.entry as *mut c_void, rec.user_arg as *mut c_void, rec.tcb as *mut c_void) };
+        unsafe {
+            enter(
+                rec.entry as *mut c_void,
+                rec.user_arg as *mut c_void,
+                rec.tcb as *mut c_void,
+            )
+        };
     }
     thread_exit()
 }
@@ -288,9 +328,15 @@ pub fn spawn(
         return Err(EINVAL);
     }
     let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
-    let Some(rec) =
-        new_record(tid, Some(enter), entry as usize, user_arg as usize, tcb as usize, stack_alloc_base as usize, stack_alloc_len)
-    else {
+    let Some(rec) = new_record(
+        tid,
+        Some(enter),
+        entry as usize,
+        user_arg as usize,
+        tcb as usize,
+        stack_alloc_base as usize,
+        stack_alloc_len,
+    ) else {
         if !stack_alloc_base.is_null() && stack_alloc_len != 0 {
             let _ = crate::mem::vm_unmap(stack_alloc_base as *mut u8, stack_alloc_len);
         }
@@ -309,6 +355,7 @@ pub fn spawn(
         // SAFETY: the thread does not run yet, so nothing else uses its record.
         let rec = unsafe { &mut *rec_ptr };
         let thread = rec.thread.insert(thread);
+        LIVE_MAP.lock().push((tid, thread.cap()));
         crate::faults::not_inherited(thread.cap())?;
         thread.run()
     });
@@ -319,6 +366,7 @@ pub fn spawn(
             Ok(tid)
         }
         Err(_) => {
+            LIVE_MAP.lock().retain(|(t, _)| *t != tid);
             LIVE_THREADS.fetch_sub(1, Ordering::AcqRel);
             // SAFETY: thread never ran; clean up record, notification, and allocated stack.
             let mut rec = unsafe { Box::from_raw(rec_ptr) };
@@ -337,6 +385,7 @@ pub fn spawn(
 
 pub fn thread_exit() -> ! {
     let rec = me();
+    LIVE_MAP.lock().retain(|(t, _)| *t != rec.tid);
     rec.exited.store(true, Ordering::Release);
     if LIVE_THREADS.fetch_sub(1, Ordering::AcqRel) == 1 {
         silica_rt::exit(0);
@@ -344,7 +393,8 @@ pub fn thread_exit() -> ! {
     let note = rec.note.cap();
     // The main thread's record, stack and block are the program's own.
     if rec.thread.is_some() {
-        DEAD.lock().push(OwnedRec(rec as *const Record as *mut Record));
+        DEAD.lock()
+            .push(OwnedRec(rec as *const Record as *mut Record));
     }
     // Park permanently in `THREAD_RECEIVING` so `reap_dead` can verify
     // via `inspect_thread` and reclaim the kernel `Thread` + IPC buffer.
@@ -373,7 +423,8 @@ pub fn futex_wait(addr: usize, expected: u32, timeout_ns: Option<u64>) -> i32 {
         let wait = deadline.map_or(Wait::Forever, |d| Wait::Until(d.max(2)));
         let t0 = now();
         let r = sys::recv(me.note.cap(), wait);
-        me.blocked_ns.fetch_add(now().saturating_sub(t0), Ordering::Relaxed);
+        me.blocked_ns
+            .fetch_add(now().saturating_sub(t0), Ordering::Relaxed);
         if me.woken.load(Ordering::Acquire) {
             return 0;
         }
@@ -428,6 +479,7 @@ pub fn sleep_ns(ns: u64) {
     while now() < until {
         let t0 = now();
         let _ = sys::recv(note, Wait::Until(until.max(2)));
-        rec.blocked_ns.fetch_add(now().saturating_sub(t0), Ordering::Relaxed);
+        rec.blocked_ns
+            .fetch_add(now().saturating_sub(t0), Ordering::Relaxed);
     }
 }

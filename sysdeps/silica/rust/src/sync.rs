@@ -22,14 +22,21 @@ unsafe impl<T: Send> Send for SpinLock<T> {}
 
 impl<T> SpinLock<T> {
     pub const fn new(val: T) -> Self {
-        Self { busy: AtomicBool::new(false), val: UnsafeCell::new(val) }
+        Self {
+            busy: AtomicBool::new(false),
+            val: UnsafeCell::new(val),
+        }
     }
 
     pub fn lock(&self) -> SpinGuard<'_, T> {
         let mut spins = 0u32;
-        while self.busy.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        while self
+            .busy
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             spins = spins.wrapping_add(1);
-            if spins < 32 {
+            if spins < 8 {
                 core::hint::spin_loop();
             } else {
                 silica_rt::sys::yield_now();
@@ -63,10 +70,24 @@ impl<T> Drop for SpinGuard<'_, T> {
 }
 
 const UNLOCKED: u32 = 0;
-const LOCKED_UNCONTENDED: u32 = 1;
-const LOCKED_CONTENDED: u32 = 2;
+const CONTENDED_BIT: u32 = 0x8000_0000;
+const OWNER_MASK: u32 = !CONTENDED_BIT;
 
-/// Futex-backed mutual exclusion lock.
+#[inline]
+fn my_owner_tag() -> u32 {
+    let tid = (crate::threads::gettid() as u32) & OWNER_MASK;
+    if tid == 0 { 1 } else { tid }
+}
+
+/// Priority-inheritance futex-backed mutual exclusion lock.
+///
+/// State word encoding:
+/// - `0`: unlocked
+/// - `owner_tid`: locked uncontended (zero-syscall acquire/release fast path)
+/// - `owner_tid | CONTENDED_BIT`: locked with one or more waiters; waiters
+///   donate their scheduling urgency to `owner_tid` via `ThreadControl(3)`
+///   before parking so deadline/high-weight threads never suffer priority
+///   inversion behind lower-priority lock holders.
 pub struct Lock<T> {
     state: AtomicU32,
     val: UnsafeCell<T>,
@@ -79,58 +100,72 @@ unsafe impl<T: Send> Send for Lock<T> {}
 
 impl<T> Lock<T> {
     pub const fn new(val: T) -> Self {
-        Self { state: AtomicU32::new(UNLOCKED), val: UnsafeCell::new(val) }
+        Self {
+            state: AtomicU32::new(UNLOCKED),
+            val: UnsafeCell::new(val),
+        }
     }
 
     pub fn lock(&self) -> Guard<'_, T> {
+        let me = my_owner_tag();
         if self
             .state
-            .compare_exchange(UNLOCKED, LOCKED_UNCONTENDED, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(UNLOCKED, me, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            self.lock_contended();
+            self.lock_contended(me);
         }
         Guard(self)
     }
 
     /// The lock if nobody has it.
     pub fn try_lock(&self) -> Option<Guard<'_, T>> {
+        let me = my_owner_tag();
         self.state
-            .compare_exchange(UNLOCKED, LOCKED_UNCONTENDED, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(UNLOCKED, me, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
             .then(|| Guard(self))
     }
 
     #[cold]
-    fn lock_contended(&self) {
+    fn lock_contended(&self, me: u32) {
         let mut spins = 0u32;
         loop {
             let s = self.state.load(Ordering::Relaxed);
             if s == UNLOCKED {
                 if self
                     .state
-                    .compare_exchange_weak(UNLOCKED, LOCKED_CONTENDED, Ordering::Acquire, Ordering::Relaxed)
+                    .compare_exchange_weak(
+                        UNLOCKED,
+                        me | CONTENDED_BIT,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    )
                     .is_ok()
                 {
                     return;
                 }
                 continue;
             }
-            if spins < 16 {
+            if spins < 8 {
                 spins += 1;
                 core::hint::spin_loop();
                 continue;
             }
-            if s == LOCKED_UNCONTENDED {
-                let _ = self.state.compare_exchange(
-                    LOCKED_UNCONTENDED,
-                    LOCKED_CONTENDED,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
+            let contended = s | CONTENDED_BIT;
+            if s & CONTENDED_BIT == 0 {
+                if self
+                    .state
+                    .compare_exchange(s, contended, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err()
+                {
+                    continue;
+                }
             }
             if crate::threads::is_ready() {
-                let _ = crate::threads::futex_wait(self.state.as_ptr() as usize, LOCKED_CONTENDED, None);
+                let owner_tid = (contended & OWNER_MASK) as i32;
+                crate::threads::donate_to_tid(owner_tid);
+                let _ = crate::threads::futex_wait(self.state.as_ptr() as usize, contended, None);
             } else {
                 silica_rt::sys::yield_now();
             }
@@ -163,7 +198,9 @@ impl<T> DerefMut for Guard<'_, T> {
 
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
-        if self.0.state.swap(UNLOCKED, Ordering::Release) == LOCKED_CONTENDED && crate::threads::is_ready() {
+        let prev = self.0.state.swap(UNLOCKED, Ordering::Release);
+        if prev & CONTENDED_BIT != 0 && crate::threads::is_ready() {
+            crate::threads::clear_my_boost();
             let _ = crate::threads::futex_wake(self.0.state.as_ptr() as usize, false);
         }
     }
