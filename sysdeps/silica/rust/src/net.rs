@@ -13,8 +13,8 @@ use silica_net::udp::{
     self, DEFAULT_RING_BITS, Failure as UdpFailure, SockAddr as UdpSockAddr, UdpSocket,
 };
 use silica_protocols::net::dns::{self as dns_proto, Error as DnsError, QueryKind};
-use silica_protocols::net::tcp::{Error as TcpError, SockAddr as TcpSockAddr, TcpOptions};
-use silica_protocols::net::udp::Error as UdpError;
+use silica_protocols::net::tcp::{Error as TcpError, SockAddr as TcpSockAddr, TcpOptions, TcpOptionsV2};
+use silica_protocols::net::udp::{Error as UdpError, UdpOptions};
 use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
 use silica_rt::mem::Object;
 use silica_rt::slots;
@@ -150,6 +150,8 @@ struct SockOpts {
     keepidle_s: u32,
     keepintvl_s: u32,
     keepcnt: u32,
+    rcvbuf_bytes: u32,
+    sndbuf_bytes: u32,
     ttl: u32,
     only_v6: bool,
     linger: linger,
@@ -164,6 +166,8 @@ impl Default for SockOpts {
             keepidle_s: 7200,
             keepintvl_s: 75,
             keepcnt: 9,
+            rcvbuf_bytes: 32 * 1024,
+            sndbuf_bytes: 32 * 1024,
             ttl: 64,
             only_v6: false,
             linger: linger { l_onoff: 0, l_linger: 0 },
@@ -172,6 +176,7 @@ impl Default for SockOpts {
 }
 
 impl SockOpts {
+    #[allow(dead_code)]
     fn to_tcp_options(self) -> TcpOptions {
         TcpOptions {
             nodelay: self.nodelay,
@@ -179,6 +184,38 @@ impl SockOpts {
             keepidle_s: self.keepidle_s,
             keepintvl_s: self.keepintvl_s,
             keepcnt: self.keepcnt,
+        }
+    }
+
+    fn to_tcp_options_v2(self) -> TcpOptionsV2 {
+        TcpOptionsV2 {
+            nodelay: self.nodelay,
+            keepalive: self.keepalive,
+            keepidle_s: self.keepidle_s,
+            keepintvl_s: self.keepintvl_s,
+            keepcnt: self.keepcnt,
+            rcvbuf_bytes: self.rcvbuf_bytes,
+            sndbuf_bytes: self.sndbuf_bytes,
+            reuse_addr: self.reuseaddr,
+            ttl: self.ttl.clamp(1, 255) as u8,
+            ipv6_only: self.only_v6,
+            dscp_tos: 0,
+            user_timeout_ms: 0,
+            linger_s: if self.linger.l_onoff != 0 { self.linger.l_linger } else { -1 },
+            dont_fragment: false,
+            ecn: false,
+        }
+    }
+
+    fn to_udp_options(self) -> UdpOptions {
+        UdpOptions {
+            rcvbuf_bytes: self.rcvbuf_bytes,
+            sndbuf_bytes: self.sndbuf_bytes,
+            reuse_addr: self.reuseaddr,
+            ttl: self.ttl.clamp(1, 255) as u8,
+            ipv6_only: self.only_v6,
+            dscp_tos: 0,
+            dont_fragment: false,
         }
     }
 }
@@ -782,12 +819,12 @@ fn poll_connect_progress(s: &mut Socket) -> Result<bool, i32> {
     if established {
         let loc_copy = *local;
         let rem_copy = *peer;
-        let opts = s.opts.to_tcp_options();
+        let opts = s.opts.to_tcp_options_v2();
         let State::TcpConnecting { s: st, .. } = core::mem::replace(&mut s.state, State::Done)
         else {
             return Ok(true);
         };
-        let _ = with_tcp(|t| t.set_options(&st, opts).map_err(failure));
+        let _ = with_tcp(|t| t.set_options_v2(&st, opts).map_err(failure));
         s.state = State::TcpConnected {
             s: st,
             local: loc_copy,
@@ -1305,7 +1342,10 @@ pub unsafe fn setsockopt(
         match (level, name) {
             (SOL_SOCKET, SO_RCVTIMEO) => s.read_timeout = read_tv()?,
             (SOL_SOCKET, SO_SNDTIMEO) => s.write_timeout = read_tv()?,
-            (SOL_SOCKET, SO_REUSEADDR) => s.opts.reuseaddr = read_i32()? != 0,
+            (SOL_SOCKET, SO_REUSEADDR) => {
+                s.opts.reuseaddr = read_i32()? != 0;
+                push_tcp_opts = true;
+            }
             (SOL_SOCKET, SO_KEEPALIVE) => {
                 s.opts.keepalive = read_i32()? != 0;
                 push_tcp_opts = true;
@@ -1316,9 +1356,23 @@ pub unsafe fn setsockopt(
                 }
                 // SAFETY: caller's `linger` buffer.
                 s.opts.linger = unsafe { (v as *const linger).read_unaligned() };
+                push_tcp_opts = true;
             }
-            (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => {
-                let _ = read_i32()?;
+            (SOL_SOCKET, SO_SNDBUF) => {
+                let sz = read_i32()?;
+                if sz <= 0 {
+                    return Err(EINVAL);
+                }
+                s.opts.sndbuf_bytes = sz as u32;
+                push_tcp_opts = true;
+            }
+            (SOL_SOCKET, SO_RCVBUF) => {
+                let sz = read_i32()?;
+                if sz <= 0 {
+                    return Err(EINVAL);
+                }
+                s.opts.rcvbuf_bytes = sz as u32;
+                push_tcp_opts = true;
             }
             (IPPROTO_TCP, TCP_NODELAY) => {
                 s.opts.nodelay = read_i32()? != 0;
@@ -1354,21 +1408,28 @@ pub unsafe fn setsockopt(
                     return Err(EINVAL);
                 }
                 s.opts.ttl = t as u32;
+                push_tcp_opts = true;
             }
             (IPPROTO_IPV6, IPV6_V6ONLY) => {
                 if s.domain != AF_INET6 {
                     return Err(ENOPROTOOPT);
                 }
                 s.opts.only_v6 = read_i32()? != 0;
+                push_tcp_opts = true;
             }
             _ => return Err(ENOPROTOOPT),
         }
         if push_tcp_opts {
-            if let State::TcpConnected { s: stream, .. } | State::TcpConnecting { s: stream, .. } =
-                &s.state
-            {
-                let opts = s.opts.to_tcp_options();
-                let _ = with_tcp(|t| t.set_options(stream, opts).map_err(failure));
+            let tcp_v2 = s.opts.to_tcp_options_v2();
+            let udp_o = s.opts.to_udp_options();
+            match &mut s.state {
+                State::TcpConnected { s: stream, .. } | State::TcpConnecting { s: stream, .. } => {
+                    let _ = with_tcp(|t| t.set_options_v2(stream, tcp_v2).map_err(failure));
+                }
+                State::Udp { sock: Some(u), .. } => {
+                    let _ = u.set_options(udp_o);
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -1397,7 +1458,8 @@ pub unsafe fn getsockopt(
         (SOL_SOCKET, SO_DOMAIN) => Ok(Val::Int(s.domain)),
         (SOL_SOCKET, SO_PROTOCOL) => Ok(Val::Int(if s.sock_type == SOCK_STREAM { IPPROTO_TCP } else { IPPROTO_UDP })),
         (SOL_SOCKET, SO_ACCEPTCONN) => Ok(Val::Int(i32::from(matches!(s.state, State::TcpListening { .. })))),
-        (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => Ok(Val::Int(32 * 1024)),
+        (SOL_SOCKET, SO_SNDBUF) => Ok(Val::Int(s.opts.sndbuf_bytes as i32)),
+        (SOL_SOCKET, SO_RCVBUF) => Ok(Val::Int(s.opts.rcvbuf_bytes as i32)),
         (SOL_SOCKET, SO_ERROR) => {
             if matches!(s.state, State::TcpConnecting { .. }) {
                 let _ = poll_connect_progress(s);
