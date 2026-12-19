@@ -87,7 +87,13 @@ struct VaSpace {
 
 impl VaSpace {
     const fn new() -> Self {
-        Self { initialized: false, aslr_base: VA_BASE, free: BTreeMap::new(), vmas: BTreeMap::new(), chunks: BTreeMap::new() }
+        Self {
+            initialized: false,
+            aslr_base: VA_BASE,
+            free: BTreeMap::new(),
+            vmas: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+        }
     }
 
     fn ensure_init(&mut self) {
@@ -148,7 +154,8 @@ impl VaSpace {
             }
             None
         };
-        let (f_start, f_len, aligned, end) = find_from(self.aslr_base).or_else(|| find_from(VA_BASE))?;
+        let (f_start, f_len, aligned, end) =
+            find_from(self.aslr_base).or_else(|| find_from(VA_BASE))?;
         self.carve_free(f_start, f_len, aligned, end);
         Some(aligned)
     }
@@ -171,8 +178,13 @@ impl VaSpace {
         }
         let s = start.max(VA_BASE);
         let e = end.min(VA_END);
-        let overlapping: Vec<(usize, usize)> =
-            self.free.range(..e).rev().take_while(|&(&fs, &fl)| fs + fl > s).map(|(&fs, &fl)| (fs, fl)).collect();
+        let overlapping: Vec<(usize, usize)> = self
+            .free
+            .range(..e)
+            .rev()
+            .take_while(|&(&fs, &fl)| fs + fl > s)
+            .map(|(&fs, &fl)| (fs, fl))
+            .collect();
         for (fs, fl) in overlapping {
             self.free.remove(&fs);
             let fe = fs + fl;
@@ -223,7 +235,12 @@ impl VaSpace {
     /// what it holds, mapped as it was or, if even that cannot be had back,
     /// kept unmapped: never refilled.
     fn split_chunk_at(&mut self, va: usize, prot: i32) -> Result<(), i32> {
-        let Some((&c_start, c_len)) = self.chunks.range(..va).next_back().map(|(k, v)| (k, v.size())) else {
+        let Some((&c_start, c_len)) = self
+            .chunks
+            .range(..va)
+            .next_back()
+            .map(|(k, v)| (k, v.size()))
+        else {
             return Ok(());
         };
         let c_end = c_start + c_len;
@@ -241,7 +258,14 @@ impl VaSpace {
                     destroy_pieces(pieces);
                     return Err(ENOMEM);
                 };
-                pieces.push((cur, FrameChunk { obj, bits, mapped: false }));
+                pieces.push((
+                    cur,
+                    FrameChunk {
+                        obj,
+                        bits,
+                        mapped: false,
+                    },
+                ));
                 cur += 1usize << bits;
             }
         }
@@ -290,7 +314,12 @@ impl VaSpace {
     /// mapped), mapping them at the same offsets from `scratch` and, if the
     /// chunk is not mapped, the chunk itself at `scratch` plus its size.
     /// Leaves everything unmapped again but the chunk, as it was.
-    fn copy_into_pieces(&mut self, c_start: usize, scratch: usize, pieces: &mut [(usize, FrameChunk)]) -> Result<(), i32> {
+    fn copy_into_pieces(
+        &mut self,
+        c_start: usize,
+        scratch: usize,
+        pieces: &mut [(usize, FrameChunk)],
+    ) -> Result<(), i32> {
         let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
         let chunk = &self.chunks[&c_start];
         let c_len = chunk.size();
@@ -304,10 +333,12 @@ impl VaSpace {
             let at = scratch + c_len;
             // SAFETY: the chunk is not mapped anywhere; this maps it at
             // scratch addresses only this function uses.
-            silica_rt::mem::map_growing(chunk.obj.cap(), at, Rights::READ).map_err(|e| match e {
-                sys::Error::NoMemory => ENOMEM,
-                _ => EINVAL,
-            })?;
+            silica_rt::mem::map_growing(chunk.obj.cap(), at, Rights::READ).map_err(
+                |e| match e {
+                    sys::Error::NoMemory => ENOMEM,
+                    _ => EINVAL,
+                },
+            )?;
             at
         };
         let mut result = Ok(());
@@ -321,7 +352,11 @@ impl VaSpace {
             // bytes and the piece writable at `scratch + off` for its size,
             // which ends within `c_len`; the two ranges do not overlap.
             unsafe {
-                core::ptr::copy_nonoverlapping((src + off) as *const u8, (scratch + off) as *mut u8, piece.size());
+                core::ptr::copy_nonoverlapping(
+                    (src + off) as *const u8,
+                    (scratch + off) as *mut u8,
+                    piece.size(),
+                );
             }
             piece.unmap_if_mapped();
         }
@@ -412,7 +447,11 @@ impl VaSpace {
                     return Err(ENOMEM);
                 }
             };
-            let mut chunk = FrameChunk { obj, bits, mapped: false };
+            let mut chunk = FrameChunk {
+                obj,
+                bits,
+                mapped: false,
+            };
             if let Err(e) = chunk.map_with(cur, rights) {
                 chunk.destroy();
                 for k in created {
@@ -565,7 +604,14 @@ pub fn anon_free(ptr: *mut u8, size: usize) -> Result<(), i32> {
 
 // ---- Frame-backed VMA syscalls ----------------------------------------------
 
-pub fn vm_map(hint: *mut u8, size: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> Result<*mut u8, i32> {
+pub fn vm_map(
+    hint: *mut u8,
+    size: usize,
+    prot: i32,
+    flags: i32,
+    fd: i32,
+    offset: i64,
+) -> Result<*mut u8, i32> {
     if size == 0 {
         return Err(EINVAL);
     }
@@ -610,21 +656,39 @@ pub fn vm_map(hint: *mut u8, size: usize, prot: i32, flags: i32, fd: i32, offset
             vm.reserve_va_range(hint_addr, end);
             hint_addr
         } else {
-            let align = if aligned_len >= (1 << LARGE_BITS) { 1 << LARGE_BITS } else { PAGE_SIZE };
+            let align = if aligned_len >= (1 << LARGE_BITS) {
+                1 << LARGE_BITS
+            } else {
+                PAGE_SIZE
+            };
             vm.alloc_va(aligned_len, align, hint_addr).ok_or(ENOMEM)?
         };
         let end = s + aligned_len;
 
         // For file-backed mappings, map RW first so we can populate bytes outside VMA lock
         // (or fill inside before applying final W^X rights).
-        let initial_rights = if !is_anon { Some(Rights(Rights::READ.0 | Rights::WRITE.0)) } else { prot_to_rights(prot) };
+        let initial_rights = if !is_anon {
+            Some(Rights(Rights::READ.0 | Rights::WRITE.0))
+        } else {
+            prot_to_rights(prot)
+        };
         if let Some(r) = initial_rights {
             if let Err(e) = vm.map_fresh_frames(s, end, r) {
                 vm.release_va_range(s, end);
                 return Err(e);
             }
         }
-        vm.vmas.insert(s, Vma { end, prot: if is_anon { prot } else { PROT_READ | PROT_WRITE } });
+        vm.vmas.insert(
+            s,
+            Vma {
+                end,
+                prot: if is_anon {
+                    prot
+                } else {
+                    PROT_READ | PROT_WRITE
+                },
+            },
+        );
         s
     };
 
@@ -719,11 +783,12 @@ pub fn vm_protect(ptr: *mut u8, size: usize, prot: i32) -> Result<(), i32> {
         if mapped {
             // SAFETY: `[seg_s, seg_e)` is backed by mapped user frames in this
             // process's `VaSpace`; `protect_growing` enforces W^X atomically.
-            unsafe { silica_rt::mem::protect_growing(seg_s, seg_e - seg_s, target_rights) }.map_err(|e| match e {
-                sys::Error::NoMemory => ENOMEM,
-                sys::Error::NoRights => EACCES,
-                _ => EINVAL,
-            })?;
+            unsafe { silica_rt::mem::protect_growing(seg_s, seg_e - seg_s, target_rights) }
+                .map_err(|e| match e {
+                    sys::Error::NoMemory => ENOMEM,
+                    sys::Error::NoRights => EACCES,
+                    _ => EINVAL,
+                })?;
         } else if target_rights != Rights::NONE {
             // Legacy unmapped chunk: split boundaries only if partially covered,
             // then map with `target_rights`.
@@ -787,6 +852,84 @@ pub fn vm_madvise(ptr: *mut u8, size: usize, advice: i32) -> Result<(), i32> {
             }
         }
     }
-    let _ = silica_rt::mem::trim();
+    let _ = silica_rt::mem::trim_leases();
     Ok(())
+}
+
+/// Fixed app grant slot for `silica.system.Pressure` (`sessiond` `SLOT_PRESSURE = 21`).
+const APP_SLOT_PRESSURE: u64 = silica_rt::slots::FIRST_GRANT + 21;
+const MAX_LEASES: usize = 16;
+
+static PRESSURE_CAP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static LEASE_NOTE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static LEASE_TABLE: Lock<[(u64, u64); MAX_LEASES]> = Lock::new([(0, 0); MAX_LEASES]);
+
+/// Initialize runtime elastic `MemoryLease` hooks when launched as an app with
+/// a granted `silica.system.Pressure` capability.
+pub fn init_leases() {
+    if silica_rt::option("app_id").is_none() {
+        return;
+    }
+    if matches!(
+        sys::inspect_slot(silica_rt::slots::SPACE, APP_SLOT_PRESSURE),
+        Ok(Some(s)) if s.ty == ObjectType::Endpoint
+    ) {
+        if let Ok(note) = Object::new(ObjectType::Notification, 0) {
+            LEASE_NOTE.store(note.cap().0, core::sync::atomic::Ordering::Release);
+            core::mem::forget(note);
+            PRESSURE_CAP.store(APP_SLOT_PRESSURE, core::sync::atomic::Ordering::Release);
+            silica_rt::mem::set_lease_hooks(Some(lease_acquire), Some(lease_release));
+        }
+    }
+}
+
+fn lease_acquire(bits: u8) -> Option<(sys::Cap, u8)> {
+    let ep = PRESSURE_CAP.load(core::sync::atomic::Ordering::Acquire);
+    let note = LEASE_NOTE.load(core::sync::atomic::Ordering::Acquire);
+    if ep == 0 || note == 0 {
+        return None;
+    }
+    let note_cap = silica_rt::ipc::Handle::mint(sys::Cap(note), sys::Rights::WRITE, 0);
+    let mut client = silica_protocols::system::pressure::Client::<
+        silica_rt::ipc::Channel,
+        silica_rt::ipc::Handle,
+    >::from(silica_rt::ipc::Channel::new(sys::Cap(ep)));
+    let rep = client.acquire_lease(bits, note_cap).ok()?;
+    let ut_cap = rep.untyped.into_cap();
+    let mut tbl = LEASE_TABLE.lock();
+    for entry in tbl.iter_mut() {
+        if entry.0 == 0 {
+            *entry = (ut_cap.0, rep.lease_id);
+            break;
+        }
+    }
+    Some((ut_cap, bits))
+}
+
+fn lease_release(ut: sys::Cap, _bits: u8) {
+    let lease_id = {
+        let mut tbl = LEASE_TABLE.lock();
+        let mut found = 0u64;
+        for entry in tbl.iter_mut() {
+            if entry.0 == ut.0 {
+                found = entry.1;
+                *entry = (0, 0);
+                break;
+            }
+        }
+        found
+    };
+    let _ = unsafe { sys::cap_revoke(ut) };
+    let _ = unsafe { sys::cap_delete(ut) };
+    silica_rt::ipc::release_slot(ut.0);
+    if lease_id != 0 {
+        let ep = PRESSURE_CAP.load(core::sync::atomic::Ordering::Acquire);
+        if ep != 0 {
+            let mut client = silica_protocols::system::pressure::Client::<
+                silica_rt::ipc::Channel,
+                silica_rt::ipc::Handle,
+            >::from(silica_rt::ipc::Channel::new(sys::Cap(ep)));
+            let _ = client.release_lease(lease_id);
+        }
+    }
 }
