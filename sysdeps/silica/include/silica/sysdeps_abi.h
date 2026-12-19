@@ -87,6 +87,7 @@ int32_t __silica_sys_fault_handle_ex(
 );
 int32_t __silica_sys_thread_setname(int32_t tid, const char *name);
 int32_t __silica_sys_thread_getname(int32_t tid, char *buf, size_t len);
+void __silica_sys_cpu_features(uint64_t out[4]);
 
 /* Capability-scoped filesystem and descriptors */
 int32_t __silica_sys_openat(int32_t dirfd, const char *path, int32_t flags, uint32_t mode, int32_t *fd_out);

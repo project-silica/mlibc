@@ -264,6 +264,7 @@ fn install_headers(mlibc_root: &Path, sysroot_inc: &Path) {
     }
     // Of what is Silica's alone, what programs use (the rest is between the
     // C library's halves).
+    install(mlibc_root.join("sysdeps/silica/include/silica/cpu.h"), Path::new("silica/cpu.h"));
     install(mlibc_root.join("sysdeps/silica/include/silica/fault.h"), Path::new("silica/fault.h"));
     install(mlibc_root.join("sysdeps/silica/include/silica/flock.h"), Path::new("silica/flock.h"));
     install(mlibc_root.join("sysdeps/silica/include/silica/futex.h"), Path::new("silica/futex.h"));
@@ -632,6 +633,7 @@ fn collect_sources(arch: Arch, mlibc_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>
         PathBuf::from("sysdeps/silica/generic/entry.cpp"),
         PathBuf::from("sysdeps/silica/generic/sysdeps.cpp"),
         PathBuf::from("sysdeps/silica/generic/thread.cpp"),
+        PathBuf::from("sysdeps/silica/generic/cpu.cpp"),
     ];
     if arch == Arch::X86_64 {
         libc_cpp_and_s.push(PathBuf::from("options/internal/x86_64/assembly-asserts.cpp"));
@@ -1041,6 +1043,7 @@ fn main() {
     dyn_rtld_srcs.push(PathBuf::from("options/internal/gcc/guard-abi.cpp"));
     dyn_rtld_srcs.push(PathBuf::from("options/internal/generic/allocator.cpp"));
     dyn_rtld_srcs.push(PathBuf::from("options/internal/generic/debug.cpp"));
+    dyn_rtld_srcs.push(PathBuf::from("sysdeps/silica/generic/cpu.cpp"));
     dyn_rtld_srcs.push(PathBuf::from("options/internal/generic/ensure.cpp"));
     dyn_rtld_srcs.push(PathBuf::from("options/internal/generic/essential.cpp"));
     dyn_rtld_srcs.push(PathBuf::from("options/internal/generic/frigg.cpp"));

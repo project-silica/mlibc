@@ -607,7 +607,7 @@ extern "C" void *interpreterMain(uintptr_t *entry_stack) {
 //
 // This is not necessary on a custom Linux toolchain and is purely an artifact of
 // using the host toolchain.
-#if defined(__aarch64__) && defined(__gnu_linux__)
+#if defined(__aarch64__) && (defined(__gnu_linux__) || defined(__silica__))
 	for (size_t i = 0; i < num_ldso_ctors; i++) {
 		if(rtldConfig.debug)
 			mlibc::infoLogger() << "ldso: Running own constructor at "
@@ -1236,7 +1236,7 @@ uintptr_t *rtld_auxvector() {
 // using the host toolchain.
 
 // __gnu_linux__ is the define checked by libgcc
-#if defined(__aarch64__) && defined(__gnu_linux__) && !defined(MLIBC_STATIC_BUILD)
+#if defined(__aarch64__) && (defined(__gnu_linux__) || defined(__silica__)) && !defined(MLIBC_STATIC_BUILD)
 
 extern "C" unsigned long __getauxval(unsigned long type) {
 	auto aux = rtld_auxvector();

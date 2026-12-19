@@ -107,6 +107,23 @@ pub fn init(info: &'static ProcessInfo) {
     PROCESS_INFO.store(info as *const ProcessInfo as *mut ProcessInfo, Ordering::Release);
 }
 
+/// Export the kernel-sanitized lowest-common-denominator CPU ISA feature block
+/// directly from `ProcessInfo::cpu_features` (zero syscalls).
+///
+/// Consumed by `<silica/cpu.h>`, `compiler-rt` (`__aarch64_have_lse_atomics`
+/// and FMV), and crypto/SIMD runtimes (BoringSSL, NSS, Skia, V8, SpiderMonkey).
+#[unsafe(no_mangle)]
+pub extern "C" fn __silica_sys_cpu_features(out: *mut u64) {
+    if out.is_null() {
+        return;
+    }
+    let feats = process_info().map_or([0u64; 4], |i| i.cpu_features);
+    // SAFETY: caller passes a valid writable `uint64_t out[4]` buffer per `<silica/cpu.h>`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(feats.as_ptr(), out, 4);
+    }
+}
+
 pub fn main_stack_info() -> Option<(usize, usize)> {
     let info = process_info()?;
     if info.stack_base != 0 && info.stack_size != 0 {
