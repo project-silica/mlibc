@@ -377,6 +377,8 @@ int Sysdeps<Fcntl>::operator()(int fd, int request, va_list args, int *result) {
 	int64_t arg = 0;
 	if (request == F_DUPFD || request == F_DUPFD_CLOEXEC || request == F_SETFD || request == F_SETFL)
 		arg = va_arg(args, int);
+	else if (request == F_GETLK || request == F_SETLK || request == F_SETLKW)
+		arg = static_cast<int64_t>(reinterpret_cast<intptr_t>(va_arg(args, void *)));
 	return __silica_sys_fcntl(fd, request, arg, result);
 }
 

@@ -333,6 +333,7 @@ pub fn fcntl(fd: i32, cmd: i32, arg: i64) -> Result<i32, i32> {
                 _ => Ok(0),
             }
         }
+        F_GETLK | F_SETLK | F_SETLKW => crate::flock::fcntl_lock(fd, cmd, arg as usize as *mut flock),
         _ => Err(EINVAL),
     }
 }

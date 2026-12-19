@@ -79,7 +79,23 @@ pub const F_GETFD: c_int = 3;
 pub const F_SETFD: c_int = 4;
 pub const F_GETFL: c_int = 5;
 pub const F_SETFL: c_int = 6;
+pub const F_GETLK: c_int = 7;
+pub const F_SETLK: c_int = 8;
+pub const F_SETLKW: c_int = 9;
+pub const F_RDLCK: c_short = 0;
+pub const F_WRLCK: c_short = 1;
+pub const F_UNLCK: c_short = 2;
 pub const FD_CLOEXEC: c_int = 1;
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct flock {
+    pub l_type: c_short,
+    pub l_whence: c_short,
+    pub l_start: off_t,
+    pub l_len: off_t,
+    pub l_pid: pid_t,
+}
 
 pub const LOCK_SH: c_int = 1;
 pub const LOCK_EX: c_int = 2;

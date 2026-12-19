@@ -28,6 +28,7 @@
 #include <mutex>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <numeric>
 #include <poll.h>
 #include <pthread.h>
@@ -698,6 +699,79 @@ int main() {
 				flock(lfd, LOCK_UN) == 0;
 			if (lfd >= 0) close(lfd);
 			check("silica_flock_timed acquires and releases lock", lock_ok);
+		}
+		{
+			/* Wave 4A: shared lock succeeds on RO grant; exclusive lock fails EACCES. */
+			int rfd = open("/ro/readme.txt", O_RDONLY);
+			bool ro_sh_ok = rfd >= 0 && flock(rfd, LOCK_SH | LOCK_NB) == 0;
+			bool ro_ex_denied = false;
+			if (rfd >= 0) {
+				flock(rfd, LOCK_UN);
+				errno = 0;
+				ro_ex_denied = (flock(rfd, LOCK_EX | LOCK_NB) != 0 && errno == EACCES);
+				close(rfd);
+			}
+			check("Wave 4A: flock(LOCK_SH) succeeds on RO grant", ro_sh_ok);
+			check("Wave 4A: flock(LOCK_EX) fails EACCES on RO grant", ro_ex_denied);
+		}
+		{
+			/* Wave 4A: POSIX fcntl byte-range advisory locks (SQLite WAL lock bytes). */
+			int f1 = open("/work/cxx_out.txt", O_RDWR);
+			int f2 = open("/work/cxx_out.txt", O_RDWR);
+			bool br_ok = false;
+			if (f1 >= 0 && f2 >= 0) {
+				struct flock fl{};
+				fl.l_type = F_WRLCK;
+				fl.l_whence = SEEK_SET;
+				fl.l_start = 0x40000001; /* RESERVED byte */
+				fl.l_len = 1;
+				bool r1 = fcntl(f1, F_SETLK, &fl) == 0;
+				struct flock fl2{};
+				fl2.l_type = F_RDLCK;
+				fl2.l_whence = SEEK_SET;
+				fl2.l_start = 0x40000002; /* SHARED range */
+				fl2.l_len = 510;
+				bool r2 = fcntl(f2, F_SETLK, &fl2) == 0;
+				/* Conflicting exclusive lock on SHARED range from f1 must fail EAGAIN. */
+				struct flock conflict = fl2;
+				conflict.l_type = F_WRLCK;
+				errno = 0;
+				bool r3 = (fcntl(f1, F_SETLK, &conflict) != 0 && (errno == EAGAIN || errno == EACCES));
+				/* F_GETLK probe reports conflict on SHARED range. */
+				struct flock probe = fl2;
+				probe.l_type = F_WRLCK;
+				bool r4 = (fcntl(f1, F_GETLK, &probe) == 0 && probe.l_type != F_UNLCK);
+				/* Unlock f2 and retry f1 exclusive lock -> succeeds! */
+				fl2.l_type = F_UNLCK;
+				bool r5 = fcntl(f2, F_SETLK, &fl2) == 0;
+				bool r6 = fcntl(f1, F_SETLK, &conflict) == 0;
+				br_ok = r1 && r2 && r3 && r4 && r5 && r6;
+			}
+			if (f1 >= 0) close(f1);
+			if (f2 >= 0) close(f2);
+			check("Wave 4A: fcntl(F_SETLK/F_GETLK) SQLite byte-range locks", br_ok);
+		}
+		{
+			/* Wave 4D: TCP & UDP setsockopt/getsockopt backed by netd v2/v3 options. */
+			int ts = socket(AF_INET, SOCK_STREAM, 0);
+			int us = socket(AF_INET, SOCK_DGRAM, 0);
+			bool opts_ok = false;
+			if (ts >= 0 && us >= 0) {
+				int one = 1, ttl = 42, buf = 65536, got_ttl = 0, got_buf = 0, got_nd = -1;
+				socklen_t gl = sizeof(int);
+				bool a = setsockopt(ts, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0 &&
+				         setsockopt(ts, IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl)) == 0 &&
+				         setsockopt(ts, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf)) == 0 &&
+				         getsockopt(ts, IPPROTO_TCP, TCP_NODELAY, &got_nd, &gl) == 0 && got_nd == 1 &&
+				         getsockopt(ts, IPPROTO_IP, IP_TTL, &got_ttl, &gl) == 0 && got_ttl == 42 &&
+				         getsockopt(ts, SOL_SOCKET, SO_RCVBUF, &got_buf, &gl) == 0 && got_buf == 65536;
+				bool b = setsockopt(us, IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl)) == 0 &&
+				         setsockopt(us, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf)) == 0;
+				opts_ok = a && b;
+			}
+			if (ts >= 0) close(ts);
+			if (us >= 0) close(us);
+			check("Wave 4D: TCP/UDP setsockopt/getsockopt round-trip", opts_ok);
 		}
 		{
 			std::ifstream esc("../given.txt");

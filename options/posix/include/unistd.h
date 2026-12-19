@@ -369,7 +369,7 @@ int lchown(const char *__path, uid_t __uid, gid_t __gid);
 int link(const char *__oldpath, const char *__newpath);
 int linkat(int __olddirfd, const char *__oldpath, int __newdirfd, const char *__newpath, int __flags);
 
-#if (defined(_DEFAULT_SOURCE) || __MLIBC_XOPEN >= 500) && !defined(__silica__)
+#if defined(_DEFAULT_SOURCE) || __MLIBC_XOPEN >= 500
 #define F_LOCK 1
 #define F_TEST 2
 #define F_TLOCK 3
