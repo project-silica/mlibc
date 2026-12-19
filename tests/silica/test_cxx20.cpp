@@ -34,6 +34,7 @@
 #include <random>
 #include <semaphore>
 #include <signal.h>
+#include <silica/cpu.h>
 #include <silica/fault.h>
 #include <silica/flock.h>
 #include <spawn.h>
@@ -625,7 +626,37 @@ int main() {
 		check("getnameinfo(192.0.2.1) falls back cleanly to numeric",
 			gni_ext == 0 && std::strcmp(hbuf, "192.0.2.1") == 0 && std::strcmp(sbuf, "443") == 0);
 
-		/* 8. Silica-native fault continuation (<silica/fault.h>) & deleted POSIX ENOSYS */
+		/* 8. Silica-native fault continuation (<silica/fault.h>), CPU features (<silica/cpu.h>), & deleted POSIX ENOSYS */
+		{
+			uint64_t cf[4] = {0, 0, 0, 0};
+			__silica_cpu_features(cf);
+			check("__silica_cpu_features returns non-zero ISA words", (cf[0] | cf[1] | cf[2] | cf[3]) != 0);
+#if defined(__aarch64__)
+			check("aarch64 CPU features report FEAT_LSE + AES + SHA256 + CRC32",
+				silica_aarch64_has_lse() && silica_aarch64_has_aes() &&
+				silica_aarch64_has_sha256() && silica_aarch64_has_crc32());
+			/* Exercise lazy FP/NEON across threads and syscalls */
+			double fp_a = 1.5, fp_b = 2.25;
+			std::thread fp_t([&] {
+				volatile double acc = 0.0;
+				for (int i = 0; i < 64; i++) {
+					acc += 0.5;
+					sched_yield();
+				}
+				fp_b = acc;
+			});
+			volatile double main_acc = fp_a;
+			for (int i = 0; i < 64; i++) {
+				main_acc += 0.25;
+				sched_yield();
+			}
+			fp_t.join();
+			check("aarch64 lazy FP/NEON preserves register state across switches",
+				main_acc == 17.5 && fp_b == 32.0);
+#elif defined(__x86_64__)
+			check("x86_64 CPU features report AVX2 baseline", silica_x86_has_avx2());
+#endif
+		}
 		check("silica_fault_handle recovers deliberate fault", test_silica_fault_recovery());
 		check("silica_fault_handle_ex redirects IP + ARG0 atomically", test_silica_fault_ex_recovery());
 		errno = 0;

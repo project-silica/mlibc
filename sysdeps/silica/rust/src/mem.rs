@@ -24,7 +24,6 @@ use alloc::vec::Vec;
 use core::alloc::Layout;
 use libc::*;
 use silica_rt::mem::Object;
-use silica_rt::slots;
 use silica_rt::sys::{self, ObjectType, Rights};
 
 const PAGE_BITS: u8 = 12;
