@@ -596,8 +596,7 @@ struct Directory {
 	}
 };
 
-bool matches_module(const std::string &name, const std::vector<uint8_t> &expected) {
-	std::string path = "/work/tc-gen/" + name;
+bool matches_file(const std::string &path, const std::vector<uint8_t> &expected) {
 	auto *f = std::fopen(path.c_str(), "rb");
 	if (!f)
 		return false;
@@ -613,8 +612,8 @@ bool matches_module(const std::string &name, const std::vector<uint8_t> &expecte
 	return std::fclose(f) == 0 && ok;
 }
 
-bool check_idlc(uint64_t root, const std::map<std::string, std::vector<uint8_t>> &files) {
-	Directory src(dir_create_dir(root, "tc-idl")), out(dir_create_dir(root, "tc-gen"));
+bool check_idlc(uint64_t root, const Directory &out, const std::map<std::string, std::vector<uint8_t>> &files) {
+	Directory src(dir_create_dir(root, "tc-idl"));
 	if (!src.cap || !out.cap)
 		return false;
 
@@ -654,7 +653,7 @@ bool check_idlc(uint64_t root, const std::map<std::string, std::vector<uint8_t>>
 	for (const auto &[path, bytes] : files) {
 		if (!path.starts_with("expected/"))
 			continue;
-		if (!matches_module(path.substr(9), bytes)) {
+		if (!matches_file("/work/tc-gen/" + path.substr(9), bytes)) {
 			std::cout << "toolchaincheck: failed byte comparison for " << path << "\n" << std::flush;
 			return false;
 		}
@@ -666,6 +665,88 @@ bool check_idlc(uint64_t root, const std::map<std::string, std::vector<uint8_t>>
 	// The same invocation with its destination inside the read-only tree
 	// must report a write failure, never a fault or a successful exit.
 	return run_child("idlc_readonly", image, nullptr, 25, 105, grants, opts + "/silica" + args) == 1;
+}
+
+// Sign the actual compiler output. The public all-zero test seed is never
+// a machine credential. Only the signing invocation gets its directory.
+bool check_package(uint64_t root, const Directory &generated, const std::map<std::string, std::vector<uint8_t>> &files) {
+	Directory signing(dir_create_dir(root, "tc-sign")), output(dir_create_dir(root, "tc-package"));
+	Directory trust(dir_create_dir(root, "tc-trust"));
+	const uint8_t seed[32] = {};
+	const auto &keys = files.at("package.keys");
+	if (!signing.cap || !output.cap || !write_dir_file(signing.cap, "seed", seed, sizeof(seed)) ||
+	    !trust.cap || !write_dir_file(trust.cap, "keys", keys.data(), keys.size()))
+		return false;
+	Directory source(dir_restrict_ro(generated.cap)), signer(dir_restrict_ro(signing.cap));
+	if (!source.cap || !signer.cap)
+		return false;
+	const auto &image = files.at("pkgmake");
+	const std::string opts = "name=pkgmake dirs=src:0,out:1";
+	const std::string args = " arg=protocols arg=/src arg=/out/manifest arg=/out/signature";
+	const std::string bundle = " arg=bundle arg=/sign/seed" + args;
+	std::vector<NativeGrant> grants = {{source.cap, R_CALL, 0, 0}, {output.cap, R_CALL, 0, 0}};
+	if (run_child("pkg_no_seed", image, nullptr, 25, 109, grants, opts + bundle) != 1 ||
+	    dir_has_file(output.cap, "manifest") || dir_has_file(output.cap, "signature"))
+		return false;
+	grants.push_back({signer.cap, R_CALL, 0, 0});
+	if (run_child("pkg_sign", image, nullptr, 25, 110, grants, opts + ",sign:2" + bundle) != 0 ||
+	    !matches_file("/work/tc-package/manifest", files.at("package.manifest")) ||
+	    !matches_file("/work/tc-package/signature", files.at("package.signature")))
+		return false;
+	Directory result(dir_restrict_ro(output.cap)), trusted(dir_restrict_ro(trust.cap));
+	if (!result.cap || !trusted.cap)
+		return false;
+	const std::vector<NativeGrant> readonly = {
+		{source.cap, R_CALL, 0, 0}, {result.cap, R_CALL, 0, 0}, {trusted.cap, R_CALL, 0, 0}
+	};
+	const std::string verify = opts + ",trust:2 arg=verify arg=/trust/keys" + args;
+	return run_child("pkg_verify", image, nullptr, 25, 111, readonly, verify) == 0 &&
+		write_dir_file(generated.cap, "unexpected", seed, 1) &&
+		run_child("pkg_changed", image, nullptr, 25, 112, readonly, verify) == 1;
+}
+
+// Package the same compiler that generated the bindings. The verifier
+// receives only the finished bundle and an independent trust directory.
+bool check_sdk(uint64_t root, const std::map<std::string, std::vector<uint8_t>> &files) {
+	const auto &sdk = files.at("silica-sdk");
+	Directory work(dir_create_dir(root, "tc-workspace"));
+	if (!work.cap || run_child("sdk_new", sdk, nullptr, 25, 115, {{work.cap, R_CALL, 0, 0}},
+	    "name=silica-sdk dirs=work:0 arg=new arg=example arg=/work/example") != 0)
+		return false;
+	auto *cargo = std::fopen("/work/tc-workspace/example/Cargo.toml", "rb");
+	if (!cargo)
+		return false;
+	char line[512];
+	bool has_sdk = false;
+	while (std::fgets(line, sizeof(line), cargo)) {
+		if (std::strcmp(line, "silica-sdk = { path = \"/work/system/sdk\" }\n") == 0)
+			has_sdk = true;
+	}
+	bool ok = has_sdk && std::feof(cargo) && !std::ferror(cargo);
+	if (std::fclose(cargo) != 0 || !ok)
+		return false;
+	Directory src(dir_create_dir(root, "tc-app")), out(dir_create_dir(root, "tc-sdk"));
+	Directory signing(dir_create_dir(root, "tc-sdk-sign")), trust(dir_create_dir(root, "tc-sdk-trust"));
+	const uint8_t seed[32] = {};
+	const auto &keys = files.at("package.keys");
+	const auto &manifest = files.at("silica-app.toml");
+	const auto &compiler = files.at("silica-idlc");
+	if (!src.cap || !out.cap || !signing.cap || !trust.cap ||
+	    !write_dir_file(src.cap, "silica-app.toml", manifest.data(), manifest.size()) ||
+	    !write_dir_file(src.cap, "compiler", compiler.data(), compiler.size()) ||
+	    !write_dir_file(signing.cap, "seed", seed, sizeof(seed)) ||
+	    !write_dir_file(trust.cap, "keys", keys.data(), keys.size()))
+		return false;
+	Directory app(dir_restrict_ro(src.cap)), signer(dir_restrict_ro(signing.cap));
+	if (!app.cap || !signer.cap || run_child("sdk_pack", sdk, nullptr, 25, 113,
+	    {{app.cap, R_CALL, 0, 0}, {out.cap, R_CALL, 0, 0}, {signer.cap, R_CALL, 0, 0}},
+	    "name=silica-sdk dirs=app:0,out:1,sign:2 arg=pack arg=/app arg=/out "
+	    "arg=--bin arg=/app/compiler arg=--seed arg=/sign/seed") != 0)
+		return false;
+	Directory bundle(dir_restrict_ro(out.cap)), trusted(dir_restrict_ro(trust.cap));
+	return bundle.cap && trusted.cap && run_child("sdk_verify", sdk, nullptr, 25, 114,
+		{{bundle.cap, R_CALL, 0, 0}, {trusted.cap, R_CALL, 0, 0}},
+		"name=silica-sdk dirs=bundle:0,trust:1 arg=verify arg=/bundle arg=/trust/keys") == 0;
 }
 
 } // namespace
@@ -789,8 +870,14 @@ int main() {
 	else
 		std::cout << "TEST toolchain.zero_cap FAIL rc=" << rc_zero << "\n" << std::flush;
 
-	bool idlc = check_idlc(root_dir, files);
+	Directory generated(dir_create_dir(root_dir, "tc-gen"));
+	bool idlc = check_idlc(root_dir, generated, files);
 	std::cout << "TEST toolchain.idlc " << (idlc ? "PASS" : "FAIL") << "\n" << std::flush;
+	bool package = idlc && files.count("pkgmake") && files.count("package.keys") && files.count("package.manifest") &&
+		files.count("package.signature") && check_package(root_dir, generated, files);
+	std::cout << "TEST toolchain.pkgmake " << (package ? "PASS" : "FAIL") << "\n" << std::flush;
+	bool sdk = files.count("silica-sdk") && files.count("silica-app.toml") && files.count("package.keys") && check_sdk(root_dir, files);
+	std::cout << "TEST toolchain.sdk " << (sdk ? "PASS" : "FAIL") << "\n" << std::flush;
 
 	Directory process_dir(dir_create_dir(root_dir, "tc-proc"));
 	auto &probe = files["test-process"];
@@ -811,5 +898,5 @@ int main() {
 		__silica_sys_native_mem_free(kv.second.mem_handle);
 
 	std::cout << "toolchaincheck: done\n" << std::flush;
-	return (rc_cxx == 0 && rc_c == 0 && rc_zero == 0 && idlc && process) ? 0 : 1;
+	return (rc_cxx == 0 && rc_c == 0 && rc_zero == 0 && idlc && package && sdk && process) ? 0 : 1;
 }
