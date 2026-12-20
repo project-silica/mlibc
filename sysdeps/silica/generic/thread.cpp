@@ -145,7 +145,7 @@ int Sysdeps<GetCurrentStackInfo>::operator()(void **stack_base, size_t *stack_si
 	if (__silica_sys_main_stack_info(stack_base, stack_size) == 0)
 		return 0;
 	uintptr_t sp = 0;
-#if defined(__x86_64__)
+#if defined(__amd64__)
 	asm volatile("mov %%rsp, %0" : "=r"(sp));
 #elif defined(__aarch64__)
 	asm volatile("mov %0, sp" : "=r"(sp));

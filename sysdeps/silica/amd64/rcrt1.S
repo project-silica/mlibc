@@ -1,5 +1,5 @@
-/* Static PIE startup (rcrt1.o) for x86_64-projectsilica-silica.
- * Self-relocates R_X86_64_RELATIVE entries from _DYNAMIC before entering
+/* Static PIE startup (rcrt1.o) for amd64-projectsilica-silica.
+ * Self-relocates relative relocation entries from _DYNAMIC before entering
  * __silica_rt_start(ProcessInfo *info).
  */
 .section .text
@@ -50,7 +50,7 @@ _start:
 	cmp %r14, %r13
 	jae .Lreloc_done
 	mov 8(%r13), %eax /* r_info low 32 bits = type */
-	cmp $8, %eax /* R_X86_64_RELATIVE */
+	cmp $8, %eax /* relative relocation */
 	jne .Lrela_next
 	mov (%r13), %rcx /* r_offset */
 	mov 16(%r13), %rdx /* r_addend */

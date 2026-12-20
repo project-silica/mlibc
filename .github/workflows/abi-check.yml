@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, riscv64, aarch64, x86, m68k, loongarch64]
+        arch: [x86_64, riscv64, aarch64, loongarch64]
     name: Compare ABI against glibc
     runs-on: ubuntu-latest
     container: debian:trixie
@@ -21,9 +21,6 @@ jobs:
         run: |
           arch="${{matrix.arch}}"
           case "$arch" in
-            x86)
-              arch="i386"
-              ;;
             x86_64)
               arch="amd64"
               ;;
@@ -41,8 +38,6 @@ jobs:
                              python3-pip python3-clang \
                              git wget file rsync clang
           case "${{matrix.arch}}" in \
-            x86) \
-              apt-get install -y gcc-i686-linux-gnu g++-i686-linux-gnu;; \
             x86_64) \
               apt-get install -y gcc g++;; \
             *) \
@@ -65,12 +60,7 @@ jobs:
       - name: Get libgcc-binaries
         run: |
             set -e
-            case "${{matrix.arch}}" in \
-              x86) \
-                wget -O /tmp/libgcc-${{matrix.arch}}.a https://github.com/osdev0/libgcc-binaries/releases/latest/download/libgcc-i686.a;; \
-              *) \
-                wget -O /tmp/libgcc-${{matrix.arch}}.a https://github.com/osdev0/libgcc-binaries/releases/latest/download/libgcc-${{matrix.arch}}.a;; \
-            esac
+            wget -O /tmp/libgcc-${{matrix.arch}}.a https://github.com/osdev0/libgcc-binaries/releases/latest/download/libgcc-${{matrix.arch}}.a
 
       - name: Prepare src/
         run: |
@@ -98,9 +88,6 @@ jobs:
           set -e
           arch="${{matrix.arch}}"
           case "$arch" in
-            x86)
-              arch="i386"
-              ;;
             x86_64)
               arch="amd64"
               ;;
@@ -119,12 +106,6 @@ jobs:
         run: |
           arch="${{matrix.arch}}"
           triple="$arch-linux-gnu"
-          case "$arch" in
-            x86)
-              arch="i386"
-              triple="i686-linux-gnu"
-              ;;
-          esac
           extra_args="--ld-library-path /usr/$triple/"
           echo "Comparing ABI of mlibc against glibc for ${{matrix.arch}}" >> $GITHUB_STEP_SUMMARY
           echo '```diff' >> $GITHUB_STEP_SUMMARY

@@ -18,7 +18,7 @@ extern "C" {
  *   out[2] = sanitized ID_AA64PFR0_EL1
  *   out[3] = sanitized ID_AA64PFR1_EL1
  *
- * x86_64 layout (OS-gated by XCR0 / CR4):
+ * amd64 layout (OS-gated by XCR0 / CR4):
  *   out[0] = (CPUID 1:ECX) | ((uint64_t)CPUID 1:EDX << 32)
  *   out[1] = (CPUID 7.0:EBX) | ((uint64_t)CPUID 7.0:ECX << 32)
  *   out[2] = (CPUID 7.0:EDX) | ((uint64_t)CPUID 7.1:EAX << 32)
@@ -129,51 +129,51 @@ static inline bool silica_aarch64_has_bti(void) {
 	return _silica_arm_nibble(f[3], 0) >= 1U;
 }
 
-#elif defined(__x86_64__)
+#elif defined(__amd64__)
 
-static inline bool silica_x86_has_aesni(void) {
+static inline bool silica_amd64_has_aesni(void) {
 	uint64_t f[4];
 	__silica_cpu_features(f);
 	return (f[0] & (1ULL << 25)) != 0;
 }
 
-static inline bool silica_x86_has_pclmulqdq(void) {
+static inline bool silica_amd64_has_pclmulqdq(void) {
 	uint64_t f[4];
 	__silica_cpu_features(f);
 	return (f[0] & (1ULL << 1)) != 0;
 }
 
-static inline bool silica_x86_has_avx2(void) {
+static inline bool silica_amd64_has_avx2(void) {
 	uint64_t f[4];
 	__silica_cpu_features(f);
 	return (f[1] & (1ULL << 5)) != 0;
 }
 
-static inline bool silica_x86_has_shani(void) {
+static inline bool silica_amd64_has_shani(void) {
 	uint64_t f[4];
 	__silica_cpu_features(f);
 	return (f[1] & (1ULL << 29)) != 0;
 }
 
-static inline bool silica_x86_has_avx512f(void) {
+static inline bool silica_amd64_has_avx512f(void) {
 	uint64_t f[4];
 	__silica_cpu_features(f);
 	return (f[1] & (1ULL << 16)) != 0;
 }
 
-static inline bool silica_x86_has_pku(void) {
+static inline bool silica_amd64_has_pku(void) {
 	uint64_t f[4];
 	__silica_cpu_features(f);
 	return (f[1] & (1ULL << (32 + 4))) != 0;
 }
 
-static inline bool silica_x86_has_cet_ss(void) {
+static inline bool silica_amd64_has_cet_ss(void) {
 	uint64_t f[4];
 	__silica_cpu_features(f);
 	return (f[1] & (1ULL << (32 + 7))) != 0;
 }
 
-static inline bool silica_x86_has_cet_ibt(void) {
+static inline bool silica_amd64_has_cet_ibt(void) {
 	uint64_t f[4];
 	__silica_cpu_features(f);
 	return (f[2] & (1ULL << 20)) != 0;

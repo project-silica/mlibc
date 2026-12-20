@@ -447,7 +447,7 @@ std::vector<uint8_t> make_hostile_wx_dso() {
 	const uint8_t ident[16] = { 0x7f, 'E', 'L', 'F', 2, 1, 1, 0 };
 	std::memcpy(elf.data(), ident, 16);
 	uint16_t e_type = 3; // ET_DYN
-#if defined(__x86_64__)
+#if defined(__amd64__)
 	uint16_t e_machine = 62;
 #elif defined(__aarch64__)
 	uint16_t e_machine = 183;

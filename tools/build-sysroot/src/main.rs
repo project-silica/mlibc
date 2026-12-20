@@ -8,36 +8,44 @@ use std::thread;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Arch {
-    X86_64,
+    Amd64,
     Aarch64,
 }
 
 impl Arch {
     fn from_str(s: &str) -> Self {
         match s {
-            "x86_64" => Self::X86_64,
+            "amd64" => Self::Amd64,
             "aarch64" => Self::Aarch64,
-            other => panic!("unsupported --arch '{other}' (expected x86_64 or aarch64)"),
+            other => panic!("unsupported --arch '{other}' (expected amd64 or aarch64)"),
         }
     }
 
     fn name(self) -> &'static str {
         match self {
-            Self::X86_64 => "x86_64",
+            Self::Amd64 => "amd64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+
+    // Directory names in the upstream source and header packages.
+    fn upstream_dir(self) -> &'static str {
+        match self {
+            Self::Amd64 => "x86_64",
             Self::Aarch64 => "aarch64",
         }
     }
 
     fn triple(self) -> &'static str {
         match self {
-            Self::X86_64 => "x86_64-projectsilica-silica",
+            Self::Amd64 => "amd64-projectsilica-silica",
             Self::Aarch64 => "aarch64-projectsilica-silica",
         }
     }
 
     fn march_flag(self) -> &'static str {
         match self {
-            Self::X86_64 => "-march=x86-64-v3",
+            Self::Amd64 => "-march=x86-64-v3",
             Self::Aarch64 => "-march=armv8-a",
         }
     }
@@ -483,7 +491,7 @@ fn build_rust_sysdeps(arch: Arch, mlibc_root: &Path, ws_root: &Path, build_dir: 
         .unwrap_or_else(|| "nightly-2026-11-11".to_string());
 
     let rustc = env::var_os("SILICA_RUSTC").map(PathBuf::from).unwrap_or_else(|| {
-        ws_root.join("target/rust-build/x86_64-unknown-linux-gnu/stage1/bin/rustc")
+        ws_root.join("target/rust-build/host/stage1/bin/rustc")
     });
     let targets = run_capture(Command::new(&rustc).args(["--print", "target-list"]), "Silica target list");
     assert!(targets.lines().any(|t| t == arch.triple()), "missing built-in target {}", arch.triple());
@@ -573,7 +581,7 @@ silica-inet = {{ path = "{system}/inet" }}
 }
 
 fn collect_sources(arch: Arch, mlibc_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
-    let a = arch.name();
+    let a = arch.upstream_dir();
     let mut rtld_only = vec![
         PathBuf::from("options/rtld/generic/main.cpp"),
         PathBuf::from("options/rtld/generic/linker.cpp"),
@@ -616,9 +624,9 @@ fn collect_sources(arch: Arch, mlibc_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>
         PathBuf::from("sysdeps/silica/generic/thread.cpp"),
         PathBuf::from("sysdeps/silica/generic/cpu.cpp"),
     ];
-    if arch == Arch::X86_64 {
-        libc_cpp_and_s.push(PathBuf::from("options/internal/x86_64/assembly-asserts.cpp"));
-        libc_cpp_and_s.push(PathBuf::from("options/ansi/x86_64/strcmp.cpp"));
+    if arch == Arch::Amd64 {
+        libc_cpp_and_s.push(PathBuf::from(format!("options/internal/{a}/assembly-asserts.cpp")));
+        libc_cpp_and_s.push(PathBuf::from(format!("options/ansi/{a}/strcmp.cpp")));
     } else if mlibc_root.join(format!("options/internal/{a}/assembly-asserts.cpp")).exists() {
         libc_cpp_and_s.push(PathBuf::from(format!("options/internal/{a}/assembly-asserts.cpp")));
     }
@@ -734,7 +742,7 @@ fn compile_jobs(
                 "-MF",
                 job.dep.to_str().unwrap(),
             ]);
-            if arch == Arch::X86_64 {
+            if arch == Arch::Amd64 {
                 cmd.arg("-DMLIBC_ARCH_HAS_STRCMP=1");
             }
             if job.static_mode {
@@ -904,7 +912,7 @@ fn main() {
     let mut with_cxx = true;
     let mut headers_only = false;
     let mut check_abi = Vec::new();
-    let mut arch = Arch::X86_64;
+    let mut arch = Arch::Amd64;
     let mut positional = Vec::new();
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -914,7 +922,7 @@ fn main() {
             "--headers-only" => headers_only = true,
             "--check-abi" => check_abi.push(PathBuf::from(it.next().expect("--check-abi requires a Rust file"))),
             "--arch" => {
-                let v = it.next().expect("--arch requires x86_64 or aarch64");
+                let v = it.next().expect("--arch requires amd64 or aarch64");
                 arch = Arch::from_str(&v);
             }
             _ => positional.push(arg),
@@ -974,7 +982,7 @@ fn main() {
 
     let clang_res = run_capture(Command::new(llvm_bin.join("clang")).arg("-print-resource-dir"), "clang -print-resource-dir");
     let make_includes = |gen_dir: &Path| -> Vec<PathBuf> {
-        let a = arch.name();
+        let a = arch.upstream_dir();
         vec![
             gen_dir.to_path_buf(),
             mlibc_root.join("sysdeps/silica/include"),

@@ -1,3 +1,6 @@
+#if !defined(__LP64__) || __SIZEOF_LONG__ != 8 || __SIZEOF_POINTER__ != 8
+#error "Silica requires LP64"
+#endif
 #if !defined(__silica__) || !defined(__ELF__)
 #error "Silica target identity macros missing"
 #endif
@@ -78,7 +81,7 @@ static int test_jit_rw_to_rx(void) {
 	void *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (page == MAP_FAILED)
 		return 0;
-#if defined(__x86_64__)
+#if defined(__amd64__)
 	/* lea eax, [rdi + rsi]; ret */
 	static const uint8_t code[] = { 0x8d, 0x04, 0x37, 0xc3 };
 #elif defined(__aarch64__)

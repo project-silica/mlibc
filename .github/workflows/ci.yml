@@ -7,7 +7,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                arch: [x86_64, riscv64, aarch64, x86, m68k, loongarch64]
+                arch: [x86_64, riscv64, aarch64, loongarch64]
                 builds: [mlibc, mlibc-static, mlibc-shared, mlibc-ansi-only, mlibc-headers-only]
                 compiler: [gcc, clang]
                 exclude:
@@ -25,10 +25,6 @@ jobs:
           - name: Setup
             run: |
                 case "${{matrix.arch}}" in
-                  x86)
-                    DEBIAN_ARCH=i386
-                    DEBIAN_MULTILIB=i686
-                    ;;
                   x86_64)
                     DEBIAN_ARCH=amd64
                     DEBIAN_MULTILIB=x86_64
@@ -56,8 +52,6 @@ jobs:
                                 python3-pexpect python3-pip netbase clang lld \
                                 git rsync wget patchelf "libc6-dev-$DEBIAN_ARCH-cross"
                 case "${{matrix.arch}}" in \
-                  x86) \
-                    apt-get install -y gcc-i686-linux-gnu g++-i686-linux-gnu;; \
                   x86_64) \
                     apt-get install -y gcc g++;; \
                   *) \
@@ -72,12 +66,7 @@ jobs:
           - name: Get libgcc-binaries
             run: |
                 set -e
-                case "${{matrix.arch}}" in \
-                  x86) \
-                    wget -O /tmp/libgcc-${{matrix.arch}}.a https://github.com/osdev0/libgcc-binaries/releases/latest/download/libgcc-i686.a;; \
-                  *) \
-                    wget -O /tmp/libgcc-${{matrix.arch}}.a https://github.com/osdev0/libgcc-binaries/releases/latest/download/libgcc-${{matrix.arch}}.a;; \
-                esac
+                wget -O /tmp/libgcc-${{matrix.arch}}.a https://github.com/osdev0/libgcc-binaries/releases/latest/download/libgcc-${{matrix.arch}}.a
           - name: Checkout
             uses: actions/checkout@v4
             with:
@@ -107,11 +96,6 @@ jobs:
             run: |
                 shopt -s globstar
                 GCC_ARCH="${{matrix.arch}}"
-                case "$GCC_ARCH" in
-                  "x86")
-                    GCC_ARCH="i686"
-                    ;;
-                esac
                 headers=(packages/${{matrix.builds}}/usr/include/**/*.h)
                 flags=(-S /dev/null -o /dev/null -I "packages/${{matrix.builds}}/usr/include"
                        -I packages/linux-headers/usr/include -nostdlib -Werror -Wpedantic -Wsystem-headers)

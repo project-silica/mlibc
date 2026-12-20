@@ -1,4 +1,4 @@
-# Silica `mlibc` Sysroot (`x86_64-projectsilica-silica`, `aarch64-projectsilica-silica`)
+# Silica `mlibc` Sysroot (`amd64-projectsilica-silica`, `aarch64-projectsilica-silica`)
 
 This repository is Silica's native C library (`project-silica/mlibc`), forked from upstream `managarm/mlibc` `v7.0.0`, implementing `sysdeps/silica/` directly over `libsys`, `silica-rt`, and Silica IDL (`silica.fs.Directory`, `silica.fs.File`, `silica.net.Tcp`, `silica.net.Dns`, `silica.pkg.Loader`).
 
@@ -19,7 +19,7 @@ Build a stage 1 Silica Rust compiler with host libraries and matching Rust sourc
 cd mlibc
 CARGO_TARGET_DIR=../target/mlibc-tools \
   cargo run --release --offline --manifest-path tools/build-sysroot/Cargo.toml -- \
-  --arch x86_64 --with-cxx
+  --arch amd64 --with-cxx
 ```
 
 Pass `--arch aarch64` for ARM64. The build installs headers (`include/`, `include/c++/v1/`), CRT objects (`crt1.o`, `Scrt1.o`, `rcrt1.o`, `crti.o`, `crtn.o`), the dynamic linker (`ld-silica.so`), `libc.{so,a}`, and native LLVM C++ runtimes (`libunwind.{so,a}`, `libc++abi.{so,a}`, `libc++.{so,a}`) into `../target/sysroot-<arch>-projectsilica-silica`.
