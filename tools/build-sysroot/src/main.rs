@@ -211,6 +211,28 @@ fn is_runtimes_header(rel: &Path) -> bool {
     ["c++", "mach-o"].contains(&first) || ["unwind", "libunwind", "__libunwind"].iter().any(|p| first.starts_with(p))
 }
 
+// A previous build can leave links anywhere in the output tree, including
+// parent directories of files we are about to overwrite. Validate the whole
+// include tree before writing even the generated config. As with the rest
+// of the build, this requires exclusive access to the output directory.
+#[cfg(unix)]
+fn check_header_tree(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if !dir.symlink_metadata()?.is_dir() {
+        return Err(std::io::Error::other(format!("invalid include directory: {}", dir.display())));
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            check_header_tree(&entry.path())?;
+        } else if !meta.is_file() || meta.nlink() != 1 {
+            return Err(std::io::Error::other(format!("unsafe header: {}", entry.path().display())));
+        }
+    }
+    Ok(())
+}
+
 /// Delete the headers below `dir` that are not in `want`: an include directory
 /// says what there is, and one left from an earlier build says it wrongly.
 fn sweep_headers(dir: &Path, root: &Path, want: &BTreeSet<PathBuf>) {
@@ -220,7 +242,7 @@ fn sweep_headers(dir: &Path, root: &Path, want: &BTreeSet<PathBuf>) {
         if is_runtimes_header(rel) {
             continue;
         }
-        if path.is_dir() {
+        if path.symlink_metadata().unwrap().is_dir() {
             sweep_headers(&path, root, want);
             let _ = fs::remove_dir(&path);
         } else if !want.contains(rel) {
@@ -933,6 +955,7 @@ fn main() {
 
     let gen_static = build_dir.join("gen-static");
     let gen_dynamic = build_dir.join("gen-dynamic");
+    check_header_tree(&sysroot_inc).expect("check existing sysroot headers");
     write_configs(&gen_static, &gen_dynamic, &sysroot_inc);
     install_headers(&mlibc_root, &sysroot_inc);
 
@@ -1151,4 +1174,33 @@ fn main() {
     std::os::unix::fs::symlink(&out_sysroot, &default_link).unwrap();
 
     eprintln!("[build-sysroot] SUCCESS: native {} sysroot ready at {}", arch.triple(), out_sysroot.display());
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn stale_include_link_cannot_delete_other_files() {
+        let root = env::temp_dir().join(format!("mlibc-sweep-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let include = root.join("include");
+        let outside = root.join("outside");
+        fs::create_dir(&include).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.h"), "owned elsewhere").unwrap();
+        symlink(&outside, include.join("stale")).unwrap();
+        assert!(check_header_tree(&include).is_err());
+        assert!(check_header_tree(&include.join("stale")).is_err());
+        sweep_headers(&include, &include, &BTreeSet::new());
+        check_header_tree(&include).unwrap();
+        fs::hard_link(outside.join("keep.h"), include.join("mlibc-config.h")).unwrap();
+        assert!(check_header_tree(&include).is_err());
+        let kept = fs::read_to_string(outside.join("keep.h")).ok();
+        let removed = include.join("stale").symlink_metadata().is_err();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(kept.as_deref(), Some("owned elsewhere"));
+        assert!(removed);
+    }
 }
