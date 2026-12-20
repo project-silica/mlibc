@@ -412,11 +412,13 @@ std::map<std::string, std::vector<uint8_t>> unpack_bundle(uint64_t frame_slot) {
 			off += nlen;
 			uint64_t flen = get_u64(base + off);
 			off += 8;
-			if (off + flen > total)
+			if (flen > total - off)
 				break;
 			out.emplace(std::move(name), std::vector<uint8_t>(base + off, base + off + flen));
 			off += static_cast<size_t>(flen);
 		}
+		if (out.size() != count)
+			out.clear();
 	}
 	__silica_sys_native_peer_unmap(map_h);
 	return out;
@@ -579,6 +581,93 @@ int run_child(
 	return exit_code;
 }
 
+// The bootstrap outputs stay in the parent's bundle. Only the source and
+// output directories are granted to the compiler, never the parent's root.
+struct Directory {
+	uint64_t cap;
+	explicit Directory(uint64_t c) : cap(c) {}
+	Directory(const Directory &) = delete;
+	Directory &operator=(const Directory &) = delete;
+	~Directory() {
+		if (cap) {
+			__silica_sys_native_cap_delete(cap);
+			__silica_sys_native_cap_release_slot(cap);
+		}
+	}
+};
+
+bool matches_module(const std::string &name, const std::vector<uint8_t> &expected) {
+	std::string path = "/work/tc-gen/" + name;
+	auto *f = std::fopen(path.c_str(), "rb");
+	if (!f)
+		return false;
+	uint8_t buf[4096];
+	size_t off = 0;
+	while (off < expected.size()) {
+		size_t n = std::fread(buf, 1, sizeof(buf), f);
+		if (!n || n > expected.size() - off || std::memcmp(buf, expected.data() + off, n))
+			break;
+		off += n;
+	}
+	bool ok = off && off == expected.size() && std::fgetc(f) == EOF && std::feof(f) && !std::ferror(f);
+	return std::fclose(f) == 0 && ok;
+}
+
+bool check_idlc(uint64_t root, const std::map<std::string, std::vector<uint8_t>> &files) {
+	Directory src(dir_create_dir(root, "tc-idl")), out(dir_create_dir(root, "tc-gen"));
+	if (!src.cap || !out.cap)
+		return false;
+
+	std::string args;
+	size_t sources = 0;
+	std::map<std::string, Directory> groups;
+	for (const auto &[path, bytes] : files) {
+		if (!path.starts_with("silica/"))
+			continue;
+		auto slash = path.find('/', 7);
+		if (slash == std::string::npos || !path.ends_with(".idl"))
+			return false;
+		auto group = path.substr(7, slash - 7);
+		if (!groups.count(group))
+			groups.try_emplace(group, dir_create_dir(src.cap, group));
+		auto cap = groups.at(group).cap;
+		if (!cap || !write_dir_file(cap, path.substr(slash + 1), bytes.data(), bytes.size())) {
+			std::cout << "toolchaincheck: failed to stage " << path << "\n" << std::flush;
+			return false;
+		}
+		args += " arg=/" + path;
+		++sources;
+	}
+	groups.clear();
+	Directory input(dir_restrict_ro(src.cap));
+	if (!sources || !input.cap)
+		return false;
+	const auto &image = files.at("silica-idlc");
+	const std::string opts = "name=silica-idlc dirs=silica:0,out:1 arg=rust arg=";
+	const std::vector<NativeGrant> grants = {{input.cap, R_CALL, 0, 0}, {out.cap, R_CALL, 0, 0}};
+	int rc = run_child("idlc", image, nullptr, 25, 104, grants, opts + "/out" + args);
+	if (rc != 0) {
+		std::cout << "toolchaincheck: failed to generate modules, rc=" << rc << "\n" << std::flush;
+		return false;
+	}
+	size_t modules = 0;
+	for (const auto &[path, bytes] : files) {
+		if (!path.starts_with("expected/"))
+			continue;
+		if (!matches_module(path.substr(9), bytes)) {
+			std::cout << "toolchaincheck: failed byte comparison for " << path << "\n" << std::flush;
+			return false;
+		}
+		++modules;
+	}
+	if (modules != sources)
+		return false;
+	std::cout << "toolchaincheck: " << modules << " IDL modules matched byte for byte\n" << std::flush;
+	// The same invocation with its destination inside the read-only tree
+	// must report a write failure, never a fault or a successful exit.
+	return run_child("idlc_readonly", image, nullptr, 25, 105, grants, opts + "/silica" + args) == 1;
+}
+
 } // namespace
 
 int main() {
@@ -593,7 +682,7 @@ int main() {
 	    !files.count("test-zero-cap") || !files.count("ld-silica.so") ||
 	    !files.count("libc.so") || !files.count("libunwind.so.1") ||
 	    !files.count("libc++abi.so.1") || !files.count("libc++.so.1") ||
-	    !files.count("libplugin.so") || !files.count("libdirplugin.so")) {
+	    !files.count("libplugin.so") || !files.count("libdirplugin.so") || !files.count("silica-idlc")) {
 		std::cout << "toolchaincheck: missing required bundle artifacts\n" << std::flush;
 		std::cout << "toolchaincheck: done\n" << std::flush;
 		return 1;
@@ -700,6 +789,9 @@ int main() {
 	else
 		std::cout << "TEST toolchain.zero_cap FAIL rc=" << rc_zero << "\n" << std::flush;
 
+	bool idlc = check_idlc(root_dir, files);
+	std::cout << "TEST toolchain.idlc " << (idlc ? "PASS" : "FAIL") << "\n" << std::flush;
+
 	// Clean up loader server thread.
 	__silica_sys_native_notify_signal(stop_note);
 	if (loader_thread.joinable())
@@ -710,5 +802,5 @@ int main() {
 		__silica_sys_native_mem_free(kv.second.mem_handle);
 
 	std::cout << "toolchaincheck: done\n" << std::flush;
-	return (rc_cxx == 0 && rc_c == 0 && rc_zero == 0) ? 0 : 1;
+	return (rc_cxx == 0 && rc_c == 0 && rc_zero == 0 && idlc) ? 0 : 1;
 }
