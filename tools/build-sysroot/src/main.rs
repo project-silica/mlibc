@@ -1173,21 +1173,103 @@ fn main() {
         build_cxx_runtimes(arch, &ws_root, &llvm_bin, &out_sysroot, &build_dir);
     }
 
-    // Install symlink into llvm-silica/sysroot/<triple> so `clang --target=<triple>` finds it automatically!
-    let default_sysroot_dir = llvm_bin.parent().unwrap().join("sysroot");
-    fs::create_dir_all(&default_sysroot_dir).unwrap();
-    let default_link = default_sysroot_dir.join(arch.triple());
-    let _ = fs::remove_file(&default_link);
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&out_sysroot, &default_link).unwrap();
+    install_sysroot_link(&llvm_bin, arch, &out_sysroot).expect("install Clang's default Silica sysroot");
 
     eprintln!("[build-sysroot] SUCCESS: native {} sysroot ready at {}", arch.triple(), out_sysroot.display());
+}
+
+#[cfg(unix)]
+fn install_sysroot_link(llvm_bin: &Path, arch: Arch, out_sysroot: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::symlink;
+
+    let dir = llvm_bin.canonicalize()?.parent().ok_or(ErrorKind::InvalidInput)?.join("sysroot");
+    fs::create_dir_all(&dir)?;
+    if !dir.symlink_metadata()?.is_dir() {
+        return Err(Error::other(format!("{} is not a real directory", dir.display())));
+    }
+
+    // Clang resolves the link relative to its own prefix. The caller may
+    // choose a nested prefix or a relative path to the runtime.
+    let root = out_sysroot.canonicalize()?;
+    let mut base = dir.as_path();
+    let mut target = PathBuf::new();
+    while !root.starts_with(base) {
+        base = base.parent().ok_or(ErrorKind::InvalidInput)?;
+        target.push("..");
+    }
+    target.push(root.strip_prefix(base).unwrap());
+    let link = dir.join(arch.triple());
+    match fs::read_link(&link) {
+        Ok(old) if old == target => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return symlink(target, link),
+        Err(e) => return Err(e),
+    }
+    // Replace legacy absolute links without a missing-link window.
+    let next = dir.join(format!(".{}.{}", arch.triple(), std::process::id()));
+    symlink(target, &next)?;
+    if let Err(e) = fs::rename(&next, &link) {
+        let _ = fs::remove_file(next);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn clang_finds_both_sysroots_after_the_sdk_moves() {
+        let tmp = env::temp_dir().join(format!("mlibc-relocate-{}", std::process::id()));
+        fs::create_dir(&tmp).unwrap();
+        let bin = Path::new("compiler/prefix/bin");
+        let mut root = tmp.join("original");
+        fs::create_dir_all(root.join(bin)).unwrap();
+        for arch in [Arch::Amd64, Arch::Aarch64] {
+            let sysroot = root.join("runtime").join(arch.triple());
+            fs::create_dir_all(&sysroot).unwrap();
+            fs::write(sysroot.join("identity"), arch.triple()).unwrap();
+            let dir = root.join("compiler/prefix/sysroot");
+            fs::create_dir_all(&dir).unwrap();
+            symlink(&sysroot, dir.join(arch.triple())).unwrap();
+            install_sysroot_link(&root.join(bin), arch, &sysroot).unwrap();
+            install_sysroot_link(&root.join(bin), arch, &sysroot).unwrap();
+        }
+        fs::rename(&root, tmp.join("moved")).unwrap();
+        root = tmp.join("moved");
+        for arch in [Arch::Amd64, Arch::Aarch64] {
+            let link = root.join("compiler/prefix/sysroot").join(arch.triple());
+            assert!(fs::read_link(&link).unwrap().is_relative());
+            assert_eq!(fs::read_to_string(link.join("identity")).unwrap(), arch.triple());
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn installing_a_sysroot_preserves_unrelated_files() {
+        let tmp = env::temp_dir().join(format!("mlibc-preserve-{}", std::process::id()));
+        fs::create_dir(&tmp).unwrap();
+        let triple = Arch::Amd64.triple();
+        let bin = tmp.join("bin");
+        let dir = tmp.join("sysroot");
+        let runtime = tmp.join("runtime");
+        for path in [&bin, &dir, &runtime] {
+            fs::create_dir(path).unwrap();
+        }
+        let link = dir.join(triple);
+        fs::write(&link, "keep").unwrap();
+        assert!(install_sysroot_link(&bin, Arch::Amd64, &runtime).is_err());
+        assert_eq!(fs::read_to_string(&link).unwrap(), "keep");
+        fs::rename(&dir, tmp.join("outside")).unwrap();
+        symlink(tmp.join("outside"), &dir).unwrap();
+        assert!(install_sysroot_link(&bin, Arch::Amd64, &runtime).is_err());
+        assert_eq!(fs::read_to_string(&link).unwrap(), "keep");
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn stale_include_link_cannot_delete_other_files() {
