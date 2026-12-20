@@ -792,6 +792,15 @@ int main() {
 	bool idlc = check_idlc(root_dir, files);
 	std::cout << "TEST toolchain.idlc " << (idlc ? "PASS" : "FAIL") << "\n" << std::flush;
 
+	Directory process_dir(dir_create_dir(root_dir, "tc-proc"));
+	auto &probe = files["test-process"];
+	bool process = process_dir.cap && !probe.empty() &&
+		write_dir_file(process_dir.cap, "probe", probe.data(), probe.size()) &&
+		run_child("process", probe, nullptr, 25, 106, {{process_dir.cap, R_CALL, 0, 0}}, "dirs=work:0") == 0 &&
+		run_child("process_nul", probe, nullptr, 23, 107, {}, "command-v1 a00") == 1 &&
+		run_child("process_bad_env", probe, nullptr, 23, 108, {}, "command-v1 a78 e31") == 1;
+	std::cout << "TEST toolchain.process " << (process ? "PASS" : "FAIL") << "\n" << std::flush;
+
 	// Clean up loader server thread.
 	__silica_sys_native_notify_signal(stop_note);
 	if (loader_thread.joinable())
@@ -802,5 +811,5 @@ int main() {
 		__silica_sys_native_mem_free(kv.second.mem_handle);
 
 	std::cout << "toolchaincheck: done\n" << std::flush;
-	return (rc_cxx == 0 && rc_c == 0 && rc_zero == 0 && idlc) ? 0 : 1;
+	return (rc_cxx == 0 && rc_c == 0 && rc_zero == 0 && idlc && process) ? 0 : 1;
 }

@@ -11,6 +11,17 @@ This repository is Silica's native C library (`project-silica/mlibc`), forked fr
 - **Unified Untyped heap & futex locks:** `mlibc`'s `MemoryAllocator` delegates directly to `silica_rt`'s buddy+slab Untyped allocator; internal mutexes use 3-state kernel futex locks.
 - **Zero dummy archives & 100% offline reproducible builds:** `third_party/` vendors `frigg`, `freestnd-c-hdrs`, `freestnd-cxx-hdrs`, and `libsmarter`. Math, pthreads, dl, and rt live directly in `libc.{so,a}` — zero dummy `libm.a`/`libpthread.a`/`librt.a`/`libdl.a`/`libstdc++.a` stubs.
 
+## Process startup
+
+The process launcher can supply a data-only record in the startup page.
+Its first word is `command-v1`. Each subsequent space-separated word is
+an `a` followed by the hexadecimal bytes of one argument or an `e`
+followed by a hexadecimal `key=value` entry. The first argument is
+`argv[0]`. A bare `a` represents an empty argument. Embedded NUL bytes,
+missing arguments and invalid environment entries terminate startup
+before the program runs. The native option parser sees no grant selectors
+in this record. Existing services continue to use named grant options.
+
 ## Building the Sysroot
 
 Build a stage 1 Silica Rust compiler with host libraries and matching Rust sources. Its locked library dependencies must be cached for offline Cargo. Sysdeps rebuilds core and alloc with abort-on-panic and compiler memory builtins so the loader can start before the C and unwind libraries. Set `SILICA_RUSTC` to the absolute compiler path for a separate build directory. The headers-only step needs only Clang. From the workshop root run
