@@ -504,13 +504,11 @@ silica-inet = {{ path = "{system}/inet" }}
                 rust_dir.join("Cargo.toml").to_str().unwrap(),
                 "--target",
                 arch.triple(),
+                "-Zbuild-std=core,alloc,compiler_builtins",
+                "-Zbuild-std-features=compiler-builtins-mem",
                 "--locked",
                 "--config",
                 patch_file.to_str().unwrap(),
-                "--config",
-                "source.crates-io.replace-with=\"vendored-sources\"",
-                "--config",
-                &format!("source.vendored-sources.directory=\"{}\"", system_dir.join("vendor").display()),
             ])
             .env("CARGO_TARGET_DIR", &cargo_target)
             .env("RUSTC", rustc)
@@ -919,7 +917,7 @@ fn main() {
     let build_dir = positional
         .get(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| ws_root.join(format!("target/mlibc-build-{}", arch.name())));
+        .unwrap_or_else(|| ws_root.join(format!("target/mlibc-build-{}", arch.triple())));
 
     fs::create_dir_all(&build_dir).unwrap();
     let sysroot_inc = out_sysroot.join("include");

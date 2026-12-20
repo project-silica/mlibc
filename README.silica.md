@@ -13,7 +13,7 @@ This repository is Silica's native C library (`project-silica/mlibc`), forked fr
 
 ## Building the Sysroot
 
-Build a stage 1 Silica Rust compiler with host libraries and the target core and alloc libraries before compiling sysdeps. Set `SILICA_RUSTC` to its absolute executable path when using a separate build directory. The headers-only step needs only Clang. From the workshop root run
+Build a stage 1 Silica Rust compiler with host libraries and matching Rust sources. Its locked library dependencies must be cached for offline Cargo. Sysdeps rebuilds core and alloc with abort-on-panic and compiler memory builtins so the loader can start before the C and unwind libraries. Set `SILICA_RUSTC` to the absolute compiler path for a separate build directory. The headers-only step needs only Clang. From the workshop root run
 
 ```bash
 cd mlibc
