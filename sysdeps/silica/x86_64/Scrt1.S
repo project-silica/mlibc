@@ -1,4 +1,4 @@
-/* Dynamic PIE startup (Scrt1.o) for x86_64-unknown-silica.
+/* Dynamic PIE startup (Scrt1.o) for x86_64-projectsilica-silica.
  * Entered by ld-silica.so with rdi = SysV entry stack (argc/argv/envp/auxv).
  */
 .section .text

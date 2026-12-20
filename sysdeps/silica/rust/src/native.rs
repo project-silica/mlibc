@@ -1,5 +1,5 @@
 //! Native Silica capability, IPC, shared-frame, and child-process bridge for
-//! `x86_64-unknown-silica` Rust `std` / C++20 programs.
+//! `x86_64-projectsilica-silica` Rust `std` / C++20 programs.
 //!
 //! All calls share the single `silica_rt` runtime initialized by `silica-sysdeps`
 //! (one Untyped allocator, one CapSpace bitmap, one VA allocator, one per-thread

@@ -1,4 +1,4 @@
-//! Silica (`x86_64-unknown-silica`) C ABI definitions matching `project-silica/mlibc`.
+//! Silica (`x86_64-projectsilica-silica`) C ABI definitions matching `project-silica/mlibc`.
 
 use crate::prelude::*;
 

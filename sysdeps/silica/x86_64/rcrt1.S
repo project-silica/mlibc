@@ -1,4 +1,4 @@
-/* Static PIE startup (rcrt1.o) for x86_64-unknown-silica.
+/* Static PIE startup (rcrt1.o) for x86_64-projectsilica-silica.
  * Self-relocates R_X86_64_RELATIVE entries from _DYNAMIC before entering
  * __silica_rt_start(ProcessInfo *info).
  */

@@ -30,8 +30,8 @@ impl Arch {
 
     fn triple(self) -> &'static str {
         match self {
-            Self::X86_64 => "x86_64-unknown-silica",
-            Self::Aarch64 => "aarch64-unknown-silica",
+            Self::X86_64 => "x86_64-projectsilica-silica",
+            Self::Aarch64 => "aarch64-projectsilica-silica",
         }
     }
 
@@ -39,20 +39,6 @@ impl Arch {
         match self {
             Self::X86_64 => "-march=x86-64-v3",
             Self::Aarch64 => "-march=armv8-a",
-        }
-    }
-
-    fn user_target_json(self) -> &'static str {
-        match self {
-            Self::X86_64 => "targets/x86_64-silica-user.json",
-            Self::Aarch64 => "targets/aarch64-silica-user.json",
-        }
-    }
-
-    fn user_target_dir(self) -> &'static str {
-        match self {
-            Self::X86_64 => "x86_64-silica-user",
-            Self::Aarch64 => "aarch64-silica-user",
         }
     }
 }
@@ -464,7 +450,6 @@ fn build_rust_sysdeps(arch: Arch, mlibc_root: &Path, ws_root: &Path, build_dir: 
     let system_dir = ws_root.join("system");
     let idl_dir = ws_root.join("idl");
     let kernel_dir = ws_root.join("kernel");
-    let target_spec = kernel_dir.join(arch.user_target_json());
     let cargo_target = build_dir.join("rust-target");
     fs::create_dir_all(&cargo_target).unwrap();
 
@@ -475,14 +460,11 @@ fn build_rust_sysdeps(arch: Arch, mlibc_root: &Path, ws_root: &Path, build_dir: 
         .map(|s| s.trim_matches('"').to_string())
         .unwrap_or_else(|| "nightly-2026-11-11".to_string());
 
-    let rustc_sysroot = run_capture(
-        Command::new("rustc")
-            .arg(format!("+{channel}"))
-            .args(["--print", "sysroot"])
-            .env_remove("RUSTUP_TOOLCHAIN")
-            .current_dir(&system_dir),
-        "rustc --print sysroot",
-    );
+    let rustc = env::var_os("SILICA_RUSTC").map(PathBuf::from).unwrap_or_else(|| {
+        ws_root.join("target/rust-build/x86_64-unknown-linux-gnu/stage1/bin/rustc")
+    });
+    let targets = run_capture(Command::new(&rustc).args(["--print", "target-list"]), "Silica target list");
+    assert!(targets.lines().any(|t| t == arch.triple()), "missing built-in target {}", arch.triple());
 
     let patch_file = build_dir.join("cargo-patch.toml");
     let patch_toml = format!(
@@ -508,27 +490,7 @@ silica-inet = {{ path = "{system}/inet" }}
     );
     write_if_changed(&patch_file, &patch_toml);
 
-    let sysroot_vendor = PathBuf::from(&rustc_sysroot).join("lib/rustlib/src/rust/library/vendor");
-    let merged_vendor = build_dir.join("merged-vendor");
-    if merged_vendor.exists() {
-        fs::remove_dir_all(&merged_vendor).unwrap();
-    }
-    fs::create_dir_all(&merged_vendor).unwrap();
-    for (prefix, dir) in [("sys", &sysroot_vendor), ("usr", &system_dir.join("vendor"))] {
-        if let Ok(rd) = fs::read_dir(dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.join(".cargo-checksum.json").exists() {
-                    let link = merged_vendor.join(format!("{prefix}-{}", ent.file_name().to_string_lossy()));
-                    let _ = fs::remove_file(&link);
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink(&p, &link).unwrap();
-                }
-            }
-        }
-    }
-
-    eprintln!("[build-sysroot] compiling silica-sysdeps ({}, PIC, +{channel})", arch.name());
+    eprintln!("[build-sysroot] compiling silica-sysdeps ({}, PIC, {})", arch.triple(), rustc.display());
 
     run(
         Command::new("cargo")
@@ -541,24 +503,23 @@ silica-inet = {{ path = "{system}/inet" }}
                 "--manifest-path",
                 rust_dir.join("Cargo.toml").to_str().unwrap(),
                 "--target",
-                target_spec.to_str().unwrap(),
-                "-Zjson-target-spec",
-                "-Zbuild-std=core,alloc,compiler_builtins",
-                "-Zbuild-std-features=compiler-builtins-mem",
+                arch.triple(),
+                "--locked",
                 "--config",
                 patch_file.to_str().unwrap(),
                 "--config",
                 "source.crates-io.replace-with=\"vendored-sources\"",
                 "--config",
-                &format!("source.vendored-sources.directory=\"{}\"", merged_vendor.display()),
+                &format!("source.vendored-sources.directory=\"{}\"", system_dir.join("vendor").display()),
             ])
             .env("CARGO_TARGET_DIR", &cargo_target)
+            .env("RUSTC", rustc)
             .env("RUSTFLAGS", "-C relocation-model=pic")
             .env_remove("RUSTC_WRAPPER"),
         "cargo build silica-sysdeps",
     );
 
-    let archive = cargo_target.join(arch.user_target_dir()).join("release/libsilica_sysdeps.a");
+    let archive = cargo_target.join(arch.triple()).join("release/libsilica_sysdeps.a");
     let whole_o = build_dir.join("silica_sysdeps_whole.o");
     let localized_o = build_dir.join("libsilica_sysdeps.o");
 
