@@ -1,0 +1,41 @@
+name: Silica
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  check:
+    name: check / pre-merge
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mlibc
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: project-silica/idl
+          ref: cf0eb07db34f495f898f335779b084be13564713
+          path: idl
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: project-silica/kernel
+          ref: 38ce87b1fcb52b37194e9ac493cdc5824b766d9c
+          path: kernel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: project-silica/system
+          ref: 9bf58eca80db989564276eef6323741f831e3f80
+          path: system
+          persist-credentials: false
+      - name: Test sysroot builder and capability directory selection
+        working-directory: mlibc
+        run: |
+          rustup toolchain install nightly-2026-11-11 --profile minimal
+          export RUSTUP_TOOLCHAIN=nightly-2026-11-11
+          cargo test --locked --offline --manifest-path tools/build-sysroot/Cargo.toml
+          cargo test --locked --offline --manifest-path sysdeps/silica/rust/Cargo.toml --test directory_grants

@@ -59,7 +59,6 @@ fn build_entry_stack(info: &'static ProcessInfo) -> *const usize {
     native::init(info);
     threads::start_main();
     fs::start();
-    mem::init_leases();
 
     let mut owned: Vec<Vec<u8>> = Vec::new();
     let name = silica_rt::option("name").unwrap_or("program");

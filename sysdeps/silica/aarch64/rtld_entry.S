@@ -1,4 +1,4 @@
-/* Dynamic linker entry (ld-silica.so) for aarch64-unknown-silica.
+/* Dynamic linker entry (ld-silica.so) for aarch64-projectsilica-silica.
  * Entered by silica_proc with x0 = ProcessInfo*.
  */
 .section .text

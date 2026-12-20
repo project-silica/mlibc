@@ -1,4 +1,4 @@
-/* Static PIE startup (rcrt1.o) for aarch64-unknown-silica.
+/* Static PIE startup (rcrt1.o) for aarch64-projectsilica-silica.
  * Self-relocates R_AARCH64_RELATIVE (1027) entries from _DYNAMIC before
  * entering __silica_rt_start(ProcessInfo *info).
  */

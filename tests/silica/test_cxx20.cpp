@@ -121,7 +121,7 @@ bool test_silica_fault_recovery() {
 			return;
 		uintptr_t addr = reinterpret_cast<uintptr_t>(guard);
 		uintptr_t resume_slot = 0;
-#if defined(__x86_64__)
+#if defined(__amd64__)
 		asm volatile(
 			"lea 1f(%%rip), %%rax\n"
 			"mov %%rax, %0\n"
@@ -158,7 +158,7 @@ bool test_jit_rw_to_rx() {
 	void *page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (page == MAP_FAILED)
 		return false;
-#if defined(__x86_64__)
+#if defined(__amd64__)
 	static const uint8_t code[] = { 0x8d, 0x04, 0x37, 0xc3 };
 #elif defined(__aarch64__)
 	static const uint8_t code[] = { 0x00, 0x00, 0x01, 0x0b, 0xc0, 0x03, 0x5f, 0xd6 };
@@ -266,7 +266,7 @@ bool test_silica_fault_ex_recovery() {
 			return;
 		uintptr_t addr = reinterpret_cast<uintptr_t>(guard);
 		uintptr_t res = 0;
-#if defined(__x86_64__)
+#if defined(__amd64__)
 		asm volatile(
 			"lea 1f(%%rip), %%rax\n"
 			"mov %%rax, %1\n"
@@ -654,8 +654,8 @@ int main() {
 			fp_t.join();
 			check("aarch64 lazy FP/NEON preserves register state across switches",
 				main_acc == 17.5 && fp_b == 32.0);
-#elif defined(__x86_64__)
-			check("x86_64 CPU features report AVX2 baseline", silica_x86_has_avx2());
+#elif defined(__amd64__)
+			check("amd64 CPU features report AVX2 baseline", silica_amd64_has_avx2());
 #endif
 		}
 		check("silica_fault_handle recovers deliberate fault", test_silica_fault_recovery());

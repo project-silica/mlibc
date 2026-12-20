@@ -185,7 +185,13 @@ int Sysdeps<Uname>::operator()(struct utsname *buf) {
 #elif defined(__riscv)
 	strcpy(buf->machine, "riscv64");
 #else
-	strcpy(buf->machine, "x86_64");
+#if defined(__amd64__)
+	strcpy(buf->machine, "amd64");
+#elif defined(__aarch64__)
+	strcpy(buf->machine, "aarch64");
+#else
+#error Unsupported Silica machine
+#endif
 #endif
 	return 0;
 }

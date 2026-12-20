@@ -8,51 +8,45 @@ use std::thread;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Arch {
-    X86_64,
+    Amd64,
     Aarch64,
 }
 
 impl Arch {
     fn from_str(s: &str) -> Self {
         match s {
-            "x86_64" => Self::X86_64,
+            "amd64" => Self::Amd64,
             "aarch64" => Self::Aarch64,
-            other => panic!("unsupported --arch '{other}' (expected x86_64 or aarch64)"),
+            other => panic!("unsupported --arch '{other}' (expected amd64 or aarch64)"),
         }
     }
 
     fn name(self) -> &'static str {
         match self {
-            Self::X86_64 => "x86_64",
+            Self::Amd64 => "amd64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+
+    // Directory names in the upstream source and header packages.
+    fn upstream_dir(self) -> &'static str {
+        match self {
+            Self::Amd64 => "x86_64",
             Self::Aarch64 => "aarch64",
         }
     }
 
     fn triple(self) -> &'static str {
         match self {
-            Self::X86_64 => "x86_64-unknown-silica",
-            Self::Aarch64 => "aarch64-unknown-silica",
+            Self::Amd64 => "amd64-projectsilica-silica",
+            Self::Aarch64 => "aarch64-projectsilica-silica",
         }
     }
 
     fn march_flag(self) -> &'static str {
         match self {
-            Self::X86_64 => "-march=x86-64-v3",
+            Self::Amd64 => "-march=x86-64-v3",
             Self::Aarch64 => "-march=armv8-a",
-        }
-    }
-
-    fn user_target_json(self) -> &'static str {
-        match self {
-            Self::X86_64 => "targets/x86_64-silica-user.json",
-            Self::Aarch64 => "targets/aarch64-silica-user.json",
-        }
-    }
-
-    fn user_target_dir(self) -> &'static str {
-        match self {
-            Self::X86_64 => "x86_64-silica-user",
-            Self::Aarch64 => "aarch64-silica-user",
         }
     }
 }
@@ -225,6 +219,28 @@ fn is_runtimes_header(rel: &Path) -> bool {
     ["c++", "mach-o"].contains(&first) || ["unwind", "libunwind", "__libunwind"].iter().any(|p| first.starts_with(p))
 }
 
+// A previous build can leave links anywhere in the output tree, including
+// parent directories of files we are about to overwrite. Validate the whole
+// include tree before writing even the generated config. As with the rest
+// of the build, this requires exclusive access to the output directory.
+#[cfg(unix)]
+fn check_header_tree(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if !dir.symlink_metadata()?.is_dir() {
+        return Err(std::io::Error::other(format!("invalid include directory: {}", dir.display())));
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            check_header_tree(&entry.path())?;
+        } else if !meta.is_file() || meta.nlink() != 1 {
+            return Err(std::io::Error::other(format!("unsafe header: {}", entry.path().display())));
+        }
+    }
+    Ok(())
+}
+
 /// Delete the headers below `dir` that are not in `want`: an include directory
 /// says what there is, and one left from an earlier build says it wrongly.
 fn sweep_headers(dir: &Path, root: &Path, want: &BTreeSet<PathBuf>) {
@@ -234,7 +250,7 @@ fn sweep_headers(dir: &Path, root: &Path, want: &BTreeSet<PathBuf>) {
         if is_runtimes_header(rel) {
             continue;
         }
-        if path.is_dir() {
+        if path.symlink_metadata().unwrap().is_dir() {
             sweep_headers(&path, root, want);
             let _ = fs::remove_dir(&path);
         } else if !want.contains(rel) {
@@ -464,7 +480,6 @@ fn build_rust_sysdeps(arch: Arch, mlibc_root: &Path, ws_root: &Path, build_dir: 
     let system_dir = ws_root.join("system");
     let idl_dir = ws_root.join("idl");
     let kernel_dir = ws_root.join("kernel");
-    let target_spec = kernel_dir.join(arch.user_target_json());
     let cargo_target = build_dir.join("rust-target");
     fs::create_dir_all(&cargo_target).unwrap();
 
@@ -475,14 +490,11 @@ fn build_rust_sysdeps(arch: Arch, mlibc_root: &Path, ws_root: &Path, build_dir: 
         .map(|s| s.trim_matches('"').to_string())
         .unwrap_or_else(|| "nightly-2026-11-11".to_string());
 
-    let rustc_sysroot = run_capture(
-        Command::new("rustc")
-            .arg(format!("+{channel}"))
-            .args(["--print", "sysroot"])
-            .env_remove("RUSTUP_TOOLCHAIN")
-            .current_dir(&system_dir),
-        "rustc --print sysroot",
-    );
+    let rustc = env::var_os("SILICA_RUSTC").map(PathBuf::from).unwrap_or_else(|| {
+        ws_root.join("target/rust-build/host/stage1/bin/rustc")
+    });
+    let targets = run_capture(Command::new(&rustc).args(["--print", "target-list"]), "Silica target list");
+    assert!(targets.lines().any(|t| t == arch.triple()), "missing built-in target {}", arch.triple());
 
     let patch_file = build_dir.join("cargo-patch.toml");
     let patch_toml = format!(
@@ -508,27 +520,7 @@ silica-inet = {{ path = "{system}/inet" }}
     );
     write_if_changed(&patch_file, &patch_toml);
 
-    let sysroot_vendor = PathBuf::from(&rustc_sysroot).join("lib/rustlib/src/rust/library/vendor");
-    let merged_vendor = build_dir.join("merged-vendor");
-    if merged_vendor.exists() {
-        fs::remove_dir_all(&merged_vendor).unwrap();
-    }
-    fs::create_dir_all(&merged_vendor).unwrap();
-    for (prefix, dir) in [("sys", &sysroot_vendor), ("usr", &system_dir.join("vendor"))] {
-        if let Ok(rd) = fs::read_dir(dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.join(".cargo-checksum.json").exists() {
-                    let link = merged_vendor.join(format!("{prefix}-{}", ent.file_name().to_string_lossy()));
-                    let _ = fs::remove_file(&link);
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink(&p, &link).unwrap();
-                }
-            }
-        }
-    }
-
-    eprintln!("[build-sysroot] compiling silica-sysdeps ({}, PIC, +{channel})", arch.name());
+    eprintln!("[build-sysroot] compiling silica-sysdeps ({}, PIC, {})", arch.triple(), rustc.display());
 
     run(
         Command::new("cargo")
@@ -541,24 +533,21 @@ silica-inet = {{ path = "{system}/inet" }}
                 "--manifest-path",
                 rust_dir.join("Cargo.toml").to_str().unwrap(),
                 "--target",
-                target_spec.to_str().unwrap(),
-                "-Zjson-target-spec",
+                arch.triple(),
                 "-Zbuild-std=core,alloc,compiler_builtins",
                 "-Zbuild-std-features=compiler-builtins-mem",
+                "--locked",
                 "--config",
                 patch_file.to_str().unwrap(),
-                "--config",
-                "source.crates-io.replace-with=\"vendored-sources\"",
-                "--config",
-                &format!("source.vendored-sources.directory=\"{}\"", merged_vendor.display()),
             ])
             .env("CARGO_TARGET_DIR", &cargo_target)
+            .env("RUSTC", rustc)
             .env("RUSTFLAGS", "-C relocation-model=pic")
             .env_remove("RUSTC_WRAPPER"),
         "cargo build silica-sysdeps",
     );
 
-    let archive = cargo_target.join(arch.user_target_dir()).join("release/libsilica_sysdeps.a");
+    let archive = cargo_target.join(arch.triple()).join("release/libsilica_sysdeps.a");
     let whole_o = build_dir.join("silica_sysdeps_whole.o");
     let localized_o = build_dir.join("libsilica_sysdeps.o");
 
@@ -592,7 +581,7 @@ silica-inet = {{ path = "{system}/inet" }}
 }
 
 fn collect_sources(arch: Arch, mlibc_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
-    let a = arch.name();
+    let a = arch.upstream_dir();
     let mut rtld_only = vec![
         PathBuf::from("options/rtld/generic/main.cpp"),
         PathBuf::from("options/rtld/generic/linker.cpp"),
@@ -635,9 +624,9 @@ fn collect_sources(arch: Arch, mlibc_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>
         PathBuf::from("sysdeps/silica/generic/thread.cpp"),
         PathBuf::from("sysdeps/silica/generic/cpu.cpp"),
     ];
-    if arch == Arch::X86_64 {
-        libc_cpp_and_s.push(PathBuf::from("options/internal/x86_64/assembly-asserts.cpp"));
-        libc_cpp_and_s.push(PathBuf::from("options/ansi/x86_64/strcmp.cpp"));
+    if arch == Arch::Amd64 {
+        libc_cpp_and_s.push(PathBuf::from(format!("options/internal/{a}/assembly-asserts.cpp")));
+        libc_cpp_and_s.push(PathBuf::from(format!("options/ansi/{a}/strcmp.cpp")));
     } else if mlibc_root.join(format!("options/internal/{a}/assembly-asserts.cpp")).exists() {
         libc_cpp_and_s.push(PathBuf::from(format!("options/internal/{a}/assembly-asserts.cpp")));
     }
@@ -753,7 +742,7 @@ fn compile_jobs(
                 "-MF",
                 job.dep.to_str().unwrap(),
             ]);
-            if arch == Arch::X86_64 {
+            if arch == Arch::Amd64 {
                 cmd.arg("-DMLIBC_ARCH_HAS_STRCMP=1");
             }
             if job.static_mode {
@@ -923,7 +912,7 @@ fn main() {
     let mut with_cxx = true;
     let mut headers_only = false;
     let mut check_abi = Vec::new();
-    let mut arch = Arch::X86_64;
+    let mut arch = Arch::Amd64;
     let mut positional = Vec::new();
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -933,7 +922,7 @@ fn main() {
             "--headers-only" => headers_only = true,
             "--check-abi" => check_abi.push(PathBuf::from(it.next().expect("--check-abi requires a Rust file"))),
             "--arch" => {
-                let v = it.next().expect("--arch requires x86_64 or aarch64");
+                let v = it.next().expect("--arch requires amd64 or aarch64");
                 arch = Arch::from_str(&v);
             }
             _ => positional.push(arg),
@@ -958,7 +947,7 @@ fn main() {
     let build_dir = positional
         .get(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| ws_root.join(format!("target/mlibc-build-{}", arch.name())));
+        .unwrap_or_else(|| ws_root.join(format!("target/mlibc-build-{}", arch.triple())));
 
     fs::create_dir_all(&build_dir).unwrap();
     let sysroot_inc = out_sysroot.join("include");
@@ -974,6 +963,7 @@ fn main() {
 
     let gen_static = build_dir.join("gen-static");
     let gen_dynamic = build_dir.join("gen-dynamic");
+    check_header_tree(&sysroot_inc).expect("check existing sysroot headers");
     write_configs(&gen_static, &gen_dynamic, &sysroot_inc);
     install_headers(&mlibc_root, &sysroot_inc);
 
@@ -992,7 +982,7 @@ fn main() {
 
     let clang_res = run_capture(Command::new(llvm_bin.join("clang")).arg("-print-resource-dir"), "clang -print-resource-dir");
     let make_includes = |gen_dir: &Path| -> Vec<PathBuf> {
-        let a = arch.name();
+        let a = arch.upstream_dir();
         vec![
             gen_dir.to_path_buf(),
             mlibc_root.join("sysdeps/silica/include"),
@@ -1192,4 +1182,33 @@ fn main() {
     std::os::unix::fs::symlink(&out_sysroot, &default_link).unwrap();
 
     eprintln!("[build-sysroot] SUCCESS: native {} sysroot ready at {}", arch.triple(), out_sysroot.display());
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn stale_include_link_cannot_delete_other_files() {
+        let root = env::temp_dir().join(format!("mlibc-sweep-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let include = root.join("include");
+        let outside = root.join("outside");
+        fs::create_dir(&include).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.h"), "owned elsewhere").unwrap();
+        symlink(&outside, include.join("stale")).unwrap();
+        assert!(check_header_tree(&include).is_err());
+        assert!(check_header_tree(&include.join("stale")).is_err());
+        sweep_headers(&include, &include, &BTreeSet::new());
+        check_header_tree(&include).unwrap();
+        fs::hard_link(outside.join("keep.h"), include.join("mlibc-config.h")).unwrap();
+        assert!(check_header_tree(&include).is_err());
+        let kept = fs::read_to_string(outside.join("keep.h")).ok();
+        let removed = include.join("stale").symlink_metadata().is_err();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(kept.as_deref(), Some("owned elsewhere"));
+        assert!(removed);
+    }
 }
