@@ -166,6 +166,9 @@ jobs:
             uses: actions/checkout@v4
             with:
               repository: 'managarm/managarm'
+              # Protocol revision at our mlibc fork point (7c2a1781). Later
+              # FdSlot headers require a different file table ABI.
+              ref: c6ebdc134be030121e4a8d7187635a7b1049a5f2
               path: 'src/mlibc/subprojects/managarm'
           - if: ${{ matrix.sysdeps == 'managarm' }}
             name: Clone managarm/bragi
