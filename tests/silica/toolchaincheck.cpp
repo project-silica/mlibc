@@ -10,6 +10,7 @@
 #endif
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -115,6 +116,9 @@ int32_t __silica_sys_native_raw_recv(
 	uint64_t *badge_out, uint64_t *label_out, uint64_t *words_out
 );
 int32_t __silica_sys_native_proc_spawn_ex(const NativeSpawnEx *spec, uint64_t *child_out);
+int32_t __silica_sys_native_proc_spawn_stdio(
+	const NativeSpawnEx *spec, uint64_t *child_out, uint64_t modes, uint64_t event, int32_t *descriptors
+);
 int32_t __silica_sys_native_proc_destroy(uint64_t child_handle);
 int32_t __silica_sys_native_proc_answer_peer_fault(
 	uint64_t child_handle, uint64_t label, uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3
@@ -481,6 +485,49 @@ std::vector<uint8_t> make_hostile_wx_dso() {
 	std::memcpy(ph + 40, &p_memsz, 8);
 	std::memcpy(ph + 48, &p_align, 8);
 	return elf;
+}
+
+// Check the mode word before launching. Use a real executable so a
+// rejected request cannot pass merely because image loading failed.
+bool rejected_stdio(const std::vector<uint8_t> &image) {
+	NativeSpawnEx spec{};
+	spec.image_ptr = image.data();
+	spec.image_len = image.size();
+	spec.mem_bits = 23;
+	spec.aspace_bits = 17;
+	spec.id = 109;
+	uint64_t slot = 0;
+	const auto event = __silica_sys_native_obj_new(OBJ_NOTIFICATION, 0, &slot);
+	if (!event) return false;
+	const auto endpoint = __silica_sys_native_obj_new(OBJ_ENDPOINT, 0, &spec.exit_ep);
+	if (!endpoint) {
+		__silica_sys_native_obj_destroy(event);
+		return false;
+	}
+	spec.fault_ep = spec.exit_ep;
+	constexpr char options[] = "command-v1 a78 a6f6b";
+	spec.opts_ptr = reinterpret_cast<const uint8_t *>(options);
+	spec.opts_len = sizeof(options) - 1;
+	auto rejects = [&](uint64_t modes, uint64_t note) {
+		uint64_t child = 0;
+		int32_t fds[] = {-1, -1, -1};
+		const auto rc = __silica_sys_native_proc_spawn_stdio(&spec, &child, modes, note, fds);
+		if (child) __silica_sys_native_proc_destroy(child);
+		return rc == EINVAL && !child && fds[0] == -1 && fds[1] == -1 && fds[2] == -1;
+	};
+	bool ok = rejects(64, slot) && rejects(UINT64_MAX, slot) && rejects(1, 0);
+	for (unsigned i = 0; i < 3; ++i)
+		ok = ok && rejects(9u << i, slot); // both pipe and null
+	uint64_t args[8]{};
+	spec.args_ptr = args;
+	ok = ok && rejects(2, slot);
+	spec.args_ptr = nullptr;
+	const NativeGrant grant{slot, 0, 0, 0};
+	spec.grants_ptr = &grant;
+	spec.grant_count = 1;
+	ok = ok && rejects(2, slot);
+	ok = __silica_sys_native_obj_destroy(endpoint) == 0 && ok;
+	return __silica_sys_native_obj_destroy(event) == 0 && ok;
 }
 
 int run_child(
@@ -882,6 +929,7 @@ int main() {
 	Directory process_dir(dir_create_dir(root_dir, "tc-proc"));
 	auto &probe = files["test-process"];
 	bool process = process_dir.cap && !probe.empty() &&
+		rejected_stdio(probe) &&
 		write_dir_file(process_dir.cap, "probe", probe.data(), probe.size()) &&
 		run_child("process", probe, nullptr, 25, 106, {{process_dir.cap, R_CALL, 0, 0}}, "dirs=work:0") == 0 &&
 		run_child("process_nul", probe, nullptr, 23, 107, {}, "command-v1 a00") == 1 &&

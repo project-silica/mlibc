@@ -22,6 +22,23 @@ missing arguments and invalid environment entries terminate startup
 before the program runs. The native option parser sees no grant selectors
 in this record. Existing services continue to use named grant options.
 
+For a command with redirected streams, `__silica_sys_native_proc_spawn_stdio`
+accepts one mode word. Bits 0–2 request pipes for input, output and error
+respectively. Bits 3–5 select empty input or discarded output. An unset pair
+selects the runtime default. Conflicting bits, reserved bits, extra arguments
+or application grants are rejected. This entry point takes the existing
+`NativeSpawnEx` record and returns three local descriptors, with -1 for each
+unrequested pipe. It transfers ownership only on successful launch.
+
+The startup page carries `stdio-v1` in the first argument word and the modes
+in the second. A piped child receives a write-only data-ready notification
+with badge 2 in slot 0, a local wake notification in slot 1 and one 16 KiB
+frame for each requested descriptor in slots 2 through 4. Slots are relative
+to the first grant. Only the parent can signal cancellation. A single
+receiver waits for stream notifications and the child's exit or fault.
+Local descriptors keep buffered data alive after termination. The kernel
+reports termination independently of the contents of the shared frames.
+
 ## Building the Sysroot
 
 Build a stage 1 Silica Rust compiler with host libraries and matching Rust sources. Its locked library dependencies must be cached for offline Cargo. Sysdeps rebuilds core and alloc with abort-on-panic and compiler memory builtins so the loader can start before the C and unwind libraries. Set `SILICA_RUSTC` to the absolute compiler path for a separate build directory. The headers-only step needs only Clang. From the workshop root run

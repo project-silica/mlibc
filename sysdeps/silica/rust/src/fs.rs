@@ -52,6 +52,11 @@ pub struct StatInfo {
 pub enum Obj {
     Empty,
     Log,
+    Sink,
+    ProcessPipe {
+        end: Arc<crate::process_pipe::End>,
+        nonblocking: bool,
+    },
     File {
         f: File,
         cap: Cap,
@@ -162,10 +167,11 @@ static CWD_PATH: Lock<String> = Lock::new(String::new());
 
 /// Initialize fds 0/1/2 and discover granted directory capabilities from
 /// `dirs=<name>:<slot>,...` and/or `AppManifest` (`bundle:ro` at slot 5).
-pub fn start() {
+pub fn start(info: &silica_rt::ProcessInfo) {
     {
+        let stdio = crate::process_pipe::startup(info).unwrap_or_else(|_| silica_rt::exit(1));
         let mut fds = FDS.lock();
-        for (fd, obj) in [Obj::Empty, Obj::Log, Obj::Log].into_iter().enumerate() {
+        for (fd, obj) in stdio.into_iter().enumerate() {
             fds.set(fd, FdEntry { obj: Arc::new(Lock::new(obj)), cloexec: false });
         }
     }
@@ -309,7 +315,8 @@ pub fn fcntl(fd: i32, cmd: i32, arg: i64) -> Result<i32, i32> {
                 Obj::Dir { .. } | Obj::Names { .. } => O_RDONLY | O_DIRECTORY,
                 Obj::LoaderFrame { .. } => O_RDONLY,
                 Obj::Empty => O_RDONLY,
-                Obj::Log => O_WRONLY,
+                Obj::Log | Obj::Sink => O_WRONLY,
+                Obj::ProcessPipe { end, nonblocking } => end.flags() | if *nonblocking { O_NONBLOCK } else { 0 },
             };
             Ok(fl)
         }
@@ -326,7 +333,7 @@ pub fn fcntl(fd: i32, cmd: i32, arg: i64) -> Result<i32, i32> {
                     s.nonblocking = nb;
                     Ok(0)
                 }
-                Obj::PipeRead { nonblocking, .. } | Obj::PipeWrite { nonblocking, .. } => {
+                Obj::PipeRead { nonblocking, .. } | Obj::PipeWrite { nonblocking, .. } | Obj::ProcessPipe { nonblocking, .. } => {
                     *nonblocking = nb;
                     Ok(0)
                 }
@@ -862,7 +869,12 @@ pub fn read(fd: i32, out: &mut [u8]) -> Result<usize, i32> {
             drop(o);
             p.read(out, nb)
         }
-        Obj::PipeWrite { .. } => Err(EBADF),
+        Obj::ProcessPipe { end, nonblocking } => {
+            let (pipe, nb) = (end.clone(), *nonblocking);
+            drop(o);
+            pipe.read(out, nb)
+        }
+        Obj::PipeWrite { .. } | Obj::Sink => Err(EBADF),
         Obj::Empty | Obj::Log => Ok(0),
         Obj::File { f, pos, flags, bulk, lock, .. } => {
             if (*flags & O_ACCMODE) == O_WRONLY {
@@ -908,7 +920,13 @@ pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, i32> {
             drop(o);
             p.write(bytes, nb)
         }
+        Obj::ProcessPipe { end, nonblocking } => {
+            let (pipe, nb) = (end.clone(), *nonblocking);
+            drop(o);
+            pipe.write(bytes, nb)
+        }
         Obj::PipeRead { .. } | Obj::Empty => Err(EBADF),
+        Obj::Sink => Ok(bytes.len()),
         Obj::Log => {
             write_log(bytes);
             Ok(bytes.len())
@@ -1052,12 +1070,12 @@ pub fn stat_fd(fd: i32) -> Result<StatInfo, i32> {
         Obj::File { f, cap, flags, .. } => stat_file(f, *cap, (*flags & O_ACCMODE) == O_RDONLY),
         Obj::Dir { d, cap, readonly, .. } => stat_dir(d, *cap, *readonly),
         Obj::Names { path, .. } => Ok(stat_names(path)),
-        Obj::PipeRead { .. } | Obj::PipeWrite { .. } => Ok(own(S_IFIFO)),
+        Obj::PipeRead { .. } | Obj::PipeWrite { .. } | Obj::ProcessPipe { .. } => Ok(own(S_IFIFO)),
         Obj::Socket(_) => Ok(own(S_IFSOCK)),
         Obj::LoaderFrame { frame, len, .. } => {
             Ok(StatInfo { volume: 0, id: object(frame.cap())?, size: *len, modified_ns: 0, kind: S_IFREG, readonly: true })
         }
-        Obj::Empty | Obj::Log => Ok(own(S_IFCHR)),
+        Obj::Empty | Obj::Log | Obj::Sink => Ok(own(S_IFCHR)),
     }
 }
 
