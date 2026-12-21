@@ -1,6 +1,7 @@
 name: Silica
 on:
   pull_request:
+  workflow_dispatch:
   push:
     branches: [main]
 permissions:
@@ -10,26 +11,26 @@ jobs:
     name: check / pre-merge
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: mlibc
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: project-silica/idl
           ref: cf0eb07db34f495f898f335779b084be13564713
           path: idl
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: project-silica/kernel
-          ref: 38ce87b1fcb52b37194e9ac493cdc5824b766d9c
+          ref: 3852c533ac3dd121e5bc862f482ae0948e937582
           path: kernel
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: project-silica/system
-          ref: 9bf58eca80db989564276eef6323741f831e3f80
+          ref: d8dc1e32c0e25bb35ed9da8a1e8b74ac2d1ff109
           path: system
           persist-credentials: false
       - name: Test sysroot builder and capability directory selection

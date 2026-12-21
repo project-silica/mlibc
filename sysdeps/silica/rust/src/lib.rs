@@ -23,6 +23,7 @@ mod mem;
 mod native;
 mod net;
 mod pipe;
+mod process_pipe;
 mod sync;
 mod threads;
 
@@ -79,7 +80,7 @@ fn build_entry_stack(info: &'static ProcessInfo) -> *const usize {
     PID.store(pid, Ordering::Relaxed);
     native::init(info);
     threads::start_main();
-    fs::start();
+    fs::start(info);
 
     let mut owned: Vec<Vec<u8>> = Vec::new();
     let mut argv_indices: Vec<usize> = Vec::new();

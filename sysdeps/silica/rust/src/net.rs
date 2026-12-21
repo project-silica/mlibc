@@ -259,7 +259,21 @@ impl Drop for Socket {
     }
 }
 
-static NET_NOTE: Lock<Option<Object>> = Lock::new(None);
+enum Wake {
+    Local(Object),
+    Granted(Cap),
+}
+
+impl Wake {
+    fn cap(&self) -> Cap {
+        match self {
+            Self::Local(note) => note.cap(),
+            Self::Granted(cap) => *cap,
+        }
+    }
+}
+
+static NET_NOTE: Lock<Option<Wake>> = Lock::new(None);
 static TCP: Lock<Option<Tcp>> = Lock::new(None);
 static EPOCH: AtomicU32 = AtomicU32::new(0);
 /// Threads in [`poll`]. Each is counted before it looks at anything: what
@@ -290,13 +304,35 @@ impl Drop for Poller {
 fn net_note_cap() -> Result<Cap, i32> {
     let mut n = NET_NOTE.lock();
     if n.is_none() {
-        *n = Some(Object::new(ObjectType::Notification, 0).map_err(|_| ENOMEM)?);
+        *n = Some(Wake::Local(Object::new(ObjectType::Notification, 0).map_err(|_| ENOMEM)?));
     }
     Ok(n.as_ref().unwrap().cap())
 }
 
 fn existing_net_note() -> Option<Cap> {
-    NET_NOTE.lock().as_ref().map(Object::cap)
+    NET_NOTE.lock().as_ref().map(Wake::cap)
+}
+
+/// At startup a child can be supplied its own notification. Its parent
+/// signals bit 0 for standard streams. The rest of the bit layout is
+/// unchanged. Exactly one local poller listens on it at any time.
+pub fn install_wake(cap: Cap) -> Result<(), i32> {
+    let mut slot = NET_NOTE.lock();
+    if slot.is_some() { return Err(EINVAL); }
+    *slot = Some(Wake::Granted(cap));
+    Ok(())
+}
+
+pub fn epoch() -> u32 {
+    EPOCH.load(Ordering::Acquire)
+}
+
+pub fn wait_stream(epoch: u32, notification: bool) {
+    if notification {
+        block_net(epoch, 0);
+    } else {
+        let _ = threads::futex_wait(EPOCH.as_ptr() as usize, epoch, None);
+    }
 }
 
 pub fn wake_pollers() {
@@ -1660,8 +1696,9 @@ fn check_poll_fd(fd: i32, events: i16) -> (i16, bool) {
             (events & (POLLIN | POLLOUT), false)
         }
         Obj::LoaderFrame { .. } => (events & POLLIN, false),
-        Obj::Log => (events & POLLOUT, false),
-        Obj::Empty => (0, false),
+        Obj::ProcessPipe { end, .. } => end.poll(events),
+        Obj::Log | Obj::Sink => (events & POLLOUT, false),
+        Obj::Empty => (events & POLLIN, false),
     }
 }
 

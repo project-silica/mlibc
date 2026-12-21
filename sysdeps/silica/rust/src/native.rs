@@ -10,6 +10,8 @@
 
 use libc::*;
 use crate::sync::Lock;
+use crate::process_pipe::{self, Launch, Session};
+use alloc::sync::Arc;
 use crate::threads;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
@@ -100,7 +102,11 @@ impl<T> Slab<T> {
 static OBJECTS: Lock<Slab<Object>> = Lock::new(Slab::new());
 static MEMORIES: Lock<Slab<Memory>> = Lock::new(Slab::new());
 static LENTS: Lock<Slab<Lent>> = Lock::new(Slab::new());
-static CHILDREN: Lock<Slab<Child>> = Lock::new(Slab::new());
+struct ChildEntry {
+    child: Child,
+    streams: Option<Arc<Session>>,
+}
+static CHILDREN: Lock<Slab<ChildEntry>> = Lock::new(Slab::new());
 static PREPARED: Lock<Slab<Prepared>> = Lock::new(Slab::new());
 
 pub fn init(info: &'static ProcessInfo) {
@@ -872,6 +878,41 @@ pub unsafe extern "C" fn __silica_sys_native_raw_recv(
     }
 }
 
+/// The sole receiver for a child with redirected standard streams. Only
+/// the parent's original notification capability can set bit 0. A child's
+/// write-only capability wakes local readers but cannot supply an exit.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_proc_listen(
+    ep: u64,
+    event: u64,
+    badge: *mut u64,
+    label: *mut u64,
+    words: *mut u64,
+) -> i32 {
+    if badge.is_null() || label.is_null() || words.is_null() {
+        return EINVAL;
+    }
+    loop {
+        let message = match sys::recv_listening(Cap(ep), Cap(event), sys::Wait::Forever) {
+            Ok(m) => m,
+            Err(_) => return EIO,
+        };
+        if let Some(signals) = message.signals() {
+            if signals & 1 != 0 { return ECANCELED; }
+            if signals & process_pipe::READY != 0 { crate::net::wake_pollers(); }
+            continue;
+        }
+        // SAFETY: the caller supplies places for two scalars and four
+        // message words, live until this invocation returns.
+        unsafe {
+            badge.write(message.badge);
+            label.write(message.info.label());
+            words.copy_from_nonoverlapping(message.words.as_ptr(), 4);
+        }
+        return 0;
+    }
+}
+
 fn ensure_spawn_scratch() -> Option<usize> {
     match SPAWN_SCRATCH.load(Ordering::Relaxed) {
         0 => {
@@ -930,6 +971,43 @@ pub extern "C" fn __silica_sys_native_proc_prepare_free(prep_handle: u64) -> i32
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __silica_sys_native_proc_spawn_ex(spec_ptr: *const NativeSpawnEx, child_out: *mut u64) -> i32 {
+    // SAFETY: forward the native spawn contract without adding grants.
+    unsafe { spawn(spec_ptr, child_out, None) }
+}
+
+/// Launch an image with explicit standard stream modes. Existing callers
+/// of NativeSpawnEx retain their original layout and exact grant list.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_proc_spawn_stdio(
+    spec_ptr: *const NativeSpawnEx,
+    child_out: *mut u64,
+    modes: u64,
+    event: u64,
+    descriptors: *mut i32,
+) -> i32 {
+    if spec_ptr.is_null() || child_out.is_null() || descriptors.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the same borrowed native spawn record as spawn_ex.
+    let spec = unsafe { &*spec_ptr };
+    if spec.grant_count != 0 || !spec.args_ptr.is_null() {
+        return EINVAL;
+    }
+    let mut launch = match Launch::new(modes, Cap(event)) {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    // SAFETY: launch keeps every grant and descriptor live across spawn.
+    let rc = unsafe { spawn(spec_ptr, child_out, Some(&launch)) };
+    if rc == 0 {
+        // SAFETY: the caller provides space for three descriptors and
+        // takes over exactly the nonnegative entries on success.
+        unsafe { descriptors.copy_from_nonoverlapping(launch.commit().as_ptr(), 3) };
+    }
+    rc
+}
+
+unsafe fn spawn(spec_ptr: *const NativeSpawnEx, child_out: *mut u64, io: Option<&Launch>) -> i32 {
     if spec_ptr.is_null() || child_out.is_null() {
         return EINVAL;
     }
@@ -1018,6 +1096,12 @@ pub unsafe extern "C" fn __silica_sys_native_proc_spawn_ex(spec_ptr: *const Nati
     prog.grants = &grants;
     prog.args = args;
     prog.options = opts;
+    if let Some(io) = io {
+        prog.args = io.args;
+        if io.session.is_some() {
+            prog.grants = &io.grants;
+        }
+    }
 
     let child = match silica_proc::spawn(&parent, &prog) {
         Ok(child) => child,
@@ -1025,15 +1109,17 @@ pub unsafe extern "C" fn __silica_sys_native_proc_spawn_ex(spec_ptr: *const Nati
     };
     drop(prep_guard);
     // SAFETY: the caller's place for the handle, checked above.
-    unsafe { child_out.write(CHILDREN.lock().insert(child)) };
+    let streams = io.and_then(|io| io.session.clone());
+    unsafe { child_out.write(CHILDREN.lock().insert(ChildEntry { child, streams })) };
     0
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_native_proc_destroy(child_handle: u64) -> i32 {
     let removed = CHILDREN.lock().remove(child_handle);
-    let Some(child) = removed else { return ENOENT };
+    let Some(ChildEntry { child, streams }) = removed else { return ENOENT };
     let res = child.destroy();
+    if let Some(session) = streams { session.finish(); }
     let _ = silica_rt::mem::trim();
     if res.is_ok() { 0 } else { EIO }
 }
@@ -1056,5 +1142,5 @@ pub extern "C" fn __silica_sys_native_proc_answer_peer_fault(
         badge: 0,
         words: [w0, w1, w2, w3],
     };
-    i32::from(child.answer_peer_fault(&msg))
+    i32::from(child.child.answer_peer_fault(&msg))
 }
