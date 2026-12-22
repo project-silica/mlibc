@@ -475,8 +475,9 @@ fn check_rust_abi(arch: Arch, file: &Path, llvm_bin: &Path, sysroot_inc: &Path, 
     eprintln!("[build-sysroot] {}: {constants} constants and {structs} structures are the C headers'", file.display());
 }
 
-fn build_rust_sysdeps(arch: Arch, mlibc_root: &Path, ws_root: &Path, build_dir: &Path, llvm_bin: &Path) -> PathBuf {
-    let rust_dir = mlibc_root.join("sysdeps/silica/rust");
+/// libc's Rust: the archives of `sysdeps/silica/rust` (the backend) and
+/// `sysdeps/silica/memory` (`memcpy` and its like).
+fn build_rust(arch: Arch, mlibc_root: &Path, ws_root: &Path, build_dir: &Path) -> (PathBuf, PathBuf) {
     let system_dir = ws_root.join("system");
     let idl_dir = ws_root.join("idl");
     let kernel_dir = ws_root.join("kernel");
@@ -526,7 +527,7 @@ silica-net = {{ path = "{system}/net" }}
 
     eprintln!("[build-sysroot] compiling silica-sysdeps ({}, PIC, {})", arch.triple(), rustc.display());
 
-    run(
+    let build = |dir: &str, config: &[&str]| run(
         Command::new("cargo")
             .arg(format!("+{channel}"))
             .env_remove("RUSTUP_TOOLCHAIN")
@@ -535,21 +536,46 @@ silica-net = {{ path = "{system}/net" }}
                 "--release",
                 "--offline",
                 "--manifest-path",
-                rust_dir.join("Cargo.toml").to_str().unwrap(),
+                mlibc_root.join("sysdeps/silica").join(dir).join("Cargo.toml").to_str().unwrap(),
                 "--target",
                 arch.triple(),
                 "--locked",
-                "--config",
-                patch_file.to_str().unwrap(),
             ])
+            .args(config)
             .env("CARGO_TARGET_DIR", &cargo_target)
-            .env("RUSTC", rustc)
+            .env("RUSTC", &rustc)
             .env("RUSTFLAGS", format!("--sysroot={} -C relocation-model=pic -C force-frame-pointers=yes", sysroot.display()))
             .env_remove("RUSTC_WRAPPER"),
-        "cargo build silica-sysdeps",
+        &format!("cargo build sysdeps/silica/{dir}"),
     );
+    let made = cargo_target.join(arch.triple()).join("release");
+    build("rust", &["--config", patch_file.to_str().unwrap()]);
+    build("memory", &[]);
+    (made.join("libsilica_sysdeps.a"), made.join("libsilica_memory.a"))
+}
 
-    let archive = cargo_target.join(arch.triple()).join("release/libsilica_sysdeps.a");
+/// The functions of `sysdeps/silica/memory`.
+const MEMORY: [&str; 7] = ["memcpy", "memmove", "memset", "memcmp", "bcmp", "memchr", "strlen"];
+
+/// The memory functions as one object for libc, and as one ld-silica.so keeps
+/// to itself. Weak: a program linked statically may have them from Rust.
+fn memory_objects(archive: &Path, build_dir: &Path, llvm_bin: &Path) -> (PathBuf, PathBuf) {
+    let whole = build_dir.join("silica_memory_whole.o");
+    let (libc_o, rtld_o) = (build_dir.join("libsilica_memory.o"), build_dir.join("rtld_silica_memory.o"));
+    let mut link = Command::new(llvm_bin.join("ld.lld"));
+    link.arg("-r").args(MEMORY.map(|f| format!("--undefined={f}"))).arg(archive).arg("-o").arg(&whole);
+    run(&mut link, "ld.lld -r silica-memory");
+    let mut keep = Command::new(llvm_bin.join("llvm-objcopy"));
+    keep.args(MEMORY.map(|f| format!("--keep-global-symbol={f}"))).args(MEMORY.map(|f| format!("--weaken-symbol={f}"))).arg(&whole).arg(&libc_o);
+    run(&mut keep, "llvm-objcopy silica-memory");
+    let mut hide = Command::new(llvm_bin.join("llvm-objcopy"));
+    hide.args(MEMORY.map(|f| format!("--set-symbol-visibility={f}=hidden"))).arg(&libc_o).arg(&rtld_o);
+    run(&mut hide, "llvm-objcopy silica-memory for ld-silica.so");
+    (libc_o, rtld_o)
+}
+
+/// The backend as one object that shows only what the C++ half calls.
+fn sysdeps_object(archive: &Path, build_dir: &Path, llvm_bin: &Path) -> PathBuf {
     let whole_o = build_dir.join("silica_sysdeps_whole.o");
     let localized_o = build_dir.join("libsilica_sysdeps.o");
 
@@ -980,7 +1006,9 @@ fn main() {
         return;
     }
 
-    let silica_sysdeps_o = build_rust_sysdeps(arch, &mlibc_root, &ws_root, &build_dir, &llvm_bin);
+    let (sysdeps_a, memory_a) = build_rust(arch, &mlibc_root, &ws_root, &build_dir);
+    let silica_sysdeps_o = sysdeps_object(&sysdeps_a, &build_dir, &llvm_bin);
+    let (memory_o, rtld_memory_o) = memory_objects(&memory_a, &build_dir, &llvm_bin);
 
     let clang_res = run_capture(Command::new(llvm_bin.join("clang")).arg("-print-resource-dir"), "clang -print-resource-dir");
     let make_includes = |gen_dir: &Path| -> Vec<PathBuf> {
@@ -1073,7 +1101,7 @@ fn main() {
     let libc_a = sysroot_lib.join("libc.a");
     let _ = fs::remove_file(&libc_a);
     let mut ar = Command::new(llvm_bin.join("llvm-ar"));
-    ar.arg("rcsD").arg(&libc_a).arg(&silica_sysdeps_o);
+    ar.arg("rcsD").arg(&libc_a).arg(&silica_sysdeps_o).arg(&memory_o);
     for o in &static_objs {
         ar.arg(o);
     }
@@ -1106,9 +1134,7 @@ fn main() {
         ld_so.to_str().unwrap(),
         silica_sysdeps_o.to_str().unwrap(),
     ]);
-    for o in &dynamic_rtld_objs {
-        ld_cmd.arg(o);
-    }
+    ld_cmd.arg(&rtld_memory_o).args(&dynamic_rtld_objs);
     ld_cmd.arg(&builtins);
     run(&mut ld_cmd, "ld.lld ld-silica.so");
 
@@ -1130,9 +1156,7 @@ fn main() {
         "-o",
         libc_so.to_str().unwrap(),
     ]);
-    for o in &dynamic_libc_objs {
-        libc_so_cmd.arg(o);
-    }
+    libc_so_cmd.arg(&memory_o).args(&dynamic_libc_objs);
     libc_so_cmd.arg(&ld_so);
     libc_so_cmd.arg(&builtins);
     run(&mut libc_so_cmd, "ld.lld libc.so");

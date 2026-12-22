@@ -1,0 +1,21 @@
+[package]
+name = "silica-memory"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "libc's memcpy, memmove, memset, memcmp, bcmp, memchr and strlen on Silica: silica-accel's, which Rust programs have too."
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+silica-accel = { path = "../../../../kernel/accel" }
+
+[workspace]
+
+# One object with these functions and nothing else in it.
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = true
+codegen-units = 1

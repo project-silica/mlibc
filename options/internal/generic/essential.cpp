@@ -1,6 +1,8 @@
 #include <string.h>
 #include <stdint.h>
 
+#ifndef __silica__ // sysdeps/silica/memory has them.
+
 namespace {
 	template<typename T>
 	[[gnu::always_inline]]
@@ -213,3 +215,5 @@ size_t strlen(const char *s) {
 		len++;
 	return len;
 }
+
+#endif
