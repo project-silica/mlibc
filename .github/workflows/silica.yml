@@ -24,19 +24,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: project-silica/kernel
-          ref: 3852c533ac3dd121e5bc862f482ae0948e937582
+          ref: f1426364fa5964df7186d1f9aef71d799dc4379c
           path: kernel
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: project-silica/system
-          ref: d8dc1e32c0e25bb35ed9da8a1e8b74ac2d1ff109
+          ref: e7d3b947959932b6e86543d451c94f087783502a
           path: system
           persist-credentials: false
       - name: Test sysroot builder and capability directory selection
         working-directory: mlibc
         run: |
-          rustup toolchain install nightly-2026-11-11 --profile minimal
-          export RUSTUP_TOOLCHAIN=nightly-2026-11-11
+          rustup toolchain install 1.100.1 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.100.1
           cargo test --locked --offline --manifest-path tools/build-sysroot/Cargo.toml
           cargo test --locked --offline --manifest-path sysdeps/silica/rust/Cargo.toml --test directory_grants

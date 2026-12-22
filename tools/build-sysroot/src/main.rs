@@ -488,11 +488,15 @@ fn build_rust_sysdeps(arch: Arch, mlibc_root: &Path, ws_root: &Path, build_dir: 
         .lines()
         .find_map(|l| l.trim().strip_prefix("channel = "))
         .map(|s| s.trim_matches('"').to_string())
-        .unwrap_or_else(|| "nightly-2026-11-11".to_string());
+        .expect("system/rust-toolchain.toml names no channel");
 
     let rustc = env::var_os("SILICA_RUSTC").map(PathBuf::from).unwrap_or_else(|| {
         ws_root.join("target/rust-build/host/stage1/bin/rustc")
     });
+    // core and alloc as libc.so needs them: position-independent, aborting,
+    // with their own memory routines (os/tools/lib/freestanding.sh).
+    let sysroot = rustc.parent().and_then(Path::parent).unwrap().join("freestanding-pic");
+    assert!(sysroot.is_dir(), "{} is missing: run os/tools/toolchain.sh", sysroot.display());
     let targets = run_capture(Command::new(&rustc).args(["--print", "target-list"]), "Silica target list");
     assert!(targets.lines().any(|t| t == arch.triple()), "missing built-in target {}", arch.triple());
 
@@ -505,6 +509,7 @@ silica-idlc = {{ path = "{idl}/idlc" }}
 [patch."https://github.com/project-silica/kernel"]
 libsys = {{ path = "{kernel}/libsys" }}
 silica-abi = {{ path = "{kernel}/abi" }}
+silica-accel = {{ path = "{kernel}/accel" }}
 silica-formats = {{ path = "{kernel}/formats" }}
 
 [patch."https://github.com/project-silica/system"]
@@ -512,7 +517,6 @@ silica-rt = {{ path = "{system}/rt" }}
 silica-proc = {{ path = "{system}/proc" }}
 silica-protocols = {{ path = "{system}/protocols" }}
 silica-net = {{ path = "{system}/net" }}
-silica-inet = {{ path = "{system}/inet" }}
 "#,
         idl = idl_dir.display(),
         kernel = kernel_dir.display(),
@@ -534,15 +538,13 @@ silica-inet = {{ path = "{system}/inet" }}
                 rust_dir.join("Cargo.toml").to_str().unwrap(),
                 "--target",
                 arch.triple(),
-                "-Zbuild-std=core,alloc,compiler_builtins",
-                "-Zbuild-std-features=compiler-builtins-mem",
                 "--locked",
                 "--config",
                 patch_file.to_str().unwrap(),
             ])
             .env("CARGO_TARGET_DIR", &cargo_target)
             .env("RUSTC", rustc)
-            .env("RUSTFLAGS", "-C relocation-model=pic")
+            .env("RUSTFLAGS", format!("--sysroot={} -C relocation-model=pic -C force-frame-pointers=yes", sysroot.display()))
             .env_remove("RUSTC_WRAPPER"),
         "cargo build silica-sysdeps",
     );
