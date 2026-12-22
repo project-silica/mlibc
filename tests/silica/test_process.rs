@@ -1,5 +1,4 @@
 //! Exercise std::process::Command against the live capability runtime.
-#![feature(silica_process)]
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
