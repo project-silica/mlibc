@@ -10,7 +10,12 @@
 
 use libc::*;
 use crate::sync::Lock;
-use crate::process_pipe::{self, Launch, Session};
+use crate::command::{Command, DirGrant, Given, Start};
+use crate::command_record::{Access, outermost};
+use crate::process_pipe::{self, Session};
+pub use crate::process_pipe::Relays;
+use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
 use crate::threads;
 use alloc::vec::Vec;
@@ -104,10 +109,15 @@ static MEMORIES: Lock<Slab<Memory>> = Lock::new(Slab::new());
 static LENTS: Lock<Slab<Lent>> = Lock::new(Slab::new());
 struct ChildEntry {
     child: Child,
+    /// Whose code it runs, if it was not started from bytes.
+    program: Option<Arc<Prepared>>,
     streams: Option<Arc<Session>>,
+    /// Ends before the child's end is told, so its output is all there by then.
+    relays: Option<Relays>,
+    given: Option<Given>,
 }
 static CHILDREN: Lock<Slab<ChildEntry>> = Lock::new(Slab::new());
-static PREPARED: Lock<Slab<Prepared>> = Lock::new(Slab::new());
+static PREPARED: Lock<Slab<Arc<Prepared>>> = Lock::new(Slab::new());
 
 pub fn init(info: &'static ProcessInfo) {
     PROCESS_INFO.store(info as *const ProcessInfo as *mut ProcessInfo, Ordering::Release);
@@ -925,12 +935,14 @@ fn ensure_spawn_scratch() -> Option<usize> {
 }
 
 #[repr(C)]
+#[derive(Default)]
 pub struct NativeSpawnEx {
     pub image_ptr: *const u8,
     pub image_len: usize,
     pub prepared_handle: u64,
     pub interp_ptr: *const u8,
     pub interp_len: usize,
+    /// 0: half of what is free.
     pub mem_bits: u8,
     pub aspace_bits: u8,
     pub space_bits: u8,
@@ -949,19 +961,160 @@ pub struct NativeSpawnEx {
     pub opts_len: usize,
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn __silica_sys_native_proc_prepare(image_ptr: *const u8, image_len: usize) -> u64 {
-    if image_ptr.is_null() || image_len == 0 {
-        return 0;
+/// Load an executable once for the programs started from it to share.
+/// Load the program `image` once, for all the children started from it.
+fn load(image: &[u8]) -> Result<Arc<Prepared>, i32> {
+    if image.is_empty() {
+        return Err(ENOEXEC);
     }
-    let Some(info) = process_info() else { return 0 };
+    let info = process_info().ok_or(EIO)?;
     let _guard = SPAWN_LOCK.lock();
-    let Some(scratch) = ensure_spawn_scratch() else { return 0 };
-    let parent = Parent::of(info, Cap::NONE, scratch);
-    // SAFETY: caller's ELF image bytes.
-    let image = unsafe { core::slice::from_raw_parts(image_ptr, image_len) };
-    let Ok(prep) = Prepared::new(&parent, image) else { return 0 };
-    PREPARED.lock().insert(prep)
+    let scratch = ensure_spawn_scratch().ok_or(ENOMEM)?;
+    Prepared::new(&Parent::of(info, Cap::NONE, scratch), image).map(Arc::new).map_err(spawn_errno)
+}
+
+/// A program opened lately: its path, which file was there, and the program.
+type Opened = (String, [u64; 4], Arc<Prepared>);
+/// A build starts a few programs, each many times over.
+static OPENED: Lock<Vec<Opened>> = Lock::new(Vec::new());
+const OPENED_KEPT: usize = 3;
+
+/// The program in the file at `path`. Loaded again only if another file is
+/// there than was, or it was changed.
+fn open_program(path: &[u8]) -> Result<Arc<Prepared>, i32> {
+    let fd = crate::fs::openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC)?;
+    let found = program_at(fd, crate::fs::absolute(path)?);
+    let _ = crate::fs::close(fd);
+    found
+}
+
+fn program_at(fd: i32, path: String) -> Result<Arc<Prepared>, i32> {
+    let file = crate::fs::stat_fd(fd)?;
+    if file.kind != S_IFREG {
+        return Err(EACCES);
+    }
+    let version = [file.volume, file.id, file.size, file.modified_ns];
+    let mut opened = OPENED.lock();
+    if let Some(at) = opened.iter().position(|(p, v, _)| *p == path && *v == version) {
+        let found = opened.remove(at);
+        let program = found.2.clone();
+        opened.push(found);
+        return Ok(program);
+    }
+    opened.retain(|(p, ..)| *p != path);
+    let size = usize::try_from(file.size).map_err(|_| ENOMEM)?;
+    let map_and_load = || {
+        // From the file service's memory: only what children write is copied
+        // more than once.
+        let at = crate::mem::vm_map(core::ptr::null_mut(), size.max(1), PROT_READ, MAP_PRIVATE, fd, 0)?;
+        // SAFETY: just mapped, readable, and unmapped below. If the file is
+        // written meanwhile its bytes change: `load` uses each number in it
+        // once.
+        let program = load(unsafe { core::slice::from_raw_parts(at, size) });
+        let _ = crate::mem::vm_unmap(at, size.max(1));
+        program
+    };
+    let program = match map_and_load() {
+        Err(ENOMEM) if !opened.is_empty() => {
+            // What nothing runs from is only kept in case.
+            opened.clear();
+            map_and_load()?
+        }
+        program => program?,
+    };
+    if opened.len() == OPENED_KEPT {
+        opened.remove(0);
+    }
+    opened.push((path, version, program.clone()));
+    Ok(program)
+}
+
+/// The program a command names: at that path, or by that name in the first
+/// directory `search` lists (as `PATH` does) that has it. It must be where
+/// this program was given programs to run.
+pub fn find_program(name: &[u8], search: Option<&[u8]>) -> Result<Arc<Prepared>, i32> {
+    if name.contains(&b'/') {
+        crate::fs::may_run(name)?;
+        return open_program(name);
+    }
+    if name.is_empty() {
+        return Err(ENOENT);
+    }
+    // Without any such place it does not matter where it looks.
+    if let Err(ENOTSUP) = crate::fs::may_run(b"/") {
+        return Err(ENOTSUP);
+    }
+    let mut error = ENOENT;
+    for dir in search.unwrap_or_default().split(|b| *b == b':').filter(|dir| !dir.is_empty()) {
+        let path = [dir, b"/", name].concat();
+        match crate::fs::may_run(&path).and_then(|()| open_program(&path)) {
+            Err(ENOENT | EACCES | ENOTDIR) => {}
+            Err(e) => error = e,
+            found => return found,
+        }
+    }
+    Err(error)
+}
+
+/// Hand the caller a program: the handle `prepare_free` takes.
+///
+/// # Safety
+/// `out` is writable.
+unsafe fn hand_over(program: Result<Arc<Prepared>, i32>, out: *mut u64) -> i32 {
+    match program {
+        Ok(program) => {
+            // SAFETY: the caller's.
+            unsafe { out.write(PREPARED.lock().insert(program)) };
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_proc_load(
+    image_ptr: *const u8,
+    image_len: usize,
+    prepared_out: *mut u64,
+) -> i32 {
+    if prepared_out.is_null() || image_ptr.is_null() && image_len != 0 {
+        return EINVAL;
+    }
+    // SAFETY: caller's ELF image bytes and its place for the handle.
+    unsafe {
+        let image = if image_len == 0 { &[] } else { core::slice::from_raw_parts(image_ptr, image_len) };
+        hand_over(load(image), prepared_out)
+    }
+}
+
+/// Load the program in the file at `path`, or take it as it was loaded before.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_proc_open(path: *const u8, len: usize, prepared_out: *mut u64) -> i32 {
+    if prepared_out.is_null() || path.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's path and its place for the handle.
+    unsafe { hand_over(open_program(core::slice::from_raw_parts(path, len)), prepared_out) }
+}
+
+/// Load the program a command names ([`find_program`]). `ENOTSUP`: this
+/// program was given no directory of programs to run.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_proc_find(
+    name: *const u8,
+    len: usize,
+    search: *const u8,
+    search_len: usize,
+    prepared_out: *mut u64,
+) -> i32 {
+    if prepared_out.is_null() || name.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's strings and its place for the handle.
+    unsafe {
+        let search = (!search.is_null()).then(|| core::slice::from_raw_parts(search, search_len));
+        hand_over(find_program(core::slice::from_raw_parts(name, len), search), prepared_out)
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -971,54 +1124,254 @@ pub extern "C" fn __silica_sys_native_proc_prepare_free(prep_handle: u64) -> i32
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __silica_sys_native_proc_spawn_ex(spec_ptr: *const NativeSpawnEx, child_out: *mut u64) -> i32 {
-    // SAFETY: forward the native spawn contract without adding grants.
-    unsafe { spawn(spec_ptr, child_out, None) }
-}
-
-/// Launch an image with explicit standard stream modes. Existing callers
-/// of NativeSpawnEx retain their original layout and exact grant list.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn __silica_sys_native_proc_spawn_stdio(
-    spec_ptr: *const NativeSpawnEx,
-    child_out: *mut u64,
-    modes: u64,
-    event: u64,
-    descriptors: *mut i32,
-) -> i32 {
-    if spec_ptr.is_null() || child_out.is_null() || descriptors.is_null() {
-        return EINVAL;
-    }
-    // SAFETY: the same borrowed native spawn record as spawn_ex.
-    let spec = unsafe { &*spec_ptr };
-    if spec.grant_count != 0 || !spec.args_ptr.is_null() {
-        return EINVAL;
-    }
-    let mut launch = match Launch::new(modes, Cap(event)) {
-        Ok(l) => l,
-        Err(e) => return e,
-    };
-    // SAFETY: launch keeps every grant and descriptor live across spawn.
-    let rc = unsafe { spawn(spec_ptr, child_out, Some(&launch)) };
-    if rc == 0 {
-        // SAFETY: the caller provides space for three descriptors and
-        // takes over exactly the nonnegative entries on success.
-        unsafe { descriptors.copy_from_nonoverlapping(launch.commit().as_ptr(), 3) };
-    }
-    rc
-}
-
-unsafe fn spawn(spec_ptr: *const NativeSpawnEx, child_out: *mut u64, io: Option<&Launch>) -> i32 {
     if spec_ptr.is_null() || child_out.is_null() {
         return EINVAL;
     }
-    // SAFETY: caller's spawn specification struct.
-    let spec = unsafe { &*spec_ptr };
-    if spec.prepared_handle == 0 && (spec.image_ptr.is_null() || spec.image_len == 0) {
+    // SAFETY: the caller's record, borrowed for this call.
+    match unsafe { spawn(&*spec_ptr, None) } {
+        Ok((child, program)) => {
+            let entry = ChildEntry { child, program, streams: None, relays: None, given: None };
+            // SAFETY: the caller's place for the handle, checked above.
+            unsafe { child_out.write(CHILDREN.lock().insert(entry)) };
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+/// Whether the caller may start the program at `path` by its name, which its
+/// parent decided: 0, `EACCES`, or `ENOTSUP` for none at all.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_may_run(path: *const u8, len: usize) -> i32 {
+    if path.is_null() {
         return EINVAL;
     }
-    let Some(info) = process_info() else { return EIO };
+    // SAFETY: the caller's path, borrowed for this call.
+    crate::fs::may_run(unsafe { core::slice::from_raw_parts(path, len) }).err().unwrap_or(0)
+}
+
+#[repr(C)]
+pub struct NativeBytes {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+impl NativeBytes {
+    /// # Safety
+    /// `ptr` is null or `len` readable bytes for as long as `'a`.
+    unsafe fn get<'a>(&self) -> Option<&'a [u8]> {
+        // SAFETY: the caller's.
+        (!self.ptr.is_null()).then(|| unsafe { core::slice::from_raw_parts(self.ptr, self.len) })
+    }
+}
+
+#[repr(C)]
+pub struct NativeDir {
+    /// Its name in the root of the command's tree.
+    pub name: NativeBytes,
+    /// Where it is in the caller's.
+    pub path: NativeBytes,
+    /// 0: to read only. 1: to change as well. 2: to read, and to start the
+    /// programs in it by name.
+    pub access: u64,
+}
+
+/// What a command gets beside its image and memory. No string has a NUL.
+#[repr(C)]
+pub struct NativeCommand {
+    pub args: *const NativeBytes,
+    pub arg_count: usize,
+    /// `name=value` each.
+    pub env: *const NativeBytes,
+    pub env_count: usize,
+    pub dirs: *const NativeDir,
+    pub dir_count: usize,
+    /// In the caller's tree. Null: the caller's own, where the command is
+    /// given it, and the root of its tree otherwise.
+    pub cwd: NativeBytes,
+    pub modes: u64,
+    pub event: u64,
+    /// Not 0: every directory of the caller's, by the names it has them by.
+    /// 1: with the same rights. 2: to read only. `dirs` is empty then.
+    pub all_dirs: u64,
+    /// The caller's descriptor for each stream that `modes` names no pipe
+    /// and no null device for: its own is `{0, 1, 2}`. The last is 0.
+    pub fds: [i32; 4],
+}
+
+/// Whether a command with these streams needs `NativeCommand::event`: 1, 0,
+/// or a negative error.
+///
+/// # Safety
+/// `fds` is three descriptors.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_proc_needs_event(modes: u64, fds: *const i32) -> i32 {
+    if fds.is_null() {
+        return -EINVAL;
+    }
+    // SAFETY: the caller's three.
+    let fds = unsafe { fds.cast::<[i32; 3]>().read() };
+    process_pipe::needs_event(modes, fds).map_or_else(|e| -e, i32::from)
+}
+
+/// # Safety
+/// `ptr` is null or `len` values that stay for as long as `'a`.
+unsafe fn values<'a, T>(ptr: *const T, len: usize) -> Result<&'a [T], i32> {
+    match (ptr.is_null(), len) {
+        (_, 0) => Ok(&[]),
+        (true, _) => Err(EINVAL),
+        // SAFETY: the caller's.
+        (false, _) => Ok(unsafe { core::slice::from_raw_parts(ptr, len) }),
+    }
+}
+
+/// # Safety
+/// As [`values`], for the array and for every string in it.
+unsafe fn strings<'a>(ptr: *const NativeBytes, len: usize) -> Result<Vec<&'a [u8]>, i32> {
+    // SAFETY: the caller's.
+    unsafe { values(ptr, len)?.iter().map(|s| s.get().ok_or(EINVAL)).collect() }
+}
+
+/// Start `spec`'s image as `command`. `spec` names no grants, arguments or
+/// options of its own: a command is given exactly what its record says.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_proc_spawn_command(
+    spec_ptr: *const NativeSpawnEx,
+    command: *const NativeCommand,
+    child_out: *mut u64,
+    descriptors: *mut i32,
+) -> i32 {
+    if spec_ptr.is_null() || command.is_null() || child_out.is_null() || descriptors.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's records, borrowed for this call.
+    let (spec, command) = unsafe { (&*spec_ptr, &*command) };
+    let [stdin, stdout, stderr, 0] = command.fds else { return EINVAL };
+    if spec.grant_count != 0 || !spec.args_ptr.is_null() || spec.opts_len != 0 {
+        return EINVAL;
+    }
+    let given = match (command.all_dirs, command.dir_count) {
+        (0, _) => Vec::new(),
+        (1, 0) => all_dirs(),
+        (2, 0) => all_dirs_to_read(),
+        _ => return EINVAL,
+    };
+    // SAFETY: every array and string in the record is the caller's, for the
+    // length it says, for this call.
+    let read = || unsafe {
+        let dirs = values(command.dirs, command.dir_count)?;
+        Ok::<_, i32>(Command {
+            args: strings(command.args, command.arg_count)?,
+            env: strings(command.env, command.env_count)?,
+            dirs: dirs
+                .iter()
+                .map(|d| {
+                    let (name, path) = (d.name.get().ok_or(EINVAL)?, d.path.get().ok_or(EINVAL)?);
+                    Ok(DirGrant { name, path, access: Access::from_word(d.access).ok_or(EINVAL)? })
+                })
+                .chain(given.iter().map(|d| Ok(d.grant())))
+                .collect::<Result<_, i32>>()?,
+            cwd: command.cwd.get(),
+        })
+    };
+    let event = Cap(command.event);
+    // SAFETY: `spec`'s and the record's are the caller's, for this call.
+    let started = read().and_then(|c| unsafe { spawn_command(spec, &c, command.modes, event, [stdin, stdout, stderr]) });
+    match started {
+        Ok(Spawned { handle, fds }) => {
+            // SAFETY: the caller's places for the handle and for three
+            // descriptors, of which it takes over the nonnegative ones.
+            unsafe {
+                child_out.write(handle);
+                descriptors.copy_from_nonoverlapping(fds.as_ptr(), 3);
+            }
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+/// A directory of this program's, by its absolute path wherever it is now.
+struct GivenDir(String, Access);
+
+impl GivenDir {
+    fn grant(&self) -> DirGrant<'_> {
+        let path = self.0.as_bytes();
+        DirGrant { name: &path[1..], path, access: self.1 }
+    }
+}
+
+fn all_dirs() -> Vec<GivenDir> {
+    crate::fs::given_dirs().into_iter().map(|(name, access)| GivenDir(format!("/{name}"), access)).collect()
+}
+
+fn all_dirs_to_read() -> Vec<GivenDir> {
+    let dirs = all_dirs();
+    let names: Vec<_> = dirs.iter().map(|dir| dir.0.as_str()).collect();
+    let give = outermost(&names);
+    dirs.into_iter().zip(give).filter(|(_, give)| *give).map(|(dir, _)| GivenDir(dir.0, Access::Read)).collect()
+}
+
+/// A command that runs: its handle, and this program's ends of its pipes.
+pub struct Spawned {
+    pub handle: u64,
+    pub fds: [i32; 3],
+}
+
+/// # Safety
+/// Everything `spec` points to is there for as long as it says.
+unsafe fn spawn_command(
+    spec: &NativeSpawnEx,
+    command: &Command<'_>,
+    modes: u64,
+    event: Cap,
+    fds: [i32; 3],
+) -> Result<Spawned, i32> {
+    let Start { mut streams, grants, args, given } = Start::new(command, modes, event, fds)?;
+    // SAFETY: the caller's.
+    let (child, program) = unsafe { spawn(spec, Some((&grants, args)))? };
+    let entry =
+        ChildEntry { child, program, streams: streams.session.clone(), relays: streams.relays.take(), given: Some(given) };
+    Ok(Spawned { handle: CHILDREN.lock().insert(entry), fds: streams.commit() })
+}
+
+/// Start `program` as a command with every directory of this program's, its
+/// descriptors `fds` as streams and half the memory that is free.
+pub fn spawn_program(
+    program: Arc<Prepared>,
+    id: u64,
+    endpoint: Cap,
+    event: Cap,
+    args: Vec<&[u8]>,
+    env: Vec<&[u8]>,
+    cwd: Option<&[u8]>,
+    fds: [i32; 3],
+) -> Result<Spawned, i32> {
+    let given = all_dirs();
+    let command = Command { args, env, dirs: given.iter().map(GivenDir::grant).collect(), cwd };
+    let prepared_handle = PREPARED.lock().insert(program);
+    let spec =
+        NativeSpawnEx { prepared_handle, id, exit_ep: endpoint.0, fault_ep: endpoint.0, ..NativeSpawnEx::default() };
+    // SAFETY: `spec` points to nothing.
+    let started = unsafe { spawn_command(&spec, &command, 0, event, fds) };
+    PREPARED.lock().remove(prepared_handle);
+    started
+}
+
+/// Spawn `spec`, with the grants and argument words of `command` if it is one.
+///
+/// # Safety
+/// Everything `spec` points to is there for as long as it says.
+unsafe fn spawn(
+    spec: &NativeSpawnEx,
+    command: Option<(&[Grant], [u64; 8])>,
+) -> Result<(Child, Option<Arc<Prepared>>), i32> {
+    if spec.prepared_handle == 0 && (spec.image_ptr.is_null() || spec.image_len == 0) {
+        return Err(EINVAL);
+    }
+    let info = process_info().ok_or(EIO)?;
     let _guard = SPAWN_LOCK.lock();
-    let Some(scratch) = ensure_spawn_scratch() else { return ENOMEM };
+    let scratch = ensure_spawn_scratch().ok_or(ENOMEM)?;
     let mut parent = Parent::of(info, Cap(spec.exit_ep), scratch);
     parent.fault = Cap(spec.fault_ep);
 
@@ -1067,18 +1420,22 @@ unsafe fn spawn(spec_ptr: *const NativeSpawnEx, child_out: *mut u64, io: Option<
         &[]
     };
 
-    let mut prep_guard = PREPARED.lock();
-    let prepared_ref = if spec.prepared_handle != 0 {
-        let Some(p) = prep_guard.get_mut(spec.prepared_handle) else { return EINVAL };
-        Some(&*p)
-    } else {
-        None
+    let program = match spec.prepared_handle {
+        0 => None,
+        handle => Some(PREPARED.lock().get_mut(handle).ok_or(EINVAL)?.clone()),
     };
 
     let mut prog = Program::new(image, spec.id);
-    prog.mem_bits = spec.mem_bits;
+    prog.mem_bits = match spec.mem_bits {
+        // The child pays for all it does from this, and gives it back whole
+        // when it ends.
+        0 => (silica_rt::mem::available() / 2).checked_ilog2().ok_or(ENOMEM)? as u8,
+        bits => bits,
+    };
     if spec.aspace_bits != 0 {
         prog.aspace_bits = spec.aspace_bits;
+    } else if command.is_some() {
+        prog.aspace_bits = 17;
     }
     if spec.space_bits != 0 {
         prog.space_bits = spec.space_bits;
@@ -1091,37 +1448,52 @@ unsafe fn spawn(spec_ptr: *const NativeSpawnEx, child_out: *mut u64, io: Option<
         prog.sched = Some(Cap(spec.sched_cap));
     }
     prog.sched_extra = &sched_extra;
-    prog.prepared = prepared_ref;
+    prog.prepared = program.as_deref();
     prog.interp = interp;
     prog.grants = &grants;
     prog.args = args;
     prog.options = opts;
-    if let Some(io) = io {
-        prog.args = io.args;
-        if io.session.is_some() {
-            prog.grants = &io.grants;
-        }
+    if let Some((grants, args)) = command {
+        prog.grants = grants;
+        prog.args = args;
     }
+    let child = silica_proc::spawn(&parent, &prog).map_err(spawn_errno)?;
+    Ok((child, program))
+}
 
-    let child = match silica_proc::spawn(&parent, &prog) {
-        Ok(child) => child,
-        Err(e) => return spawn_errno(e),
-    };
-    drop(prep_guard);
-    // SAFETY: the caller's place for the handle, checked above.
-    let streams = io.and_then(|io| io.session.clone());
-    unsafe { child_out.write(CHILDREN.lock().insert(ChildEntry { child, streams })) };
-    0
+/// What is left of a child once its memory is back.
+pub struct Ended {
+    whole: bool,
+    /// What still passes on the last of its output; dropped, it has.
+    pub relays: Option<Relays>,
+}
+
+/// End child `handle`, if it runs still, and take its memory back.
+pub fn end(handle: u64) -> Option<Ended> {
+    let ChildEntry { child, program, streams, relays, given } = CHILDREN.lock().remove(handle)?;
+    let whole = child.destroy().is_ok();
+    drop(program);
+    if let Some(session) = streams {
+        session.finish();
+    }
+    drop(given);
+    let _ = silica_rt::mem::trim();
+    Some(Ended { whole, relays })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_native_proc_destroy(child_handle: u64) -> i32 {
-    let removed = CHILDREN.lock().remove(child_handle);
-    let Some(ChildEntry { child, streams }) = removed else { return ENOENT };
-    let res = child.destroy();
-    if let Some(session) = streams { session.finish(); }
-    let _ = silica_rt::mem::trim();
-    if res.is_ok() { 0 } else { EIO }
+    match end(child_handle) {
+        None => ENOENT,
+        Some(Ended { whole: true, .. }) => 0,
+        Some(_) => EIO,
+    }
+}
+
+/// Whether `message`, a fault of child `handle`, was one on memory taken
+/// back, which it goes on from.
+pub fn answer_peer_fault(handle: u64, message: &sys::Message) -> bool {
+    CHILDREN.lock().get_mut(handle).is_some_and(|entry| entry.child.answer_peer_fault(message))
 }
 
 #[unsafe(no_mangle)]
@@ -1133,14 +1505,6 @@ pub extern "C" fn __silica_sys_native_proc_answer_peer_fault(
     w2: u64,
     w3: u64,
 ) -> i32 {
-    let mut children = CHILDREN.lock();
-    let Some(child) = children.get_mut(child_handle) else {
-        return 0;
-    };
-    let msg = sys::Message {
-        info: MsgInfo::new(label, 4),
-        badge: 0,
-        words: [w0, w1, w2, w3],
-    };
-    i32::from(child.child.answer_peer_fault(&msg))
+    let words = [w0, w1, w2, w3];
+    i32::from(answer_peer_fault(child_handle, &sys::Message { info: MsgInfo::new(label, 4), badge: 0, words }))
 }

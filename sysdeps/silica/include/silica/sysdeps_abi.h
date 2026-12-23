@@ -89,6 +89,22 @@ int32_t __silica_sys_thread_setname(int32_t tid, const char *name);
 int32_t __silica_sys_thread_getname(int32_t tid, char *buf, size_t len);
 void __silica_sys_cpu_features(uint64_t out[4]);
 
+/* Children of this program's. The list of actions is applied in its order to
+ * a table of the caller's descriptors: 1 closes `fd`, 2 makes it what `from`
+ * is, 3 opens `path` there with `flags`, 4 goes to the directory `path`.
+ * With `search`, a list of directories as in PATH, `name` is looked for there. */
+struct silica_spawn_action {
+	int32_t kind;
+	int32_t fd;
+	int32_t from;
+	int32_t flags;
+	const char *path;
+};
+int32_t __silica_sys_spawn(const char *name, const char *search, const char *const *args, const char *const *env,
+	const struct silica_spawn_action *actions, size_t count, int32_t *pid);
+int32_t __silica_sys_waitpid(int32_t pid, int32_t flags, int32_t *status, int32_t *ended);
+int32_t __silica_sys_native_may_run(const uint8_t *path, size_t len);
+
 /* Capability-scoped filesystem and descriptors */
 int32_t __silica_sys_openat(int32_t dirfd, const char *path, int32_t flags, uint32_t mode, int32_t *fd_out);
 int32_t __silica_sys_read(int32_t fd, void *buf, size_t count, ssize_t *out);
@@ -104,6 +120,7 @@ int32_t __silica_sys_dup2(int32_t fd, int32_t flags, int32_t newfd);
 int32_t __silica_sys_fcntl(int32_t fd, int32_t cmd, int64_t arg, int32_t *result);
 int32_t __silica_sys_fsync(int32_t fd);
 int32_t __silica_sys_truncate(const char *path, uint64_t size);
+int32_t __silica_sys_copy(int32_t from, int32_t to, uint64_t *copied);
 int32_t __silica_sys_ftruncate(int32_t fd, uint64_t size);
 int32_t __silica_sys_mkdirat(int32_t dirfd, const char *path, uint32_t mode);
 int32_t __silica_sys_unlinkat(int32_t dirfd, const char *path, int32_t flags);

@@ -3,10 +3,12 @@
 use crate::sync::{Lock, SpinLock};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use libc::*;
-use silica_rt::mem::Object;
+use silica_rt::heap::Cache;
+use silica_rt::mem::{Object, heap};
 use silica_rt::sys::{self, Cap, ObjectType, Wait, block};
 use silica_rt::thread::Thread;
 
@@ -31,6 +33,11 @@ pub struct Record {
     /// The [`crate::faults::Handler`] that answers the thread's faults (0: none).
     pub fault_handler: AtomicUsize,
     pub fault_handler_ex: AtomicUsize,
+    /// An address the pager could not bring in (`faults`), which is the
+    /// handler's business then.
+    pub not_brought_in: AtomicUsize,
+    /// What the thread keeps of the heap ([`with_cache`]).
+    cache: UnsafeCell<Cache>,
 }
 
 impl Record {
@@ -44,7 +51,8 @@ impl Record {
 
 // SAFETY: `Record` is shared between the thread and the reaper/wakers using atomics and locks.
 unsafe impl Send for Record {}
-// SAFETY: `Record` is synchronized via atomics and `WAITERS` / `DEAD` locks.
+// SAFETY: `Record` is synchronized via atomics and `WAITERS` / `DEAD` locks,
+// and its `cache` is only used by its thread.
 unsafe impl Sync for Record {}
 
 struct Ptr(*const Record);
@@ -59,7 +67,8 @@ const FUTEX_BUCKETS: usize = 64;
 
 static NEXT_TID: AtomicI32 = AtomicI32::new(2);
 static LIVE_THREADS: AtomicUsize = AtomicUsize::new(1);
-static LIVE_MAP: SpinLock<Vec<(i32, Cap)>> = SpinLock::new(Vec::new());
+/// The threads that run, by number, with their records.
+static LIVE_MAP: SpinLock<Vec<(i32, Cap, Ptr)>> = SpinLock::new(Vec::new());
 static WAITERS: [SpinLock<Vec<(usize, Ptr)>>; FUTEX_BUCKETS] =
     [const { SpinLock::new(Vec::new()) }; FUTEX_BUCKETS];
 static DEAD: Lock<Vec<OwnedRec>> = Lock::new(Vec::new());
@@ -70,14 +79,17 @@ pub fn donate_to_tid(tid: i32) {
     if tid <= 0 {
         return;
     }
-    let cap = if tid == 1 {
-        Some(silica_rt::slots::THREAD)
-    } else {
-        let map = LIVE_MAP.lock();
-        map.iter().find(|(t, _)| *t == tid).map(|(_, c)| *c)
-    };
+    let cap = LIVE_MAP.lock().iter().find(|(t, ..)| *t == tid).map(|(_, c, _)| *c);
     if let Some(c) = cap {
         let _ = sys::thread_donate(c);
+    }
+}
+
+/// Do `f` with the record and the capability of every thread that runs, none
+/// of which can end meanwhile. `f` takes no lock.
+pub fn for_each_live(mut f: impl FnMut(*const Record, Cap)) {
+    for (_, thread, record) in LIVE_MAP.lock().iter() {
+        f(record.0, *thread);
     }
 }
 
@@ -111,6 +123,28 @@ pub fn me() -> &'static Record {
     let w = silica_rt::thread::runtime_word();
     // SAFETY: `start_main` and `spawn` always store a valid `Record` pointer in `block::RUNTIME`.
     unsafe { &*(w as *const Record) }
+}
+
+/// `f` with what the calling thread keeps of the heap. `f` calls the heap and
+/// nothing else.
+#[inline]
+pub fn with_cache<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
+    if !is_ready() {
+        return before_threads(f);
+    }
+    // SAFETY: only its own thread uses a record's cache, here and in
+    // `thread_exit`, and the heap does not call back.
+    f(unsafe { &mut *me().cache.get() })
+}
+
+/// The program's first requests, before its thread has a record.
+#[cold]
+#[inline(never)]
+fn before_threads<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
+    let mut cache = Cache::new();
+    let r = f(&mut cache);
+    heap::flush(&mut cache);
+    r
 }
 
 pub fn gettid() -> i32 {
@@ -204,6 +238,8 @@ fn new_record(
         name: SpinLock::new([0u8; 16]),
         fault_handler: AtomicUsize::new(0),
         fault_handler_ex: AtomicUsize::new(0),
+        not_brought_in: AtomicUsize::new(0),
+        cache: UnsafeCell::new(Cache::new()),
     }))
 }
 
@@ -211,6 +247,7 @@ fn new_record(
 pub fn start_main() {
     let rec =
         Box::into_raw(new_record(1, None, 0, 0, 0, 0, 0).unwrap_or_else(|| silica_rt::exit(-12)));
+    LIVE_MAP.lock().push((1, silica_rt::slots::THREAD, Ptr(rec)));
     let tp = block::thread_pointer();
     // SAFETY: `silica_rt` initialized the main thread's block at `tp`; write `rec` into `block::RUNTIME`.
     unsafe {
@@ -355,8 +392,8 @@ pub fn spawn(
         // SAFETY: the thread does not run yet, so nothing else uses its record.
         let rec = unsafe { &mut *rec_ptr };
         let thread = rec.thread.insert(thread);
-        LIVE_MAP.lock().push((tid, thread.cap()));
-        crate::faults::not_inherited(thread.cap())?;
+        LIVE_MAP.lock().push((tid, thread.cap(), Ptr(rec_ptr)));
+        crate::faults::not_inherited(rec_ptr, thread.cap())?;
         thread.run()
     });
     match started {
@@ -366,7 +403,7 @@ pub fn spawn(
             Ok(tid)
         }
         Err(_) => {
-            LIVE_MAP.lock().retain(|(t, _)| *t != tid);
+            LIVE_MAP.lock().retain(|(t, ..)| *t != tid);
             LIVE_THREADS.fetch_sub(1, Ordering::AcqRel);
             // SAFETY: thread never ran; clean up record, notification, and allocated stack.
             let mut rec = unsafe { Box::from_raw(rec_ptr) };
@@ -383,9 +420,16 @@ pub fn spawn(
     }
 }
 
+/// The calling thread works for the others and never ends: the program ends
+/// without it, when the last of them does.
+pub fn serve_the_others() {
+    LIVE_THREADS.fetch_sub(1, Ordering::AcqRel);
+}
+
 pub fn thread_exit() -> ! {
     let rec = me();
-    LIVE_MAP.lock().retain(|(t, _)| *t != rec.tid);
+    with_cache(heap::flush);
+    LIVE_MAP.lock().retain(|(t, ..)| *t != rec.tid);
     rec.exited.store(true, Ordering::Release);
     if LIVE_THREADS.fetch_sub(1, Ordering::AcqRel) == 1 {
         silica_rt::exit(0);

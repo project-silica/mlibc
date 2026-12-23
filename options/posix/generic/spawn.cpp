@@ -20,12 +20,6 @@
  * include it's contents here
  */
 
-#define FDOP_CLOSE 1
-#define FDOP_DUP2 2
-#define FDOP_OPEN 3
-#define FDOP_CHDIR 4
-#define FDOP_FCHDIR 5
-
 namespace {
 /*
  * This posix_spawn implementation is taken from musl
@@ -249,6 +243,13 @@ int posix_spawn_impl(pid_t *__restrict res, const char *__restrict path,
 		const posix_spawnattr_t *__restrict attrs,
 		char *const argv[], char *const envp[],
 		int exec_fn(const char *path, char *const argv[], char *const env[])) {
+	if constexpr (mlibc::IsImplemented<PosixSpawn>)
+		return mlibc::sysdep_or_enosys<PosixSpawn>(
+		    res, path, exec_fn == execvpe, file_actions, attrs, argv, envp
+		);
+	if constexpr (!mlibc::IsImplemented<Fork>)
+		return ENOSYS;
+
 	pid_t pid;
 	int ec = 0, cs;
 	struct args args;
@@ -268,9 +269,6 @@ int posix_spawn_impl(pid_t *__restrict res, const char *__restrict path,
 	/* The lock guards both against seeing a SIGABRT disposition change
 	 * by abort and against leaking the pipe fd to fork-without-exec. */
 	//LOCK(__abort_lock);
-
-	if constexpr (!mlibc::IsImplemented<Fork>)
-		return ENOSYS;
 
 	if(pipe2(args.p, O_CLOEXEC)) {
 		//UNLOCK(__abort_lock);

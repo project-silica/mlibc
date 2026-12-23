@@ -24,10 +24,8 @@ int strncasecmp(const char *a, const char *b, size_t size, localeinfo *l) {
 }
 
 size_t strnlen(const char *s, size_t n) {
-	size_t len = 0;
-	while(len < n && s[len])
-		++len;
-	return len;
+	auto end = static_cast<const char *>(memchr(s, 0, n));
+	return end ? end - s : n;
 }
 
 size_t strlcpy(char *d, const char *s, size_t n) {

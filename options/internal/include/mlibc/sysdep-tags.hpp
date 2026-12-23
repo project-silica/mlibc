@@ -90,6 +90,9 @@ struct Sigaction {};
 
 // int sys_fork(pid_t *child);
 struct Fork {};
+// int sys_posix_spawn(pid_t *child, const char *path, bool search, const posix_spawn_file_actions_t *actions,
+//     const posix_spawnattr_t *attributes, char *const argv[], char *const envp[]);
+struct PosixSpawn {};
 // int sys_waitpid(pid_t pid, int *status, int flags, struct rusage *ru, pid_t *ret_pid);
 struct Waitpid {};
 // int sys_execve(const char *path, char *const argv[], char *const envp[]);

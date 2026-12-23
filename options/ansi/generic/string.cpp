@@ -58,6 +58,7 @@ char *strncat(char *__restrict dest, const char *__restrict src, size_t max_size
 	return dest;
 }
 
+#ifndef __silica__ // sysdeps/silica/memory has them.
 int memcmp(const void *a, const void *b, size_t size) {
 	for(size_t i = 0; i < size; i++) {
 		auto a_byte = static_cast<const unsigned char *>(a)[i];
@@ -69,6 +70,7 @@ int memcmp(const void *a, const void *b, size_t size) {
 	}
 	return 0;
 }
+#endif
 
 extern "C" [[gnu::visibility("protected")]]
 int __mlibc_strcmp_default(const char *a, const char *b) {
@@ -134,6 +136,7 @@ size_t strxfrm(char *__restrict dest, const char *__restrict src, size_t n) {
 	return mlibc::do_xfrm<char>(reinterpret_cast<const uint8_t *>(src), dest, n, mlibc::coll_context<char>::from_localeinfo(l));
 }
 
+#ifndef __silica__ // sysdeps/silica/memory has them.
 void *memchr(const void *s, int c, size_t size) {
 	auto s_bytes = static_cast<const unsigned char *>(s);
 	for(size_t i = 0; i < size; i++)
@@ -141,6 +144,7 @@ void *memchr(const void *s, int c, size_t size) {
 			return const_cast<unsigned char *>(s_bytes + i);
 	return nullptr;
 }
+#endif
 char *strchr(const char *s, int c) {
 	size_t i = 0;
 	char cc = static_cast<char>(c);

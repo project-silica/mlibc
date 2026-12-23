@@ -53,10 +53,7 @@ char *stpncpy(char *__restrict dest, const char *__restrict src, size_t n) {
 }
 
 size_t strnlen(const char *s, size_t n) {
-	size_t len = 0;
-	while(len < n && s[len])
-		++len;
-	return len;
+	return mlibc::strnlen(s, n);
 }
 
 char *strsep(char **m, const char *del) {

@@ -185,7 +185,7 @@ int main(int argc, char **argv) {
 	errno = 0;
 	check("chmod returns ENOSYS", chmod("x", 0777) == -1 && errno == ENOSYS);
 
-	/* Verify posix_spawn returns ENOSYS with ZERO FD leak across 64 calls */
+	/* A program given none to run starts none, with ZERO FD leak across 64 calls */
 	int probe1[2] = { -1, -1 }, probe2[2] = { -1, -1 };
 	check("pipe probe1 succeeds", pipe(probe1) == 0);
 	int base_fd = probe1[0];
@@ -195,14 +195,14 @@ int main(int argc, char **argv) {
 	char *sargv[] = { (char *)"x", NULL };
 	for (int i = 0; i < 64; i++) {
 		pid_t pid = 0;
-		if (posix_spawn(&pid, "/x", NULL, NULL, sargv, NULL) != ENOSYS)
+		if (posix_spawn(&pid, "/x", NULL, NULL, sargv, NULL) != ENOTSUP)
 			spawn_ok = 0;
 	}
 	check("pipe probe2 succeeds", pipe(probe2) == 0);
 	int no_fd_leak = (probe2[0] == base_fd);
 	close(probe2[0]);
 	close(probe2[1]);
-	check("posix_spawn returns ENOSYS without leaking pipe FDs", spawn_ok && no_fd_leak);
+	check("posix_spawn returns ENOTSUP without leaking pipe FDs", spawn_ok && no_fd_leak);
 
 	/* Pipe + poll */
 	int pfd[2] = {-1, -1};

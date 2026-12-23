@@ -199,6 +199,8 @@ pub const _SC_PAGESIZE: c_int = 30;
 pub const _SC_PAGE_SIZE: c_int = _SC_PAGESIZE;
 pub const _SC_NPROCESSORS_ONLN: c_int = 84;
 pub const _SC_NPROCESSORS_CONF: c_int = 83;
+pub const _SC_PHYS_PAGES: c_int = 85;
+pub const _SC_AVPHYS_PAGES: c_int = 86;
 
 pub const ENOSYS: c_int = 1;
 pub const EBADF: c_int = 2;
@@ -292,6 +294,10 @@ pub const SIGBUS: c_int = 7;
 pub const SIGKILL: c_int = 10;
 pub const SIGPIPE: c_int = 16;
 
+pub const WNOHANG: c_int = 1;
+pub const WUNTRACED: c_int = 2;
+pub const WCONTINUED: c_int = 8;
+
 s! {
     pub struct timespec {
         pub tv_sec: time_t,
@@ -377,6 +383,31 @@ s! {
         pub events: c_short,
         pub revents: c_short,
     }
+
+    pub struct fd_set {
+        fds_bits: [c_ulong; 128],
+    }
+}
+
+/// Room for every descriptor a program may have.
+pub const FD_SETSIZE: usize = 8192;
+
+f! {
+    pub unsafe fn FD_ZERO(set: *mut fd_set) -> () {
+        (*set).fds_bits.fill(0);
+    }
+
+    pub unsafe fn FD_SET(fd: c_int, set: *mut fd_set) -> () {
+        (*set).fds_bits[fd as usize / 64] |= 1 << (fd as usize % 64);
+    }
+
+    pub unsafe fn FD_CLR(fd: c_int, set: *mut fd_set) -> () {
+        (*set).fds_bits[fd as usize / 64] &= !(1 << (fd as usize % 64));
+    }
+
+    pub unsafe fn FD_ISSET(fd: c_int, set: *const fd_set) -> bool {
+        (*set).fds_bits[fd as usize / 64] & 1 << (fd as usize % 64) != 0
+    }
 }
 
 extern "C" {
@@ -438,6 +469,7 @@ extern "C" {
     pub fn mkdir(path: *const c_char, mode: mode_t) -> c_int;
     pub fn rename(old: *const c_char, new: *const c_char) -> c_int;
     pub fn poll(fds: *mut pollfd, nfds: nfds_t, timeout: c_int) -> c_int;
+    pub fn select(nfds: c_int, readfds: *mut fd_set, writefds: *mut fd_set, exceptfds: *mut fd_set, timeout: *mut timeval) -> c_int;
     pub fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
     pub fn connect(socket: c_int, address: *const sockaddr, len: socklen_t) -> c_int;
     pub fn bind(socket: c_int, address: *const sockaddr, len: socklen_t) -> c_int;

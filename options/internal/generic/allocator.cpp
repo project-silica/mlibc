@@ -12,6 +12,7 @@
 extern "C" {
 void *__silica_sys_malloc(size_t size);
 void *__silica_sys_malloc_aligned(size_t size, size_t align);
+void *__silica_sys_malloc_zeroed(size_t size);
 void __silica_sys_free(void *ptr);
 void *__silica_sys_realloc(void *ptr, size_t size);
 size_t __silica_sys_usable_size(void *ptr);
@@ -23,6 +24,10 @@ void *MemoryAllocator::allocate(size_t size) {
 
 void *MemoryAllocator::allocate_aligned(size_t size, size_t align) {
 	return __silica_sys_malloc_aligned(size, align);
+}
+
+void *MemoryAllocator::allocate_zeroed(size_t size) {
+	return __silica_sys_malloc_zeroed(size);
 }
 
 void MemoryAllocator::free(void *ptr) {

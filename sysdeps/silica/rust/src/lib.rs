@@ -14,6 +14,9 @@
 
 extern crate alloc;
 
+mod children;
+mod command;
+mod command_record;
 mod dir_grants;
 mod faults;
 mod flock;
@@ -46,32 +49,11 @@ pub extern "C" fn __silica_rt_start(
     enter(entry_stack)
 }
 
-fn c_string(bytes: &[u8]) -> Vec<u8> {
+fn c_string(bytes: &[u8]) -> &'static [u8] {
     let mut v = Vec::with_capacity(bytes.len() + 1);
     v.extend_from_slice(bytes);
     v.push(0);
-    v
-}
-
-// A command launched by std has a data-only startup record. Encode each
-// argument and environment entry as a separate hexadecimal word so that
-// even a value containing " dirs=..." cannot be parsed as a grant by
-// silica_rt::option. Reject malformed records before calling user code.
-fn command_word(word: &str) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(word.len() / 2 + 1);
-    let mut chars = word.chars();
-    while let Some(high) = chars.next() {
-        let (Some(hi), Some(lo)) = (high.to_digit(16), chars.next().and_then(|c| c.to_digit(16))) else {
-            silica_rt::exit(1);
-        };
-        let byte = (hi * 16 + lo) as u8;
-        if byte == 0 {
-            silica_rt::exit(1);
-        }
-        bytes.push(byte);
-    }
-    bytes.push(0);
-    bytes
+    v.leak()
 }
 
 fn build_entry_stack(info: &'static ProcessInfo) -> *const usize {
@@ -80,68 +62,40 @@ fn build_entry_stack(info: &'static ProcessInfo) -> *const usize {
     PID.store(pid, Ordering::Relaxed);
     native::init(info);
     threads::start_main();
-    fs::start(info);
+    let command = command::started(info).unwrap_or_else(|_| silica_rt::exit(1));
+    fs::start(command.as_ref());
 
-    let mut owned: Vec<Vec<u8>> = Vec::new();
-    let mut argv_indices: Vec<usize> = Vec::new();
-    let mut env_indices: Vec<usize> = Vec::new();
-    let options = silica_rt::options();
-    if let Some(record) = options.strip_prefix("command-v1 ") {
-        for w in record.split(' ') {
-            if let Some(arg) = w.strip_prefix('a') {
-                argv_indices.push(owned.len());
-                owned.push(command_word(arg));
-            } else if let Some(entry) = w.strip_prefix('e') {
-                let kv = command_word(entry);
-                if kv[0] == b'=' || !kv.contains(&b'=') {
-                    silica_rt::exit(1);
+    // Strings that end in a NUL and stay for as long as the program runs.
+    let (args, env): (Vec<&'static [u8]>, Vec<&'static [u8]>) = match command {
+        Some(command) => (command.record.args, command.record.env),
+        None => {
+            let name = silica_rt::option("name").unwrap_or("program");
+            let mut args = alloc::vec![c_string(name.as_bytes())];
+            let mut env = Vec::new();
+            for w in silica_rt::options().split_ascii_whitespace() {
+                if let Some(arg) = w.strip_prefix("arg=") {
+                    args.push(c_string(arg.as_bytes()));
+                } else if w.contains('=') {
+                    env.push(c_string(w.as_bytes()));
+                } else {
+                    env.push(c_string(alloc::format!("{w}=1").as_bytes()));
                 }
-                env_indices.push(owned.len());
-                owned.push(kv);
-            } else {
-                silica_rt::exit(1);
             }
+            (args, env)
         }
-        if argv_indices.is_empty() {
-            silica_rt::exit(1);
-        }
-    } else {
-        let name = silica_rt::option("name").unwrap_or("program");
-        owned.push(c_string(name.as_bytes()));
-        argv_indices.push(0);
-        for w in options.split_ascii_whitespace() {
-            if let Some(arg_val) = w.strip_prefix("arg=") {
-                argv_indices.push(owned.len());
-                owned.push(c_string(arg_val.as_bytes()));
-            } else if w.contains('=') {
-                env_indices.push(owned.len());
-                owned.push(c_string(w.as_bytes()));
-            } else if !w.is_empty() {
-                let mut kv = Vec::with_capacity(w.len() + 3);
-                kv.extend_from_slice(w.as_bytes());
-                kv.extend_from_slice(b"=1\0");
-                env_indices.push(owned.len());
-                owned.push(kv);
-            }
-        }
-    }
+    };
     let mut rand_bytes = alloc::boxed::Box::new([0u8; 16]);
     silica_rt::random::fill(&mut *rand_bytes);
     let rand_ptr = alloc::boxed::Box::leak(rand_bytes).as_ptr() as usize;
 
-    let owned = owned.leak();
-    let mut stack: Vec<usize> = Vec::with_capacity(32 + argv_indices.len() + env_indices.len());
+    let mut stack: Vec<usize> = Vec::with_capacity(32 + args.len() + env.len());
     // argc
-    stack.push(argv_indices.len());
+    stack.push(args.len());
     // argv[0..argc], NULL
-    for idx in argv_indices {
-        stack.push(owned[idx].as_ptr() as usize);
-    }
+    stack.extend(args.iter().map(|arg| arg.as_ptr() as usize));
     stack.push(0);
     // envp..., NULL
-    for idx in env_indices {
-        stack.push(owned[idx].as_ptr() as usize);
-    }
+    stack.extend(env.iter().map(|entry| entry.as_ptr() as usize));
     stack.push(0);
     let mut aux = |tag: c_ulong, value: usize| stack.extend([tag as usize, value]);
     if info.phdr != 0 && info.phnum != 0 {
@@ -303,6 +257,11 @@ pub unsafe extern "C" fn __silica_sys_getentropy(buf: *mut c_void, len: usize) -
 #[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_malloc(size: usize) -> *mut c_void {
     mem::heap_malloc(size) as *mut c_void
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __silica_sys_malloc_zeroed(size: usize) -> *mut c_void {
+    mem::heap_malloc_zeroed(size) as *mut c_void
 }
 
 #[unsafe(no_mangle)]
@@ -800,6 +759,23 @@ pub unsafe extern "C" fn __silica_sys_truncate(path: *const c_char, size: u64) -
         return EFAULT;
     };
     fs::truncate(p, size).err().unwrap_or(0)
+}
+
+/// Copy the rest of the file `from` to where `to` is, without its bytes
+/// passing through this program: `ENOTSUP` if either is not a file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_copy(from: i32, to: i32, copied: *mut u64) -> i32 {
+    if copied.is_null() {
+        return EFAULT;
+    }
+    match fs::copy(from, to) {
+        Ok(n) => {
+            // SAFETY: caller's out pointer.
+            unsafe { *copied = n };
+            0
+        }
+        Err(e) => e,
+    }
 }
 
 #[unsafe(no_mangle)]

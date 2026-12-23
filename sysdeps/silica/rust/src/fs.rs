@@ -6,6 +6,8 @@
 //! Any `..` escape or revoked capability fails closed with `EACCES`.
 #![allow(dead_code)]
 
+use crate::command_record::Access;
+use crate::dir_grants::{names_in, nearest};
 use crate::pipe::{self, ReadEnd, WriteEnd};
 use crate::sync::Lock;
 use alloc::collections::{BTreeSet, VecDeque};
@@ -30,6 +32,8 @@ const RW_RIGHTS: u32 = 0x0f;
 const ALL: u32 = 0x0f;
 const CHUNK: usize = 4096;
 const BULK_BITS: u8 = 16;
+/// The most a file service moves in one call.
+const COPY_BITS: u8 = 20;
 
 pub struct Entry {
     pub name: String,
@@ -74,7 +78,8 @@ pub enum Obj {
         done: bool,
         pending: VecDeque<Entry>,
     },
-    /// A directory of names only: the root, or the holder of a received object.
+    /// A directory of names only: the root, one on the way to a directory
+    /// this program was given, or the holder of a received object.
     Names {
         path: String,
         next: usize,
@@ -155,11 +160,12 @@ impl FdTable {
 static FDS: Lock<FdTable> = Lock::new(FdTable::new());
 static ROOTS: Lock<Vec<(String, Root)>> = Lock::new(Vec::new());
 
-/// What a top-level name of this program's file tree stands for.
+/// What a name this program was given in its file tree stands for.
 #[derive(Clone)]
 enum Root {
-    /// A directory granted at launch.
-    Dir { cap: Cap, readonly: bool },
+    /// A directory granted at launch. `runs`: its programs are to be started
+    /// by name. It is one to be read then, whatever its capability allows.
+    Dir { cap: Cap, readonly: bool, runs: bool },
     /// A directory holding the one file or directory received while running.
     Holder { name: String, cap: Cap, is_dir: bool, readonly: bool },
 }
@@ -167,15 +173,24 @@ static CWD_PATH: Lock<String> = Lock::new(String::new());
 
 /// Initialize fds 0/1/2 and discover granted directory capabilities from
 /// `dirs=<name>:<slot>,...` and/or `AppManifest` (`bundle:ro` at slot 5).
-pub fn start(info: &silica_rt::ProcessInfo) {
+/// A command has what its record names and nothing else.
+pub fn start(command: Option<&crate::command::Started>) {
     {
-        let stdio = crate::process_pipe::startup(info).unwrap_or_else(|_| silica_rt::exit(1));
+        let stdio = crate::process_pipe::startup(command.map_or(0, |c| c.modes)).unwrap_or_else(|_| silica_rt::exit(1));
         let mut fds = FDS.lock();
         for (fd, obj) in stdio.into_iter().enumerate() {
-            fds.set(fd, FdEntry { obj: Arc::new(Lock::new(obj)), cloexec: false });
+            fds.set(fd, FdEntry { obj, cloexec: false });
         }
     }
     let mut dirs = ROOTS.lock();
+    if let Some(command) = command {
+        for (name, cap, runs) in command.dirs() {
+            let root = Root::Dir { cap, readonly: runs || probe_dir_readonly(cap), runs };
+            dirs.push((String::from(name), root));
+        }
+        *CWD_PATH.lock() = String::from(command.record.cwd);
+        return;
+    }
     let list = silica_rt::option("dirs").unwrap_or_default();
     let app_manifest = silica_rt::option("app_id").is_some();
     let endpoint = |n| sys::inspect_slot(slots::SPACE, slots::FIRST_GRANT + n).ok().flatten().is_some_and(|i| i.ty == ObjectType::Endpoint);
@@ -183,7 +198,7 @@ pub fn start(info: &silica_rt::ProcessInfo) {
         let cap = Cap(slots::FIRST_GRANT + n);
         // Probe read-only status once at startup: `bundle:ro` and `:r` grants have no write scope.
         let readonly = name == "bundle" || probe_dir_readonly(cap);
-        dirs.push((String::from(name), Root::Dir { cap, readonly }));
+        dirs.push((String::from(name), Root::Dir { cap, readonly, runs: false }));
     }
     let cwd = if let Some(c) = silica_rt::option("cwd") {
         if dirs.iter().any(|(n, _)| n == c) {
@@ -265,6 +280,16 @@ pub fn dup(fd: i32, flags: i32, min_fd: i32) -> Result<i32, i32> {
         return Err(EINVAL);
     }
     FDS.lock().alloc_from(min_idx, FdEntry { obj, cloexec })
+}
+
+/// A descriptor of its own for `fd`, which does not wait for a pipe even if
+/// `fd` does.
+pub fn dup_unblocking(fd: i32) -> Result<i32, i32> {
+    let copy = match &*get(fd)?.lock() {
+        Obj::ProcessPipe { end, .. } => Obj::ProcessPipe { end: end.clone(), nonblocking: true },
+        _ => return dup(fd, O_CLOEXEC, 0),
+    };
+    add(copy, true)
 }
 
 pub fn dup2(fd: i32, flags: i32, newfd: i32) -> Result<(), i32> {
@@ -411,7 +436,8 @@ fn transport_error(t: TransportError) -> i32 {
 }
 
 enum Resolved {
-    RootList,
+    /// The root, or a directory on the way to one this program was given.
+    Names { path: String },
     /// The directory a received object sits in, holding that one entry.
     Holder { path: String, entry: String, is_dir: bool },
     /// A received file.
@@ -446,18 +472,23 @@ fn resolve_abs_str(raw: &str) -> Result<Resolved, i32> {
             s => parts.push(String::from(s)),
         }
     }
-    if parts.is_empty() {
-        return Ok(Resolved::RootList);
-    }
     resolve_parts(parts)
 }
 
-/// Resolve a normalized, non-empty absolute path.
+/// Resolve a normalized absolute path.
 fn resolve_parts(mut parts: Vec<String>) -> Result<Resolved, i32> {
-    let mut grant = parts.remove(0);
-    let root = ROOTS.lock().iter().find(|(n, _)| n == &grant).map(|(_, r)| r.clone()).ok_or(ENOENT)?;
+    let (mut grant, root, depth) = {
+        let roots = ROOTS.lock();
+        let names = || roots.iter().map(|(n, _)| n.as_str());
+        let Some((i, depth)) = nearest(&parts, names()) else {
+            let on_the_way = parts.is_empty() || !names_in(&parts, names()).is_empty();
+            return if on_the_way { Ok(Resolved::Names { path: names_path(&parts) }) } else { Err(ENOENT) };
+        };
+        (roots[i].0.clone(), roots[i].1.clone(), depth)
+    };
+    parts.drain(..depth);
     match root {
-        Root::Dir { cap, readonly } => Ok(Resolved::Path { grant, root: cap, readonly, parts }),
+        Root::Dir { cap, readonly, .. } => Ok(Resolved::Path { grant, root: cap, readonly, parts }),
         Root::Holder { name, is_dir, .. } if parts.is_empty() => {
             Ok(Resolved::Holder { path: format_path(&grant, &[]), entry: name, is_dir })
         }
@@ -473,6 +504,33 @@ fn resolve_parts(mut parts: Vec<String>) -> Result<Resolved, i32> {
             if parts.is_empty() { Ok(Resolved::File { cap, readonly }) } else { Err(ENOTDIR) }
         }
     }
+}
+
+/// The names in `path`, the root or a directory on the way to a root.
+fn names_at(path: &str) -> Vec<String> {
+    let roots = ROOTS.lock();
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    names_in(&parts, roots.iter().map(|(name, _)| name.as_str())).into_iter().map(String::from).collect()
+}
+
+fn names_path(parts: &[String]) -> String {
+    let mut path = String::from("/");
+    path.push_str(&parts.join("/"));
+    path
+}
+
+/// The whole path of `parts` below `base` if it goes through a directory that
+/// was given inside the one `base` is in: that has rights `base` has not.
+fn in_nested_root(base: &str, parts: &[String]) -> Option<Vec<String>> {
+    let roots = ROOTS.lock();
+    if roots.iter().all(|(name, _)| !name.contains('/')) {
+        return None;
+    }
+    let mut whole: Vec<String> = base.split('/').filter(|s| !s.is_empty()).map(String::from).collect();
+    let above = whole.len();
+    whole.extend_from_slice(parts);
+    let (_, depth) = nearest(&whole, roots.iter().map(|(name, _)| name.as_str()))?;
+    (depth > above).then_some(whole)
 }
 
 fn resolve_at(dirfd: i32, raw_bytes: &[u8]) -> Result<Resolved, i32> {
@@ -513,6 +571,9 @@ fn resolve_at(dirfd: i32, raw_bytes: &[u8]) -> Result<Resolved, i32> {
             }
         }
         if !escaped_dirfd {
+            if let Some(inside) = in_nested_root(&base_path, &parts) {
+                return resolve_parts(inside);
+            }
             return Ok(Resolved::DirCap { base_fd: f, base_path, readonly, parts });
         }
         // Relative `..` above `dirfd`: resolve within the same grant root, refusing escape above the grant.
@@ -638,6 +699,93 @@ fn walk_from_dirfd(fd: &Fd, parents: &[String]) -> Result<Base, i32> {
     Ok(base)
 }
 
+/// What a program needs of a directory's capability: to call it, and to pass
+/// it others (a frame to read into, a notification to watch with).
+pub const DIR_CAP: Rights = Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0);
+
+/// A directory of this program's, narrowed to lend to another program.
+pub struct LentDir {
+    pub cap: Handle,
+    /// Where it is in this program's tree.
+    pub path: String,
+}
+
+/// The filesystem's own capability to the directory at `path`, good for
+/// reading or for everything, and for nothing outside that directory.
+pub fn lend_dir(path: &[u8], writes: bool) -> Result<LentDir, i32> {
+    let (root, parts, readonly, path) = dir_at(path)?;
+    if writes && readonly {
+        return Err(EACCES);
+    }
+    // Its capability is the one called: it stays until the answer is here.
+    let base = walk_from(root, &parts)?;
+    let mut d = base.client().ok_or(ENOENT)?;
+    let cap = d.restrict(if writes { ALL } else { READ }).map_err(dir_error)?.dir;
+    Ok(LentDir { cap, path })
+}
+
+/// Every directory this program was given, to give a command all of them: its
+/// name and what may be done in it.
+pub fn given_dirs() -> Vec<(String, Access)> {
+    let access = |root: &Root| match root {
+        Root::Dir { runs: true, .. } => Some(Access::Run),
+        Root::Dir { readonly: true, .. } => Some(Access::Read),
+        Root::Dir { .. } => Some(Access::Write),
+        Root::Holder { .. } => None,
+    };
+    ROOTS.lock().iter().filter_map(|(name, root)| Some((name.clone(), access(root)?))).collect()
+}
+
+/// Whether `path` is in a directory whose programs this one may start by
+/// name: `EACCES` if not, `ENOTSUP` if it was given no such directory.
+pub fn may_run(path: &[u8]) -> Result<(), i32> {
+    let runs = |root: &Root| matches!(root, Root::Dir { runs: true, .. });
+    if !ROOTS.lock().iter().any(|(_, root)| runs(root)) {
+        return Err(ENOTSUP);
+    }
+    let Resolved::Path { grant, .. } = resolve_at(AT_FDCWD, path)? else { return Err(EACCES) };
+    let found = ROOTS.lock().iter().any(|(name, root)| *name == grant && runs(root));
+    if found { Ok(()) } else { Err(EACCES) }
+}
+
+/// `path` from the root of this program's tree.
+pub fn absolute(path: &[u8]) -> Result<String, i32> {
+    match resolve_at(AT_FDCWD, path)? {
+        Resolved::Path { grant, parts, .. } => Ok(format_path(&grant, &parts)),
+        Resolved::Names { path } | Resolved::Holder { path, .. } => Ok(path),
+        // By a name of its own at the root, which is all it has.
+        Resolved::File { .. } | Resolved::DirCap { .. } => Ok(String::from_utf8_lossy(path).into_owned()),
+    }
+}
+
+/// The path of the directory at `path`, which there is.
+pub fn existing_dir(path: &[u8]) -> Result<String, i32> {
+    let (root, parts, _, path) = dir_at(path)?;
+    walk_from(root, &parts)?;
+    Ok(path)
+}
+
+pub fn current_dir() -> String {
+    CWD_PATH.lock().clone()
+}
+
+/// A path to a directory a filesystem holds: the grant's capability, the way
+/// from there, whether it can only be read, and the whole path.
+fn dir_at(path: &[u8]) -> Result<(Cap, Vec<String>, bool, String), i32> {
+    if path.is_empty() {
+        return Err(ENOENT);
+    }
+    match resolve_at(AT_FDCWD, path)? {
+        Resolved::Path { grant, root, readonly, parts } => {
+            let path = format_path(&grant, &parts);
+            Ok((root, parts, readonly, path))
+        }
+        Resolved::File { .. } => Err(ENOTDIR),
+        // Names this program was given, which no filesystem holds together.
+        Resolved::Names { .. } | Resolved::Holder { .. } | Resolved::DirCap { .. } => Err(EACCES),
+    }
+}
+
 fn format_path(grant: &str, parts: &[String]) -> String {
     let mut s = String::from("/");
     s.push_str(grant);
@@ -667,6 +815,16 @@ fn open_in_parent(mut d: Dir, last: &str, full: String, readonly: bool, flags: i
     if flags & O_DIRECTORY != 0 {
         let h = d.open_dir(last, ALL).map_err(dir_error)?.dir;
         return add(Base::Opened(h).into_obj(full, readonly), cloexec);
+    }
+    if readonly && acc != O_RDONLY {
+        // The filesystem would open it with the rights there are, and the
+        // program would learn at its first write that it has no other.
+        return Err(match d.open_file(last, READ) {
+            Err(CallError::Error(DirError::NotFound)) if flags & O_CREAT != 0 => EACCES,
+            Err(e) => dir_error(e),
+            Ok(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => EEXIST,
+            Ok(_) => EACCES,
+        });
     }
     // The modes are the rights; appending also reads where the file ends.
     let rights = acc as u32 | if flags & O_APPEND != 0 { READ } else { 0 };
@@ -713,24 +871,21 @@ pub fn openat(dirfd: i32, path: &[u8], flags: i32) -> Result<i32, i32> {
         return Err(EINVAL);
     }
     match resolve_at(dirfd, path)? {
-        Resolved::RootList => {
-            if acc != O_RDONLY {
-                return Err(EISDIR);
-            }
-            open_names(String::from("/"), cloexec)
-        }
-        Resolved::Holder { path, .. } => {
+        Resolved::Names { path } | Resolved::Holder { path, .. } => {
             if acc != O_RDONLY {
                 return Err(EISDIR);
             }
             open_names(path, cloexec)
         }
-        Resolved::File { cap, .. } => {
+        Resolved::File { cap, readonly } => {
             if flags & O_DIRECTORY != 0 {
                 return Err(ENOTDIR);
             }
             if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
                 return Err(EEXIST);
+            }
+            if readonly && acc != O_RDONLY {
+                return Err(EACCES);
             }
             open_received(cap, acc as u32, flags, cloexec)
         }
@@ -773,9 +928,8 @@ fn read_file_at(f: &mut File, pos: &mut u64, bulk: &mut Option<Memory>, out: &mu
             if bulk.is_none() {
                 *bulk = Memory::new(BULK_BITS).ok();
             }
-            if let Some(mem) = bulk.as_ref()
-                && let Some(frame) = lend_cap(mem.frame(), Rights(Rights::READ.0 | Rights::WRITE.0))
-            {
+            if let Some(mem) = bulk.as_ref() {
+                let frame = Handle::mint(mem.frame(), Rights(Rights::READ.0 | Rights::WRITE.0), 0);
                 let n = rem.min(mem.len());
                 let got = (f.read_frame(*pos, frame, 0, n as u32).map_err(file_error)?.read as usize).min(n);
                 if got == 0 {
@@ -820,9 +974,8 @@ fn write_file_at(f: &mut File, pos: &mut u64, flags: i32, bulk: &mut Option<Memo
             if bulk.is_none() {
                 *bulk = Memory::new(BULK_BITS).ok();
             }
-            if let Some(mem) = bulk.as_ref()
-                && let Some(frame) = lend_cap(mem.frame(), Rights::READ)
-            {
+            if let Some(mem) = bulk.as_ref() {
+                let frame = Handle::mint(mem.frame(), Rights::READ, 0);
                 let n = rem.min(mem.len());
                 mem.shared().write_bytes(0, &bytes[done..done + n]);
                 let w = (f.write_frame(*pos, frame, 0, n as u32).map_err(file_error)?.written as usize).min(n);
@@ -906,6 +1059,66 @@ pub fn pread(fd: i32, out: &mut [u8], offset: u64) -> Result<usize, i32> {
     }
 }
 
+/// A file some of the program's memory is mapped from: a capability of its
+/// own, so that it stays when the descriptor is closed, and is used by whoever
+/// brings the memory in while other threads use the descriptor.
+pub struct Mapped(Lock<File>);
+
+/// What `fd` is mapped from, if a service has it: `None` for what is not such
+/// a file, or cannot be had again.
+pub fn mapped(fd: i32) -> Option<Mapped> {
+    let f = get(fd).ok()?;
+    let o = f.lock();
+    let Obj::File { cap, flags, lock, .. } = &*o else { return None };
+    if (*flags & O_ACCMODE) == O_WRONLY || lock.kept().is_err() {
+        return None;
+    }
+    let slot = free_slot()?;
+    if sys::cap_duplicate(slots::SPACE, slot, *cap, Rights::ALL, 0).is_err() {
+        silica_rt::ipc::release_slot(slot);
+        return None;
+    }
+    Some(Mapped(Lock::new(File::from(Channel::owned(Handle::new(Cap(slot)))))))
+}
+
+impl Mapped {
+    /// Map the service's own memory with what is in the file at `offset`,
+    /// a whole frame of it, at `at`, to be read: it, and its size in bits. It
+    /// may be taken back at any time; `None` if it was before it was mapped.
+    /// `Err`: there is none to be had, or none that begins there and has a
+    /// place at `at`, of no more than `len` bytes.
+    pub fn window(&self, offset: u64, at: usize, len: usize) -> Result<Option<(Handle, u8)>, i32> {
+        let r = self.0.lock().map_ro(offset, len as u64).map_err(file_error)?;
+        let bits = |frame: &Handle| sys::inspect_slot(slots::SPACE, frame.cap().0).ok().flatten().map(|s| s.bits);
+        let Some(bits) = bits(&r.frame) else { return Ok(None) };
+        if r.frame_offset != 0 || 1 << bits > len || at % (1 << bits) != 0 {
+            return Err(EINVAL);
+        }
+        match silica_rt::mem::map_growing(r.frame.cap(), at, Rights::READ) {
+            Ok(()) => Ok(Some((r.frame, bits))),
+            Err(_) if sys::inspect_slot(slots::SPACE, r.frame.cap().0).is_ok_and(|s| s.is_none()) => Ok(None),
+            Err(_) => Err(ENOMEM),
+        }
+    }
+
+    /// Fill `frame`, `len` bytes of zeros, with what is in the file at
+    /// `offset`, up to its end.
+    pub fn fill(&self, frame: Cap, offset: u64, len: usize) -> Result<(), i32> {
+        let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+        let mut file = self.0.lock();
+        let mut done = 0;
+        while done < len {
+            let lent = Handle::mint(frame, rw, 0);
+            let got = file.read_frame(offset + done as u64, lent, done as u32, (len - done) as u32).map_err(file_error)?.read;
+            if got == 0 {
+                break;
+            }
+            done += got as usize;
+        }
+        Ok(())
+    }
+}
+
 pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, i32> {
     let f = get(fd)?;
     let mut o = f.lock();
@@ -948,6 +1161,68 @@ pub fn pwrite(fd: i32, bytes: &[u8], offset: u64) -> Result<usize, i32> {
         Obj::Dir { .. } | Obj::Names { .. } => Err(EISDIR),
         _ => Err(ESPIPE),
     }
+}
+
+/// Copy what the file at `from` has left now to where the one at `to` is, both
+/// moving on by as much: how much that was. One service fills a frame of
+/// this program's and the other empties it, so the bytes pass through no
+/// buffer here. `ENOTSUP` before anything is done if either is not a file.
+pub fn copy(from: i32, to: i32) -> Result<u64, i32> {
+    let (from, to) = (get(from)?, get(to)?);
+    let left = match &mut *from.lock() {
+        Obj::File { f, pos, flags, .. } if *flags & O_ACCMODE != O_WRONLY => file_size(f)?.saturating_sub(*pos),
+        Obj::File { .. } => return Err(EBADF),
+        _ => return Err(ENOTSUP),
+    };
+    match &*to.lock() {
+        Obj::File { flags, .. } if *flags & O_ACCMODE != O_RDONLY => {}
+        Obj::File { .. } => return Err(EBADF),
+        _ => return Err(ENOTSUP),
+    }
+    let bits = left.clamp(1 << 12, 1 << COPY_BITS).next_power_of_two().trailing_zeros() as u8;
+    let mem = Memory::new(bits).map_err(|_| ENOMEM)?;
+    let mut copied = 0u64;
+    while copied < left {
+        let want = (left - copied).min(mem.len() as u64) as u32;
+        // One of the two at a time: another thread may copy the other way.
+        let got = match &mut *from.lock() {
+            Obj::File { f, pos, lock, .. } => {
+                let frame = Handle::mint(mem.frame(), Rights(Rights::READ.0 | Rights::WRITE.0), 0);
+                let got = f.read_frame(*pos, frame, 0, want).map_err(file_error)?.read.min(want);
+                lock.kept()?;
+                *pos += u64::from(got);
+                got
+            }
+            _ => return Err(EBADF),
+        };
+        if got == 0 {
+            break;
+        }
+        match &mut *to.lock() {
+            Obj::File { f, pos, flags, lock, .. } => lock.during(|| {
+                if *flags & O_APPEND != 0 {
+                    *pos = file_size(f)?;
+                }
+                let mut put = 0;
+                while put < got {
+                    let frame = Handle::mint(mem.frame(), Rights::READ, 0);
+                    let n = f.write_frame(*pos, frame, put, got - put).map_err(file_error)?.written;
+                    if n == 0 {
+                        return Err(ENOSPC);
+                    }
+                    put += n;
+                    *pos += u64::from(n);
+                }
+                if *flags & O_SYNC != 0 {
+                    f.sync().map_err(file_error)?;
+                }
+                Ok(())
+            })?,
+            _ => return Err(EBADF),
+        }
+        copied += u64::from(got);
+    }
+    Ok(copied)
 }
 
 pub fn seek(fd: i32, offset: i64, whence: i32) -> Result<i64, i32> {
@@ -1047,7 +1322,7 @@ fn stat_file(f: &mut File, cap: Cap, readonly: bool) -> Result<StatInfo, i32> {
 /// path, so that two of them are not taken for the same directory.
 fn stat_names(path: &str) -> StatInfo {
     let (id, size) = if path == "/" {
-        (0, ROOTS.lock().len() as u64)
+        (0, names_at(path).len() as u64)
     } else {
         // FNV-1a, with the top bit set: the ids file services give start at 1.
         let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
@@ -1096,8 +1371,7 @@ fn stat_in_parent(mut d: Dir, last: &str, readonly: bool) -> Result<StatInfo, i3
 
 pub fn stat_path(dirfd: i32, path: &[u8]) -> Result<StatInfo, i32> {
     match resolve_at(dirfd, path)? {
-        Resolved::RootList => Ok(stat_names("/")),
-        Resolved::Holder { path, .. } => Ok(stat_names(&path)),
+        Resolved::Names { path } | Resolved::Holder { path, .. } => Ok(stat_names(&path)),
         Resolved::File { cap, readonly } => stat_file(&mut File::from(Channel::new(cap)), cap, readonly),
         Resolved::DirCap { base_fd, readonly, mut parts, .. } => {
             let Some(last) = parts.pop() else {
@@ -1144,15 +1418,18 @@ pub fn read_entries(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
                 pending
             }
             Obj::Names { path, next, pending } => {
-                if path == "/" {
-                    let roots = ROOTS.lock();
-                    pending.extend(roots.iter().skip(*next).map(|(name, _)| Entry { name: name.clone(), id: 0, dir: true }));
-                    *next = roots.len();
-                } else if *next == 0
-                    && let Resolved::Holder { entry, is_dir, .. } = resolve_abs_str(path)?
-                {
-                    pending.push_back(Entry { name: entry, id: 0, dir: is_dir });
-                    *next = 1;
+                match resolve_abs_str(path)? {
+                    Resolved::Holder { entry, is_dir, .. } if *next == 0 => {
+                        pending.push_back(Entry { name: entry, id: 0, dir: is_dir });
+                        *next = 1;
+                    }
+                    Resolved::Names { path } => {
+                        let names = names_at(&path);
+                        let count = names.len();
+                        pending.extend(names.into_iter().skip(*next).map(|name| Entry { name, id: 0, dir: true }));
+                        *next = count;
+                    }
+                    _ => {}
                 }
                 pending
             }
@@ -1180,7 +1457,7 @@ pub fn read_entries(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
 
 pub fn mkdirat(dirfd: i32, path: &[u8]) -> Result<(), i32> {
     match resolve_at(dirfd, path)? {
-        Resolved::RootList | Resolved::Holder { .. } | Resolved::File { .. } => Err(EEXIST),
+        Resolved::Names { .. } | Resolved::Holder { .. } | Resolved::File { .. } => Err(EEXIST),
         Resolved::DirCap { base_fd, mut parts, .. } => {
             let Some(last) = parts.pop() else { return Err(EEXIST) };
             let base = walk_from_dirfd(&base_fd, &parts)?;
@@ -1218,7 +1495,7 @@ fn unlink_in_parent(mut d: Dir, last: &str, flags: i32) -> Result<(), i32> {
 
 pub fn unlinkat(dirfd: i32, path: &[u8], flags: i32) -> Result<(), i32> {
     match resolve_at(dirfd, path)? {
-        Resolved::RootList | Resolved::Holder { .. } | Resolved::File { .. } => Err(EACCES),
+        Resolved::Names { .. } | Resolved::Holder { .. } | Resolved::File { .. } => Err(EACCES),
         Resolved::DirCap { base_fd, mut parts, .. } => {
             let Some(last) = parts.pop() else { return Err(EACCES) };
             let base = walk_from_dirfd(&base_fd, &parts)?;
@@ -1236,7 +1513,7 @@ pub fn unlinkat(dirfd: i32, path: &[u8], flags: i32) -> Result<(), i32> {
 
 fn resolve_parent_and_name(dirfd: i32, path: &[u8]) -> Result<(Base, Option<Cap>, String), i32> {
     match resolve_at(dirfd, path)? {
-        Resolved::RootList | Resolved::Holder { .. } | Resolved::File { .. } => Err(EACCES),
+        Resolved::Names { .. } | Resolved::Holder { .. } | Resolved::File { .. } => Err(EACCES),
         Resolved::DirCap { base_fd, mut parts, .. } => {
             let Some(name) = parts.pop() else { return Err(EACCES) };
             let parent = walk_from_dirfd(&base_fd, &parts)?;
@@ -1283,11 +1560,7 @@ pub fn getcwd(out: &mut [u8]) -> Result<(), i32> {
 
 pub fn chdir(path: &[u8]) -> Result<(), i32> {
     match resolve_at(AT_FDCWD, path)? {
-        Resolved::RootList => {
-            *CWD_PATH.lock() = String::from("/");
-            Ok(())
-        }
-        Resolved::Holder { path, .. } => {
+        Resolved::Names { path } | Resolved::Holder { path, .. } => {
             *CWD_PATH.lock() = path;
             Ok(())
         }

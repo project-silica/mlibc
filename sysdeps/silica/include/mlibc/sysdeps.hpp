@@ -30,6 +30,8 @@ struct SilicaSysdepTags :
 	Sleep,
 	Yield,
 	GetPid,
+	PosixSpawn,
+	Waitpid,
 	GetTid,
 	GetEntropy,
 	Sysconf,

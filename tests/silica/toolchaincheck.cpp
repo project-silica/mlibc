@@ -73,6 +73,31 @@ struct NativeSpawnEx {
 	size_t opts_len;
 };
 
+struct NativeBytes {
+	const char *ptr;
+	size_t len;
+};
+
+struct NativeDir {
+	NativeBytes name;
+	NativeBytes path;
+	uint64_t access;
+};
+
+struct NativeCommand {
+	const NativeBytes *args;
+	size_t arg_count;
+	const NativeBytes *env;
+	size_t env_count;
+	const NativeDir *dirs;
+	size_t dir_count;
+	NativeBytes cwd;
+	uint64_t modes;
+	uint64_t event;
+	uint64_t all_dirs;
+	int32_t fds[4] = {0, 1, 2, 0};
+};
+
 using ServeCallback = size_t (*)(
 	void *ctx,
 	uint64_t badge,
@@ -116,8 +141,8 @@ int32_t __silica_sys_native_raw_recv(
 	uint64_t *badge_out, uint64_t *label_out, uint64_t *words_out
 );
 int32_t __silica_sys_native_proc_spawn_ex(const NativeSpawnEx *spec, uint64_t *child_out);
-int32_t __silica_sys_native_proc_spawn_stdio(
-	const NativeSpawnEx *spec, uint64_t *child_out, uint64_t modes, uint64_t event, int32_t *descriptors
+int32_t __silica_sys_native_proc_spawn_command(
+	const NativeSpawnEx *spec, const NativeCommand *command, uint64_t *child_out, int32_t *descriptors
 );
 int32_t __silica_sys_native_proc_destroy(uint64_t child_handle);
 int32_t __silica_sys_native_proc_answer_peer_fault(
@@ -487,9 +512,16 @@ std::vector<uint8_t> make_hostile_wx_dso() {
 	return elf;
 }
 
-// Check the mode word before launching. Use a real executable so a
-// rejected request cannot pass merely because image loading failed.
-bool rejected_stdio(const std::vector<uint8_t> &image) {
+// Commands that must be refused before anything is launched. Use a real
+// executable so that none is refused merely because image loading failed.
+/// `ok`, saying which check it was if not.
+bool checked(bool ok, int line) {
+	if (!ok)
+		std::cout << "toolchaincheck.cpp:" << line << ": check failed\n" << std::flush;
+	return ok;
+}
+
+bool rejected_commands(const std::vector<uint8_t> &image) {
 	NativeSpawnEx spec{};
 	spec.image_ptr = image.data();
 	spec.image_len = image.size();
@@ -505,15 +537,21 @@ bool rejected_stdio(const std::vector<uint8_t> &image) {
 		return false;
 	}
 	spec.fault_ep = spec.exit_ep;
-	constexpr char options[] = "command-v1 a78 a6f6b";
-	spec.opts_ptr = reinterpret_cast<const uint8_t *>(options);
-	spec.opts_len = sizeof(options) - 1;
-	auto rejects = [&](uint64_t modes, uint64_t note) {
+	const NativeBytes words[] = {{"x", 1}, {"ok", 2}};
+	NativeCommand command{};
+	command.args = words;
+	command.arg_count = 2;
+	auto refuses = [&](int32_t error, int line = __builtin_LINE()) {
 		uint64_t child = 0;
 		int32_t fds[] = {-1, -1, -1};
-		const auto rc = __silica_sys_native_proc_spawn_stdio(&spec, &child, modes, note, fds);
+		const auto rc = __silica_sys_native_proc_spawn_command(&spec, &command, &child, fds);
 		if (child) __silica_sys_native_proc_destroy(child);
-		return rc == EINVAL && !child && fds[0] == -1 && fds[1] == -1 && fds[2] == -1;
+		return checked(rc == error && !child && fds[0] == -1 && fds[1] == -1 && fds[2] == -1, line);
+	};
+	auto rejects = [&](uint64_t modes, uint64_t note, int line = __builtin_LINE()) {
+		command.modes = modes;
+		command.event = note;
+		return refuses(EINVAL, line);
 	};
 	bool ok = rejects(64, slot) && rejects(UINT64_MAX, slot) && rejects(1, 0);
 	for (unsigned i = 0; i < 3; ++i)
@@ -526,6 +564,58 @@ bool rejected_stdio(const std::vector<uint8_t> &image) {
 	spec.grants_ptr = &grant;
 	spec.grant_count = 1;
 	ok = ok && rejects(2, slot);
+	spec.grants_ptr = nullptr;
+	spec.grant_count = 0;
+	constexpr char options[] = "dirs=work:0";
+	spec.opts_ptr = reinterpret_cast<const uint8_t *>(options);
+	spec.opts_len = sizeof(options) - 1;
+	ok = ok && rejects(2, slot);
+	spec.opts_ptr = nullptr;
+	spec.opts_len = 0;
+
+	// Strings no program can be given, and an array that is not there.
+	auto with = [&](const NativeBytes *args, size_t count, const NativeBytes *env, size_t entries, int line = __builtin_LINE()) {
+		command.args = args;
+		command.arg_count = count;
+		command.env = env;
+		command.env_count = entries;
+		return rejects(0, 0, line);
+	};
+	const NativeBytes nul{"a\0b", 3}, unnamed{"=1", 2}, bare{"1", 1}, missing{nullptr, 1};
+	ok = ok && with(nullptr, 0, nullptr, 0) && with(nullptr, 1, nullptr, 0) && with(&nul, 1, nullptr, 0) &&
+		with(&missing, 1, nullptr, 0) && with(words, 2, &unnamed, 1) && with(words, 2, &bare, 1) &&
+		with(words, 2, &nul, 1) && with(words, 2, nullptr, 1);
+	command.env = nullptr;
+	command.env_count = 0;
+	// The names are refused although the caller has the directory.
+	for (const NativeBytes name : {NativeBytes{"", 0}, {".", 1}, {"..", 2}, {"a//b", 4}, {"a/../b", 6}, {"/a", 2}, {"a\0", 2}, {"\xff", 1}}) {
+		const NativeDir dir{name, {"/work", 5}, 0};
+		command.dirs = &dir;
+		command.dir_count = 1;
+		ok = ok && rejects(0, 0);
+	}
+	const NativeDir unknown{{"a", 1}, {"/work", 5}, 3}, plain{{"a", 1}, {"/work", 5}, 0};
+	command.dirs = &unknown;
+	ok = ok && rejects(0, 0);
+	command.dirs = &plain;
+	command.all_dirs = 1;
+	ok = ok && rejects(0, 0);
+	command.all_dirs = 0;
+	const NativeDir twice[] = {{{"a", 1}, {"/work", 5}, 0}, {{"a", 1}, {"/work", 5}, 0}};
+	command.dirs = twice;
+	command.dir_count = 2;
+	ok = ok && rejects(0, 0);
+	// What the caller does not have, it cannot give.
+	const NativeDir ungranted{{"a", 1}, {"/other", 6}, 0};
+	command.dirs = &ungranted;
+	command.dir_count = 1;
+	ok = ok && refuses(ENOENT);
+	const NativeDir above{{"a", 1}, {"/work/..", 8}, 0};
+	command.dirs = &above;
+	ok = ok && refuses(EACCES);
+	const NativeDir everything{{"a", 1}, {"/", 1}, 0};
+	command.dirs = &everything;
+	ok = ok && refuses(EACCES);
 	ok = __silica_sys_native_obj_destroy(endpoint) == 0 && ok;
 	return __silica_sys_native_obj_destroy(event) == 0 && ok;
 }
@@ -539,7 +629,8 @@ int run_child(
 	const std::vector<NativeGrant> &grants,
 	const std::string &opts,
 	uint64_t watch_dir_ep = 0,
-	uint64_t revoke_gate_cap = 0
+	uint64_t revoke_gate_cap = 0,
+	const uint64_t *args = nullptr
 ) {
 	uint64_t exit_ep = 0;
 	uint64_t exit_obj = __silica_sys_native_obj_new(OBJ_ENDPOINT, 0, &exit_ep);
@@ -583,6 +674,7 @@ int run_child(
 	spec.fault_ep = exit_ep;
 	spec.grants_ptr = grants.empty() ? nullptr : grants.data();
 	spec.grant_count = grants.size();
+	spec.args_ptr = args;
 	spec.opts_ptr = opts.empty() ? nullptr : reinterpret_cast<const uint8_t *>(opts.data());
 	spec.opts_len = opts.size();
 
@@ -626,6 +718,69 @@ int run_child(
 	__silica_sys_native_proc_destroy(child_h);
 	__silica_sys_native_obj_destroy(exit_obj);
 	return exit_code;
+}
+
+// Start `image` as a command with a record this parent wrote by hand, and say
+// how it ended. The program under test exits 0 for the argument "ok" and has
+// to exit 1 before main for a record that is not exactly right.
+int run_record(
+	const std::vector<uint8_t> &image,
+	const std::string &record,
+	uint64_t bytes,
+	uint64_t args,
+	uint64_t env,
+	uint64_t dirs,
+	const std::vector<NativeGrant> &extra = {},
+	uint32_t rights = R_READ,
+	uint64_t runs = 0
+) {
+	constexpr uint64_t marker = 0x32646e616d6d6f63; // "command2"
+	uint64_t cap = 0;
+	size_t at = 0;
+	const auto memory = __silica_sys_native_mem_alloc(12, &cap, &at);
+	if (!memory || record.size() > 4096) return -1;
+	std::memcpy(reinterpret_cast<void *>(at), record.data(), record.size());
+	std::vector<NativeGrant> grants(5);
+	grants.push_back({cap, rights, 0, 0});
+	grants.insert(grants.end(), extra.begin(), extra.end());
+	const uint64_t words[8] = {marker, 0, bytes, args, env, dirs, runs, 0};
+	const int rc = run_child("record", image, nullptr, 23, 107, grants, "", 0, 0, words);
+	__silica_sys_native_mem_free(memory);
+	return rc;
+}
+
+bool check_records(const std::vector<uint8_t> &image, uint64_t dir) {
+	using namespace std::string_literals;
+	const auto good = "x\0ok\0A=1\0/\0"s;
+	const auto n = good.size();
+	const NativeGrant work{dir, R_CALL, 0, 0};
+	const auto named = "x\0ok\0d\0/d\0"s;
+	const auto refused = [](int rc, int line = __builtin_LINE()) { return checked(rc == 1, line); };
+	const auto accepted = [](int rc, int line = __builtin_LINE()) { return checked(rc == 0, line); };
+	return accepted(run_record(image, good, n, 2, 1, 0)) &&
+		accepted(run_record(image, named, named.size(), 2, 0, 1, {work})) &&
+		accepted(run_record(image, named, named.size(), 2, 0, 1, {work}, R_READ, 1)) &&
+		// Counts the strings do not bear out, and a length outside the frame.
+		refused(run_record(image, good, n, 0, 3, 0)) &&
+		refused(run_record(image, good, n, 1, 1, 0)) &&
+		refused(run_record(image, good, n, 3, 1, 0)) &&
+		refused(run_record(image, good, n, UINT64_MAX, 2, 0)) &&
+		refused(run_record(image, good, n - 1, 2, 1, 0)) &&
+		refused(run_record(image, good, n + 1, 2, 1, 0)) &&
+		refused(run_record(image, good, 0, 2, 1, 0)) &&
+		refused(run_record(image, good, 4097, 2, 1, 0)) &&
+		refused(run_record(image, good, UINT64_MAX, 2, 1, 0)) &&
+		refused(run_record(image, "x\0ok\0=1\0/\0"s, 10, 2, 1, 0)) &&
+		refused(run_record(image, "x\0ok\0A=1\0d\0"s, 11, 2, 1, 0)) &&
+		// Directories named and not given, or given and not named.
+		refused(run_record(image, named, named.size(), 2, 0, 1)) &&
+		refused(run_record(image, good, n, 2, 1, 0, {work})) &&
+		refused(run_record(image, good, n, 2, 1, UINT64_MAX - 5)) &&
+		// Programs to run in a directory that was not given.
+		refused(run_record(image, named, named.size(), 2, 0, 1, {work}, R_READ, 2)) &&
+		refused(run_record(image, good, n, 2, 1, 0, {}, R_READ, 1)) &&
+		// A record its parent also lets the child change is not one.
+		refused(run_record(image, good, n, 2, 1, 0, {}, R_READ | R_WRITE));
 }
 
 // The bootstrap outputs stay in the parent's bundle. Only the source and
@@ -929,11 +1084,10 @@ int main() {
 	Directory process_dir(dir_create_dir(root_dir, "tc-proc"));
 	auto &probe = files["test-process"];
 	bool process = process_dir.cap && !probe.empty() &&
-		rejected_stdio(probe) &&
+		rejected_commands(probe) &&
 		write_dir_file(process_dir.cap, "probe", probe.data(), probe.size()) &&
-		run_child("process", probe, nullptr, 25, 106, {{process_dir.cap, R_CALL, 0, 0}}, "dirs=work:0") == 0 &&
-		run_child("process_nul", probe, nullptr, 23, 107, {}, "command-v1 a00") == 1 &&
-		run_child("process_bad_env", probe, nullptr, 23, 108, {}, "command-v1 a78 e31") == 1;
+		run_child("process", probe, nullptr, 26, 106, {{process_dir.cap, R_CALL, 0, 0}}, "dirs=work:0") == 0 &&
+		check_records(probe, process_dir.cap);
 	std::cout << "TEST toolchain.process " << (process ? "PASS" : "FAIL") << "\n" << std::flush;
 
 	// Clean up loader server thread.
