@@ -707,6 +707,231 @@ fn copies() {
     }
 }
 
+/// Files are mapped from the file service's own memory, which it takes back
+/// when they change. The library brings it in again whichever thread uses it,
+/// and nobody ever sees anything but what is in the file.
+mod mapped {
+    use std::ffi::{c_int, c_void};
+    use std::fs::{self, File};
+    use std::io::{Seek, SeekFrom, Write};
+    use std::ops::Range;
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const NONE: c_int = 0;
+    const READ: c_int = 1;
+    const WRITE: c_int = 2;
+    const SHARED: c_int = 2;
+    const PRIVATE: c_int = 1;
+    const PATH: &str = "/work/mapped";
+    const PAGE: usize = 4096;
+    /// Two pieces of 2 MiB and some smaller ones, the last ending in a page.
+    const SIZE: usize = (5 << 20) + 300_001;
+
+    #[repr(C)]
+    struct Fault {
+        ip: usize,
+        sp: usize,
+        fp: usize,
+        address: usize,
+        kind: c_int,
+    }
+
+    #[repr(C)]
+    struct Action {
+        ip: usize,
+        sp: usize,
+        arg0: usize,
+        set_arg0: c_int,
+    }
+
+    unsafe extern "C" {
+        fn mmap(at: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, from: i64) -> *mut c_void;
+        fn munmap(at: *mut c_void, len: usize) -> c_int;
+        fn mprotect(at: *mut c_void, len: usize, prot: c_int) -> c_int;
+        fn silica_fault_handle_ex(handler: Option<extern "C" fn(*const Fault, *mut Action) -> c_int>) -> c_int;
+    }
+
+    fn byte(seed: usize, at: usize) -> u8 {
+        (seed + at / PAGE * 7 + at % 253) as u8
+    }
+
+    fn bytes(seed: usize, range: Range<usize>) -> Vec<u8> {
+        range.map(|at| byte(seed, at)).collect()
+    }
+
+    struct Map(*mut u8, usize);
+    // SAFETY: memory anybody may read.
+    unsafe impl Sync for Map {}
+
+    impl Map {
+        fn new(file: &File, len: usize, how: c_int) -> Map {
+            // SAFETY: new memory, where the library finds room.
+            let at = unsafe { mmap(std::ptr::null_mut(), len, READ, how, file.as_raw_fd(), 0) };
+            assert_ne!(at as isize, -1);
+            Map(at.cast(), len)
+        }
+
+        /// Read a byte at a time: as another program's writes let it be read.
+        fn at(&self, at: usize) -> u8 {
+            assert!(at < self.1.next_multiple_of(PAGE));
+            // SAFETY: mapped, and readable where the test asks.
+            unsafe { self.0.add(at).read_volatile() }
+        }
+
+        fn is(&self, seed: usize, mut range: Range<usize>) -> bool {
+            let wrong = range.find(|&at| self.at(at) != byte(seed, at));
+            if let Some(at) = wrong {
+                let is = self.at(at);
+                let seeds: Vec<usize> = (0..9).filter(|&seed| byte(seed, at) == is).collect();
+                println!("{is} at {at:#x}, as with {seeds:?} and not {seed}");
+            }
+            wrong.is_none()
+        }
+
+        fn protect(&self, range: Range<usize>, prot: c_int) {
+            // SAFETY: a part of the mapping, whose use the test says.
+            assert_eq!(unsafe { mprotect(self.0.add(range.start).cast(), range.len(), prot) }, 0);
+        }
+
+        fn unmap(&self, range: Range<usize>) {
+            // SAFETY: a part of the mapping nobody uses any more.
+            assert_eq!(unsafe { munmap(self.0.add(range.start).cast(), range.len()) }, 0);
+        }
+    }
+
+    fn write(mut file: &File, seed: usize, range: Range<usize>) {
+        file.seek(SeekFrom::Start(range.start as u64)).unwrap();
+        file.write_all(&bytes(seed, range)).unwrap();
+    }
+
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    static LANDED: AtomicBool = AtomicBool::new(false);
+
+    /// Where a thread goes on whose fault its handler expects.
+    extern "C" fn land() -> ! {
+        LANDED.store(true, Ordering::Release);
+        loop {
+            std::thread::park();
+        }
+    }
+
+    extern "C" fn expected(fault: *const Fault, action: *mut Action) -> c_int {
+        ASKED.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the library's, for this call.
+        let (fault, action) = unsafe { (&*fault, &mut *action) };
+        action.ip = land as *const () as usize;
+        // As if it had been called: where a call pushes its return address,
+        // that is what the stack is off by.
+        action.sp = (fault.sp - 1024 & !15) - if cfg!(target_arch = "x86_64") { 8 } else { 0 };
+        1
+    }
+
+    pub fn all() {
+        fs::write(PATH, bytes(1, 0..SIZE)).unwrap();
+        let file = File::options().read(true).write(true).open(PATH).unwrap();
+        let map = Map::new(&file, SIZE, SHARED);
+        assert!(map.is(1, 0..SIZE));
+        assert!((SIZE..SIZE.next_multiple_of(PAGE)).all(|at| map.at(at) == 0));
+
+        // What others write is there to be read, and what is around it.
+        write(&file, 2, 3 << 20..(3 << 20) + 100);
+        assert!(map.is(2, 3 << 20..(3 << 20) + 100));
+        assert!(map.is(1, (3 << 20) + 100..SIZE) && map.is(1, 0..3 << 20));
+
+        // The same while it is written, from several threads at once.
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for n in 0..3 {
+                let (map, done) = (&map, &done);
+                s.spawn(move || {
+                    let mut at = n * 777;
+                    while !done.load(Ordering::Acquire) {
+                        let is = map.at(at);
+                        let could = [1, 2, 3, 4].map(|seed| byte(seed, at));
+                        assert!(could.contains(&is), "{is} at {at}");
+                        at = (at + 40_961) % SIZE;
+                    }
+                });
+            }
+            for round in 0..40 {
+                let at = round * 131_072 % (SIZE - 200_000);
+                write(&file, 1 + round % 4, at..at + 200_000);
+            }
+            done.store(true, Ordering::Release);
+        });
+        write(&file, 1, 0..SIZE);
+        assert!(map.is(1, 0..SIZE));
+
+        // A part of it closed, and opened; one written, which is this
+        // program's own; one gone. The file and the rest stay as they are.
+        let private = Map::new(&file, SIZE, PRIVATE);
+        private.protect(PAGE..3 * PAGE, NONE);
+        write(&file, 5, 0..4 * PAGE);
+        assert!(private.is(5, 0..PAGE) && private.is(5, 3 * PAGE..4 * PAGE));
+        private.protect(PAGE..3 * PAGE, READ);
+        assert!(private.is(5, PAGE..3 * PAGE));
+        write(&file, 1, 0..4 * PAGE);
+        let own = (2 << 20) + PAGE..(2 << 20) + 3 * PAGE;
+        private.protect(own.clone(), READ | WRITE);
+        // SAFETY: writable since.
+        unsafe { private.0.add(own.start).write_volatile(0xEE) };
+        assert!(private.at(own.start) == 0xEE && private.is(1, own.start + 1..SIZE) && private.is(1, 0..own.start));
+        assert!(map.is(1, own.clone()));
+        let gone = (4 << 20) + 5 * PAGE..(4 << 20) + 9 * PAGE;
+        private.unmap(gone.clone());
+        assert!(private.is(1, own.end..gone.start) && private.is(1, gone.end..SIZE));
+        private.unmap(0..gone.start);
+        private.unmap(gone.end..SIZE);
+
+        // A thread with a handler is asked about its own faults only, also
+        // after others were answered.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // SAFETY: the handler expects what this thread does last.
+                assert_eq!(unsafe { silica_fault_handle_ex(Some(expected)) }, 0);
+                for seed in [2, 1] {
+                    write(&file, seed, PAGE..2 * PAGE);
+                    assert!(map.is(seed, PAGE..2 * PAGE));
+                }
+                assert_eq!(ASKED.load(Ordering::Relaxed), 0);
+                // SAFETY: no handler from here on.
+                assert_eq!(unsafe { silica_fault_handle_ex(None) }, 0);
+                write(&file, 2, PAGE..2 * PAGE);
+                assert!(map.is(2, PAGE..2 * PAGE));
+            });
+        });
+        let hole = Map::new(&file, SIZE, PRIVATE);
+        hole.protect(0..PAGE, NONE);
+        let hole = hole.0 as usize;
+        std::thread::spawn(move || {
+            // SAFETY: the handler expects this, and has the thread go on
+            // where it stays.
+            unsafe {
+                assert_eq!(silica_fault_handle_ex(Some(expected)), 0);
+                (hole as *const u8).read_volatile();
+            }
+            unreachable!();
+        });
+        while !LANDED.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        assert_eq!(ASKED.load(Ordering::Relaxed), 1);
+
+        // Removed, it stays for who has it mapped, as far as the smallest
+        // service has room.
+        drop(map);
+        const SMALL: usize = (2 << 20) + 5000;
+        write(&file, 1, 0..SIZE);
+        file.set_len(SMALL as u64).unwrap();
+        let map = Map::new(&file, SMALL, SHARED);
+        drop(file);
+        fs::remove_file(PATH).unwrap();
+        assert!(map.is(1, 0..SMALL));
+        map.unmap(0..SMALL);
+    }
+}
+
 fn main() {
     if let Some(mode) = std::env::args().nth(1) {
         return match mode.as_str() {
@@ -854,6 +1079,7 @@ fn main() {
     );
     directories(&image, &program);
     copies();
+    mapped::all();
     // A file of the caller's as a stream is bytes to the child, and not the
     // file. An ordinary path still cannot select a program.
     let from = std::fs::File::open(PROGRAM).unwrap();

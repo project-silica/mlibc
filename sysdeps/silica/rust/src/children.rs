@@ -161,6 +161,7 @@ impl Kids {
 unsafe extern "C" fn listen(_: *mut c_void) -> *mut c_void {
     let caps = KIDS.lock().served.as_ref().map(|(ep, event)| (ep.cap(), event.cap()));
     let Some((ep, event)) = caps else { return core::ptr::null_mut() };
+    threads::serve_the_others();
     loop {
         let Ok(message) = sys::recv_listening(ep, event, Wait::Forever) else { continue };
         if let Some(signals) = message.signals() {

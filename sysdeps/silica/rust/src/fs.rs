@@ -1059,6 +1059,66 @@ pub fn pread(fd: i32, out: &mut [u8], offset: u64) -> Result<usize, i32> {
     }
 }
 
+/// A file some of the program's memory is mapped from: a capability of its
+/// own, so that it stays when the descriptor is closed, and is used by whoever
+/// brings the memory in while other threads use the descriptor.
+pub struct Mapped(Lock<File>);
+
+/// What `fd` is mapped from, if a service has it: `None` for what is not such
+/// a file, or cannot be had again.
+pub fn mapped(fd: i32) -> Option<Mapped> {
+    let f = get(fd).ok()?;
+    let o = f.lock();
+    let Obj::File { cap, flags, lock, .. } = &*o else { return None };
+    if (*flags & O_ACCMODE) == O_WRONLY || lock.kept().is_err() {
+        return None;
+    }
+    let slot = free_slot()?;
+    if sys::cap_duplicate(slots::SPACE, slot, *cap, Rights::ALL, 0).is_err() {
+        silica_rt::ipc::release_slot(slot);
+        return None;
+    }
+    Some(Mapped(Lock::new(File::from(Channel::owned(Handle::new(Cap(slot)))))))
+}
+
+impl Mapped {
+    /// Map the service's own memory with what is in the file at `offset`,
+    /// a whole frame of it, at `at`, to be read: it, and its size in bits. It
+    /// may be taken back at any time; `None` if it was before it was mapped.
+    /// `Err`: there is none to be had, or none that begins there and has a
+    /// place at `at`, of no more than `len` bytes.
+    pub fn window(&self, offset: u64, at: usize, len: usize) -> Result<Option<(Handle, u8)>, i32> {
+        let r = self.0.lock().map_ro(offset, len as u64).map_err(file_error)?;
+        let bits = |frame: &Handle| sys::inspect_slot(slots::SPACE, frame.cap().0).ok().flatten().map(|s| s.bits);
+        let Some(bits) = bits(&r.frame) else { return Ok(None) };
+        if r.frame_offset != 0 || 1 << bits > len || at % (1 << bits) != 0 {
+            return Err(EINVAL);
+        }
+        match silica_rt::mem::map_growing(r.frame.cap(), at, Rights::READ) {
+            Ok(()) => Ok(Some((r.frame, bits))),
+            Err(_) if sys::inspect_slot(slots::SPACE, r.frame.cap().0).is_ok_and(|s| s.is_none()) => Ok(None),
+            Err(_) => Err(ENOMEM),
+        }
+    }
+
+    /// Fill `frame`, `len` bytes of zeros, with what is in the file at
+    /// `offset`, up to its end.
+    pub fn fill(&self, frame: Cap, offset: u64, len: usize) -> Result<(), i32> {
+        let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+        let mut file = self.0.lock();
+        let mut done = 0;
+        while done < len {
+            let lent = Handle::mint(frame, rw, 0);
+            let got = file.read_frame(offset + done as u64, lent, done as u32, (len - done) as u32).map_err(file_error)?.read;
+            if got == 0 {
+                break;
+            }
+            done += got as usize;
+        }
+        Ok(())
+    }
+}
+
 pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, i32> {
     let f = get(fd)?;
     let mut o = f.lock();

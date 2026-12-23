@@ -1003,26 +1003,24 @@ fn program_at(fd: i32, path: String) -> Result<Arc<Prepared>, i32> {
     }
     opened.retain(|(p, ..)| *p != path);
     let size = usize::try_from(file.size).map_err(|_| ENOMEM)?;
-    let mut image = Vec::new();
-    if image.try_reserve_exact(size).is_err() {
-        // What nothing runs from is only kept in case.
-        opened.clear();
-        image.try_reserve_exact(size).map_err(|_| ENOMEM)?;
-    }
-    image.resize(size, 0);
-    let mut read = 0;
-    while read < size {
-        match crate::fs::pread(fd, &mut image[read..], read as u64)? {
-            0 => return Err(EIO),
-            n => read += n,
-        }
-    }
-    let program = match load(&image) {
+    let map_and_load = || {
+        // From the file service's memory: only what children write is copied
+        // more than once.
+        let at = crate::mem::vm_map(core::ptr::null_mut(), size.max(1), PROT_READ, MAP_PRIVATE, fd, 0)?;
+        // SAFETY: just mapped, readable, and unmapped below. If the file is
+        // written meanwhile its bytes change: `load` uses each number in it
+        // once.
+        let program = load(unsafe { core::slice::from_raw_parts(at, size) });
+        let _ = crate::mem::vm_unmap(at, size.max(1));
+        program
+    };
+    let program = match map_and_load() {
         Err(ENOMEM) if !opened.is_empty() => {
+            // What nothing runs from is only kept in case.
             opened.clear();
-            load(&image)?
+            map_and_load()?
         }
-        loaded => loaded?,
+        program => program?,
     };
     if opened.len() == OPENED_KEPT {
         opened.remove(0);
