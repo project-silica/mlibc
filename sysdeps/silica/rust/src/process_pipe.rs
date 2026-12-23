@@ -18,9 +18,10 @@ use silica_rt::mem::{Lent, OwnedObject, SharedMemory};
 use silica_rt::mmio::Mmio;
 use silica_rt::ring::{Read, STREAM_HEADER, StreamConsumer, StreamProducer};
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
-use silica_rt::{ProcessInfo, slots};
+use silica_rt::slots;
 
-const MARKER: u64 = u64::from_le_bytes(*b"stdio-v1");
+/// How many grants a command's streams take, with pipes or without.
+pub const STREAM_GRANTS: usize = 5;
 const PIPE_MASK: u64 = 0b111;
 const NULL_SHIFT: usize = 3;
 const BITS: u8 = 14;
@@ -56,8 +57,8 @@ impl Session {
 /// closing them and releasing the session unwinds the partial launch.
 pub struct Launch {
     pub session: Option<Arc<Session>>,
-    pub grants: [Grant; 5],
-    pub args: [u64; 8],
+    pub grants: [Grant; STREAM_GRANTS],
+    pub modes: u64,
     fds: [i32; 3],
 }
 
@@ -91,12 +92,10 @@ impl Launch {
         }
         let mut launch = Self {
             session: None,
-            grants: [Grant::none(); 5],
-            args: [0; 8],
+            grants: [Grant::none(); STREAM_GRANTS],
+            modes,
             fds: [-1; 3],
         };
-        launch.args[0] = MARKER;
-        launch.args[1] = modes;
         if modes & PIPE_MASK == 0 {
             return Ok(launch);
         }
@@ -131,7 +130,9 @@ impl Launch {
     }
 }
 
-fn granted(index: u64, kind: ObjectType, rights: Rights, badge: u64) -> Result<Cap, i32> {
+/// Grant `index`, which must be exactly what the parent is to have put there,
+/// and its size in bits.
+pub fn granted(index: u64, kind: ObjectType, rights: Rights, badge: u64) -> Result<(Cap, u8), i32> {
     let slot = slots::FIRST_GRANT + index;
     let actual = sys::inspect_slot(slots::SPACE, slot)
         .map_err(|_| EIO)?
@@ -139,30 +140,27 @@ fn granted(index: u64, kind: ObjectType, rights: Rights, badge: u64) -> Result<C
     if actual.ty != kind
         || actual.rights != rights
         || actual.badge != badge
-        || (kind == ObjectType::Frame && actual.bits != BITS)
     {
         return Err(EINVAL);
     }
-    Ok(Cap(slot))
+    Ok((Cap(slot), actual.bits))
 }
 
-pub fn startup(info: &ProcessInfo) -> Result<[Obj; 3], i32> {
+/// The standard descriptors of a program started with `modes`: 0 for one that
+/// was not started as a command, which reads nothing and writes to the log.
+pub fn startup(modes: u64) -> Result<[Obj; 3], i32> {
     let mut stdio = [Obj::Empty, Obj::Log, Obj::Log];
-    if info.args[0] != MARKER || !silica_rt::options().starts_with("command-v1 ") {
-        return Ok(stdio);
-    }
-    let modes = info.args[1];
     check_modes(modes)?;
     if modes & PIPE_MASK != 0 {
-        if info.grants != 5 {
-            return Err(EINVAL);
-        }
-        let parent = granted(0, ObjectType::Notification, Rights::WRITE, READY)?;
-        let local = granted(1, ObjectType::Notification, RW, 0)?;
+        let (parent, _) = granted(0, ObjectType::Notification, Rights::WRITE, READY)?;
+        let (local, _) = granted(1, ObjectType::Notification, RW, 0)?;
         net::install_wake(local)?;
         for (i, slot) in stdio.iter_mut().enumerate() {
             if modes & (1 << i) != 0 {
-                let cap = granted(2 + i as u64, ObjectType::Frame, RW, 0)?;
+                let (cap, bits) = granted(2 + i as u64, ObjectType::Frame, RW, 0)?;
+                if bits != BITS {
+                    return Err(EINVAL);
+                }
                 let frame = Lent::map(cap, BITS, RW).map_err(|_| ENOMEM)?;
                 *slot = End::new(
                     frame.region(),

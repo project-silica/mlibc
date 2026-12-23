@@ -167,15 +167,24 @@ static CWD_PATH: Lock<String> = Lock::new(String::new());
 
 /// Initialize fds 0/1/2 and discover granted directory capabilities from
 /// `dirs=<name>:<slot>,...` and/or `AppManifest` (`bundle:ro` at slot 5).
-pub fn start(info: &silica_rt::ProcessInfo) {
+/// A command has what its record names and nothing else.
+pub fn start(command: Option<&crate::command::Started>) {
     {
-        let stdio = crate::process_pipe::startup(info).unwrap_or_else(|_| silica_rt::exit(1));
+        let stdio = crate::process_pipe::startup(command.map_or(0, |c| c.modes)).unwrap_or_else(|_| silica_rt::exit(1));
         let mut fds = FDS.lock();
         for (fd, obj) in stdio.into_iter().enumerate() {
             fds.set(fd, FdEntry { obj: Arc::new(Lock::new(obj)), cloexec: false });
         }
     }
     let mut dirs = ROOTS.lock();
+    if let Some(command) = command {
+        for (name, cap) in command.dirs() {
+            let root = Root::Dir { cap, readonly: probe_dir_readonly(cap) };
+            dirs.push((String::from(name), root));
+        }
+        *CWD_PATH.lock() = String::from(command.record.cwd);
+        return;
+    }
     let list = silica_rt::option("dirs").unwrap_or_default();
     let app_manifest = silica_rt::option("app_id").is_some();
     let endpoint = |n| sys::inspect_slot(slots::SPACE, slots::FIRST_GRANT + n).ok().flatten().is_some_and(|i| i.ty == ObjectType::Endpoint);
@@ -638,6 +647,59 @@ fn walk_from_dirfd(fd: &Fd, parents: &[String]) -> Result<Base, i32> {
     Ok(base)
 }
 
+/// What a program needs of a directory's capability: to call it, and to pass
+/// it others (a frame to read into, a notification to watch with).
+pub const DIR_CAP: Rights = Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0);
+
+/// A directory of this program's, narrowed to lend to another program.
+pub struct LentDir {
+    pub cap: Handle,
+    /// Where it is in this program's tree.
+    pub path: String,
+}
+
+/// The filesystem's own capability to the directory at `path`, good for
+/// reading or for everything, and for nothing outside that directory.
+pub fn lend_dir(path: &[u8], writes: bool) -> Result<LentDir, i32> {
+    let (root, parts, readonly, path) = dir_at(path)?;
+    if writes && readonly {
+        return Err(EACCES);
+    }
+    // Its capability is the one called: it stays until the answer is here.
+    let base = walk_from(root, &parts)?;
+    let mut d = base.client().ok_or(ENOENT)?;
+    let cap = d.restrict(if writes { ALL } else { READ }).map_err(dir_error)?.dir;
+    Ok(LentDir { cap, path })
+}
+
+/// The path of the directory at `path`, which there is.
+pub fn existing_dir(path: &[u8]) -> Result<String, i32> {
+    let (root, parts, _, path) = dir_at(path)?;
+    walk_from(root, &parts)?;
+    Ok(path)
+}
+
+pub fn current_dir() -> String {
+    CWD_PATH.lock().clone()
+}
+
+/// A path to a directory a filesystem holds: the grant's capability, the way
+/// from there, whether it can only be read, and the whole path.
+fn dir_at(path: &[u8]) -> Result<(Cap, Vec<String>, bool, String), i32> {
+    if path.is_empty() {
+        return Err(ENOENT);
+    }
+    match resolve_at(AT_FDCWD, path)? {
+        Resolved::Path { grant, root, readonly, parts } => {
+            let path = format_path(&grant, &parts);
+            Ok((root, parts, readonly, path))
+        }
+        Resolved::File { .. } => Err(ENOTDIR),
+        // Names this program was given, which no filesystem holds together.
+        Resolved::RootList | Resolved::Holder { .. } | Resolved::DirCap { .. } => Err(EACCES),
+    }
+}
+
 fn format_path(grant: &str, parts: &[String]) -> String {
     let mut s = String::from("/");
     s.push_str(grant);
@@ -667,6 +729,16 @@ fn open_in_parent(mut d: Dir, last: &str, full: String, readonly: bool, flags: i
     if flags & O_DIRECTORY != 0 {
         let h = d.open_dir(last, ALL).map_err(dir_error)?.dir;
         return add(Base::Opened(h).into_obj(full, readonly), cloexec);
+    }
+    if readonly && acc != O_RDONLY {
+        // The filesystem would open it with the rights there are, and the
+        // program would learn at its first write that it has no other.
+        return Err(match d.open_file(last, READ) {
+            Err(CallError::Error(DirError::NotFound)) if flags & O_CREAT != 0 => EACCES,
+            Err(e) => dir_error(e),
+            Ok(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => EEXIST,
+            Ok(_) => EACCES,
+        });
     }
     // The modes are the rights; appending also reads where the file ends.
     let rights = acc as u32 | if flags & O_APPEND != 0 { READ } else { 0 };
@@ -725,12 +797,15 @@ pub fn openat(dirfd: i32, path: &[u8], flags: i32) -> Result<i32, i32> {
             }
             open_names(path, cloexec)
         }
-        Resolved::File { cap, .. } => {
+        Resolved::File { cap, readonly } => {
             if flags & O_DIRECTORY != 0 {
                 return Err(ENOTDIR);
             }
             if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
                 return Err(EEXIST);
+            }
+            if readonly && acc != O_RDONLY {
+                return Err(EACCES);
             }
             open_received(cap, acc as u32, flags, cloexec)
         }

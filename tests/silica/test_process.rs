@@ -2,9 +2,8 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::silica::process::CommandExt;
+use std::os::silica::process::{CommandExt, DirAccess, Image};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 
 const PROGRAM: &str = "/work/probe";
 
@@ -89,6 +88,145 @@ fn corrupt_output() {
     __silica_sys_native_cap_release_slot(scratch);
 }
 
+fn kind<T>(result: io::Result<T>) -> Option<ErrorKind> {
+    result.err().map(|e| e.kind())
+}
+
+fn names(path: &str) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A child with /src to read, /out to change, and its place in /src/deep. It
+/// tries what a hostile one would.
+fn in_directories() {
+    use std::fs;
+    assert_eq!(std::env::current_dir().unwrap().to_str(), Some("/src/deep"));
+    assert_eq!(fs::read("here").unwrap(), b"here");
+    assert_eq!(fs::read("../top").unwrap(), b"top");
+    assert_eq!(names("/"), ["out", "src"]);
+
+    assert_eq!(kind(fs::write("/src/top", b"changed")), Some(ErrorKind::PermissionDenied));
+    assert_eq!(kind(fs::write("/src/new", b"")), Some(ErrorKind::PermissionDenied));
+    // Refused when it is opened, not at the first write.
+    for path in ["/src/top", "/src/deep/here"] {
+        for append in [false, true] {
+            let mut how = fs::File::options();
+            how.write(true).append(append);
+            assert_eq!(kind(how.open(path)), Some(ErrorKind::PermissionDenied), "{path}");
+            assert_eq!(kind(how.create_new(true).open(path)), Some(ErrorKind::AlreadyExists));
+        }
+    }
+    assert_eq!(kind(fs::File::options().write(true).open("/src/none")), Some(ErrorKind::NotFound));
+    assert!(fs::create_dir("/src/new").is_err());
+    assert!(fs::remove_file("/src/top").is_err());
+    assert!(fs::remove_dir_all("/src/deep").is_err());
+    assert!(fs::rename("/src/top", "/src/new").is_err());
+    assert!(fs::rename("/src/top", "/out/top").is_err());
+    fs::write("/out/made", b"made").unwrap();
+    assert!(fs::rename("/out/made", "/src/made").is_err());
+    fs::create_dir("/out/dir").unwrap();
+    fs::rename("/out/made", "/out/dir/made").unwrap();
+
+    // Beside and above what it was given, by the parent's names and its own.
+    for path in [
+        "/work", "/work/secret", "/secret", "/src/../secret", "/src/../../work/secret",
+        "../../secret", "../../../work/secret", "/out/../secret", "/..", "..//../out/dir",
+    ] {
+        assert!(fs::metadata(path).is_err(), "{path}");
+        assert!(fs::read(path).is_err(), "{path}");
+    }
+
+    // A program of its own gets no more than it has.
+    let image = Image::new(&fs::read("/src/probe").unwrap()).unwrap();
+    let own = || {
+        let mut cmd = Command::new("own");
+        cmd.image(&image, 22);
+        cmd
+    };
+    let more = own().arg("ok").grant_dir("a", "/src", DirAccess::ReadWrite).spawn();
+    assert_eq!(kind(more), Some(ErrorKind::PermissionDenied));
+    let same = own().args(["reads", "/a/here"]).grant_dir("a", "/src/deep", DirAccess::Read).status();
+    assert!(same.unwrap().success());
+}
+
+/// What a parent whose directory is /work gives its children of it.
+fn directories(image: &Image, program: &[u8]) {
+    use std::fs;
+    let command = |mode: &str| {
+        let mut cmd = Command::new(PROGRAM);
+        cmd.image(image, 23).arg(mode);
+        cmd
+    };
+    fs::create_dir_all("/work/tree/deep").unwrap();
+    fs::create_dir("/work/out").unwrap();
+    fs::write("/work/tree/top", b"top").unwrap();
+    fs::write("/work/tree/deep/here", b"here").unwrap();
+    fs::write("/work/tree/probe", program).unwrap();
+    fs::write("/work/secret", b"secret").unwrap();
+    let status = command("directories")
+        .image(image, 24)
+        .grant_dir("src", "/work/tree", DirAccess::Read)
+        .grant_dir("out", "/work/out", DirAccess::ReadWrite)
+        .current_dir("/work/tree/deep")
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
+    assert_eq!(names("/work/tree"), ["deep", "probe", "top"]);
+    assert_eq!(fs::read("/work/tree/top").unwrap(), b"top");
+    assert_eq!(fs::read("/work/out/dir/made").unwrap(), b"made");
+
+    // Without a directory of its own a child is where its parent is, if it
+    // was given that, and among the names of its directories if not.
+    assert_eq!(std::env::current_dir().unwrap().to_str(), Some("/work"));
+    let place = |cmd: &mut Command| {
+        let output = cmd.output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(place(&mut command("where")), "/");
+    assert_eq!(place(command("where").grant_dir("t", "tree", DirAccess::Read)), "/");
+    assert_eq!(place(command("where").grant_dir("w", ".", DirAccess::Read)), "/w");
+    let nested = |cmd: &mut Command| {
+        let cmd = cmd.grant_dir("w", "/work", DirAccess::Read);
+        place(cmd.grant_dir("d", "/work/tree/deep", DirAccess::Read))
+    };
+    assert_eq!(nested(command("where").current_dir("tree")), "/w/tree");
+    assert_eq!(nested(command("where").current_dir("tree/deep")), "/d");
+
+    let from = |dir: &str| {
+        let mut cmd = command("ok");
+        kind(cmd.grant_dir("t", "/work/tree", DirAccess::Read).current_dir(dir).spawn())
+    };
+    assert_eq!(from("/work"), Some(ErrorKind::PermissionDenied));
+    assert_eq!(from("/work/out"), Some(ErrorKind::PermissionDenied));
+    assert_eq!(from("/"), Some(ErrorKind::PermissionDenied));
+    assert_eq!(from(""), Some(ErrorKind::NotFound));
+    assert_eq!(from("/work/tree/none"), Some(ErrorKind::NotFound));
+    assert_eq!(from("/work/tree/top"), Some(ErrorKind::NotADirectory));
+    let give = |name: &str, path: &str| {
+        kind(command("ok").grant_dir(name, path, DirAccess::ReadWrite).spawn())
+    };
+    assert_eq!(give("a", "/work/none"), Some(ErrorKind::NotFound));
+    assert_eq!(give("a", "/work/secret"), Some(ErrorKind::NotADirectory));
+    assert_eq!(give("a", "/"), Some(ErrorKind::PermissionDenied));
+    assert_eq!(give("a/b", "/work"), Some(ErrorKind::InvalidInput));
+
+    let many = |n: usize| {
+        let mut cmd = command("count");
+        for i in 0..n {
+            cmd.grant_dir(&format!("d{i}"), "/work/out", DirAccess::Read);
+        }
+        cmd.arg(n.to_string()).status()
+    };
+    assert!(many(32).unwrap().success());
+    assert_eq!(kind(many(33)), Some(ErrorKind::ArgumentListTooLong));
+}
+
 fn main() {
     if let Some(mode) = std::env::args().nth(1) {
         return match mode.as_str() {
@@ -135,6 +273,22 @@ fn main() {
                 }
             }
             "ok" => {}
+            "directories" => in_directories(),
+            "where" => print!("{}", std::env::current_dir().unwrap().display()),
+            "reads" => {
+                let path = std::env::args().nth(2).unwrap();
+                assert_eq!(std::fs::read(path).unwrap(), b"here");
+            }
+            "count" => {
+                let count: usize = std::env::args().nth(2).unwrap().parse().unwrap();
+                assert_eq!(names("/").len(), count);
+            }
+            "long" => {
+                let args: Vec<String> = std::env::args().skip(2).collect();
+                assert_eq!(args.len(), 1000);
+                assert!(args.iter().all(|a| a.len() == 1000 && a.bytes().all(|b| b == b'x')));
+                assert_eq!(std::env::var("LONG").unwrap().len(), 100_000);
+            }
             "corrupt" => corrupt_output(),
             "null" => {
                 let mut fd = PollFd {
@@ -160,14 +314,15 @@ fn main() {
         Command::new(PROGRAM).arg("ok").spawn().unwrap_err().kind(),
         ErrorKind::Unsupported
     );
-    let image: Arc<[u8]> = std::fs::read(PROGRAM).unwrap().into();
+    let program = std::fs::read(PROGRAM).unwrap();
+    let image = Image::new(&program).unwrap();
     // Keep a readable sentinel for the isolation test and ensure that
     // starting the captured image never reopens the replaced program.
     std::fs::write(PROGRAM, b"replacement").unwrap();
     assert_eq!(std::fs::read(PROGRAM).unwrap(), b"replacement");
     let command = || {
         let mut cmd = Command::new(PROGRAM);
-        cmd.image(image.clone(), 23);
+        cmd.image(&image, 23);
         cmd
     };
     let mut cmd = command();
@@ -188,7 +343,14 @@ fn main() {
         command().arg("a\0b").spawn().unwrap_err().kind(),
         ErrorKind::InvalidInput
     );
-    assert!(command().arg("x".repeat(5000)).spawn().is_err());
+    let mut long = command();
+    long.image(&image, 24).arg("long").args(vec!["x".repeat(1000); 1000]);
+    assert!(long.env("LONG", "y".repeat(100_000)).status().unwrap().success());
+    assert_eq!(
+        kind(command().arg("x".repeat(2 << 20)).spawn()),
+        Some(ErrorKind::ArgumentListTooLong)
+    );
+    directories(&image, &program);
     // A directory or file held by the caller cannot silently become a
     // child's authority. An ordinary path still cannot select a program.
     assert!(
@@ -205,8 +367,9 @@ fn main() {
     let first_free = next_fd();
     for _ in 0..8 {
         assert!(
-            Command::new("invalid")
-                .image(Arc::from(&b"invalid executable"[..]), 23)
+            Command::new("no-room")
+                .image(&image, 12)
+                .grant_dir("work", "/work", DirAccess::ReadWrite)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -325,15 +488,12 @@ fn main() {
         String::from_utf8_lossy(&empty.stderr)
     );
     assert!(Command::new("/ungranted/probe").spawn().is_err());
-    assert!(
-        Command::new("bad")
-            .image(Arc::from(&b"bad executable"[..]), 23)
-            .spawn()
-            .is_err()
-    );
+    for bad in [&b""[..], b"bad executable", &program[..100]] {
+        assert_eq!(Image::new(bad).unwrap_err().raw_os_error(), Some(110)); // Silica ENOEXEC
+    }
     assert!(
         Command::new("bad-budget")
-            .image(image.clone(), 0)
+            .image(&image, 0)
             .spawn()
             .is_err()
     );
