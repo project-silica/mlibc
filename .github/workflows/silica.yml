@@ -18,19 +18,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: project-silica/idl
-          ref: cf0eb07db34f495f898f335779b084be13564713
+          ref: 23e639dc00136cb050c24caea7d2e84292e06f22
           path: idl
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: project-silica/kernel
-          ref: f1426364fa5964df7186d1f9aef71d799dc4379c
+          ref: 54ab104034625b250574c3ee0782524e633ff57e
           path: kernel
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: project-silica/system
-          ref: e7d3b947959932b6e86543d451c94f087783502a
+          ref: 0eccdc71c68744c27c13f8635fca0f6a0bb8cba0
           path: system
           persist-credentials: false
       - name: Test sysroot builder, directory selection and command records
