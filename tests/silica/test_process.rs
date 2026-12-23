@@ -238,6 +238,10 @@ fn runs_by_name() {
     let mut cmd = Command::new("own");
     cmd.image(&own, 23).arg("started").grant_dir("x", "/out", DirAccess::Read).grant_all_dirs();
     assert!(cmd.status().unwrap().success());
+    // And lend all it has to a program that is to change none of it.
+    let mut cmd = Command::new("own");
+    let reads = cmd.image(&own, 23).arg("only reads").grant_all_dirs_to_read().status().unwrap();
+    assert!(reads.success(), "{reads}");
     fs::write("/out/own", b"text").unwrap();
     assert_eq!(Image::open("/out/own").unwrap_err().raw_os_error(), Some(110));
     assert_eq!(kind(Image::open("/out/none")), Some(ErrorKind::NotFound));
@@ -248,6 +252,18 @@ fn runs_by_name() {
         .grant_dir("tree", "/tree", DirAccess::Read)
         .status();
     assert!(reader.unwrap().success());
+}
+
+/// A child with the directories of [`runs_by_name`], all of them to read.
+fn only_reads() {
+    use std::fs;
+    assert_eq!(fs::read("/tree/top").unwrap(), b"top");
+    assert!(fs::exists("/tree/deep/own").unwrap() && fs::exists("/out/own").unwrap());
+    for path in ["/tree/new", "/tree/deep/new", "/tree/deep/own", "/out/new", "/out/own"] {
+        assert_eq!(kind(fs::write(path, b"changed")), Some(ErrorKind::PermissionDenied), "{path}");
+    }
+    assert!(fs::remove_file("/out/own").is_err());
+    assert!(Command::new("/tree/probe").arg("ok").spawn().is_err());
 }
 
 /// Its input, output and errors are pipes of its parent's, and those of the
@@ -742,6 +758,7 @@ fn main() {
             "paths" => at_their_paths(),
             "runs" => runs_by_name(),
             "started" => started(),
+            "only reads" => only_reads(),
             "passes on" => passes_on(),
             "starts as C" => starts_as_c(),
             "leave" => std::process::exit(std::env::args().nth(2).unwrap().parse().unwrap()),

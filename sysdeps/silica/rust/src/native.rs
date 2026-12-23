@@ -11,7 +11,7 @@
 use libc::*;
 use crate::sync::Lock;
 use crate::command::{Command, DirGrant, Given, Start};
-use crate::command_record::Access;
+use crate::command_record::{Access, outermost};
 use crate::process_pipe::{self, Session};
 pub use crate::process_pipe::Relays;
 use alloc::format;
@@ -1255,7 +1255,7 @@ pub unsafe extern "C" fn __silica_sys_native_proc_spawn_command(
     let given = match (command.all_dirs, command.dir_count) {
         (0, _) => Vec::new(),
         (1, 0) => all_dirs(),
-        (2, 0) => all_dirs().into_iter().map(|GivenDir(name, _)| GivenDir(name, Access::Read)).collect(),
+        (2, 0) => all_dirs_to_read(),
         _ => return EINVAL,
     };
     // SAFETY: every array and string in the record is the caller's, for the
@@ -1305,6 +1305,13 @@ impl GivenDir {
 
 fn all_dirs() -> Vec<GivenDir> {
     crate::fs::given_dirs().into_iter().map(|(name, access)| GivenDir(format!("/{name}"), access)).collect()
+}
+
+fn all_dirs_to_read() -> Vec<GivenDir> {
+    let dirs = all_dirs();
+    let names: Vec<_> = dirs.iter().map(|dir| dir.0.as_str()).collect();
+    let give = outermost(&names);
+    dirs.into_iter().zip(give).filter(|(_, give)| *give).map(|(dir, _)| GivenDir(dir.0, Access::Read)).collect()
 }
 
 /// A command that runs: its handle, and this program's ends of its pipes.

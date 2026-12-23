@@ -189,6 +189,12 @@ pub fn nested(dirs: &[Granted]) -> bool {
     })
 }
 
+/// Of directories by their names, all to be given to read, those to give: one
+/// inside another of them is read through that one.
+pub fn outermost(names: &[&str]) -> alloc::vec::Vec<bool> {
+    names.iter().map(|name| around(name, names.iter().copied()).is_none()).collect()
+}
+
 /// Where `path`, a directory of the parent's, is in the child's tree: under
 /// the granted directory nearest above it. `None` if it is in none of them.
 pub fn translate(path: &str, dirs: &[Granted]) -> Option<alloc::string::String> {

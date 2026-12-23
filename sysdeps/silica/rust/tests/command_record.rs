@@ -1,7 +1,7 @@
 extern crate alloc;
 #[path = "../src/command_record.rs"]
 mod command_record;
-use command_record::{Access, Counts, Error, Granted, MAX_BITS, MAX_DIRS, Record, nested, translate};
+use command_record::{Access, Counts, Error, Granted, MAX_BITS, MAX_DIRS, Record, nested, outermost, translate};
 
 fn record<'a>(args: &[&'a [u8]], env: &[&'a [u8]], dirs: &[&'a str], cwd: &'a str) -> Record<'a> {
     Record { args: args.to_vec(), env: env.to_vec(), dirs: dirs.to_vec(), cwd }
@@ -159,4 +159,11 @@ fn a_directory_inside_another_is_the_one_there_with_more_rights() {
     // The nearest one around it is what counts.
     let out = granted("w/out", "/work/out", true);
     assert!(!ok(&[work, out, granted("w/out/x", "/work/out/x", true)]));
+}
+
+#[test]
+fn what_is_only_read_is_given_once() {
+    let names = ["/w", "/w/out", "/w/a/b", "/w/a/b/c", "/wa", "/x/y"];
+    assert_eq!(outermost(&names), [true, false, false, false, true, true]);
+    assert!(outermost(&[]).is_empty());
 }
