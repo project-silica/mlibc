@@ -95,7 +95,7 @@ int main() {
 	check("fork() refused with ENOSYS", fork() == -1 && errno == ENOSYS);
 	char *argv[] = { const_cast<char *>("x"), nullptr };
 	pid_t pid = 0;
-	check("posix_spawn() refused with ENOSYS", posix_spawn(&pid, "/x", nullptr, nullptr, argv, nullptr) == ENOSYS);
+	check("posix_spawn() refused with ENOTSUP", posix_spawn(&pid, "/x", nullptr, nullptr, argv, nullptr) == ENOTSUP);
 
 	std::cout << (g_failed == 0 ? "ZERO-CAP: PASS\n" : "ZERO-CAP: FAIL\n") << std::flush;
 	return g_failed;

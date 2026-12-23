@@ -179,7 +179,7 @@ pub fn start(command: Option<&crate::command::Started>) {
         let stdio = crate::process_pipe::startup(command.map_or(0, |c| c.modes)).unwrap_or_else(|_| silica_rt::exit(1));
         let mut fds = FDS.lock();
         for (fd, obj) in stdio.into_iter().enumerate() {
-            fds.set(fd, FdEntry { obj: Arc::new(Lock::new(obj)), cloexec: false });
+            fds.set(fd, FdEntry { obj, cloexec: false });
         }
     }
     let mut dirs = ROOTS.lock();
@@ -746,6 +746,16 @@ pub fn may_run(path: &[u8]) -> Result<(), i32> {
     let Resolved::Path { grant, .. } = resolve_at(AT_FDCWD, path)? else { return Err(EACCES) };
     let found = ROOTS.lock().iter().any(|(name, root)| *name == grant && runs(root));
     if found { Ok(()) } else { Err(EACCES) }
+}
+
+/// `path` from the root of this program's tree.
+pub fn absolute(path: &[u8]) -> Result<String, i32> {
+    match resolve_at(AT_FDCWD, path)? {
+        Resolved::Path { grant, parts, .. } => Ok(format_path(&grant, &parts)),
+        Resolved::Names { path } | Resolved::Holder { path, .. } => Ok(path),
+        // By a name of its own at the root, which is all it has.
+        Resolved::File { .. } | Resolved::DirCap { .. } => Ok(String::from_utf8_lossy(path).into_owned()),
+    }
 }
 
 /// The path of the directory at `path`, which there is.

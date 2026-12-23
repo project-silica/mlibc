@@ -13,7 +13,7 @@
 //! bytes ([`Relay`]). It takes input only when the child waits for some, so
 //! what the child leaves is still the parent's to read.
 
-use crate::fs::{self, Obj};
+use crate::fs::{self, Fd, Obj};
 use crate::net;
 use crate::sync::Lock;
 use alloc::boxed::Box;
@@ -35,6 +35,9 @@ const PIPE_MASK: u64 = 0b111;
 const NULL_SHIFT: usize = 3;
 /// In the modes a child is given: it signals before it waits for input.
 const ASKS: u64 = 1 << 6;
+/// In the modes a child is given: its errors go where its output goes, through
+/// the one frame, so they keep their order.
+const JOINED: u64 = 1 << 7;
 const BITS: u8 = 14;
 const SIZE: usize = 1 << BITS;
 const READER_CLOSED: usize = STREAM_HEADER;
@@ -72,6 +75,16 @@ unsafe extern "C" {
         argument: *mut c_void,
     ) -> i32;
     fn __silica_helper_join(thread: usize);
+}
+
+/// Start a thread of the library's own, which gets `argument`.
+pub fn helper(run: unsafe extern "C" fn(*mut c_void) -> *mut c_void, argument: *mut c_void) -> Result<usize, i32> {
+    let mut thread = 0;
+    // SAFETY: the place for the thread is this call's.
+    match unsafe { __silica_helper_start(&mut thread, run, argument) } {
+        0 => Ok(thread),
+        error => Err(error),
+    }
 }
 
 /// Moves the bytes of one stream between a child's frame and a descriptor of
@@ -148,16 +161,10 @@ impl Relay {
             core::ptr::null_mut()
         }
         let argument = Box::into_raw(Box::new(self));
-        let mut thread = 0;
-        // SAFETY: `relay` takes over the box, if there is a thread.
-        match unsafe { __silica_helper_start(&mut thread, relay, argument.cast()) } {
-            0 => Ok(thread),
-            error => {
-                // SAFETY: nobody took it.
-                drop(unsafe { Box::from_raw(argument) });
-                Err(error)
-            }
-        }
+        helper(relay, argument.cast()).inspect_err(|_| {
+            // SAFETY: nobody took it.
+            drop(unsafe { Box::from_raw(argument) });
+        })
     }
 }
 
@@ -226,7 +233,9 @@ impl Launch {
     pub fn new(mut modes: u64, event: Cap, fds: [i32; 3]) -> Result<Self, i32> {
         check_modes(modes)?;
         let (relayed, null) = inherited(modes, fds)?;
-        modes |= relayed | null | if relayed & 1 != 0 { ASKS } else { 0 };
+        let joined = relayed & 0b110 == 0b110 && Arc::ptr_eq(&fs::get(fds[1])?, &fs::get(fds[2])?);
+        let relayed = if joined { relayed & !0b100 } else { relayed };
+        modes |= relayed | null | if relayed & 1 != 0 { ASKS } else { 0 } | if joined { JOINED } else { 0 };
         let mut frames = [None, None, None];
         for (i, frame) in frames.iter_mut().enumerate() {
             if modes & (1 << i) != 0 {
@@ -308,12 +317,13 @@ pub fn granted(index: u64, kind: ObjectType, rights: Rights, badge: u64) -> Resu
 
 /// The standard descriptors of a program started with `modes`: 0 for one that
 /// was not started as a command, which reads nothing and writes to the log.
-pub fn startup(modes: u64) -> Result<[Obj; 3], i32> {
+pub fn startup(modes: u64) -> Result<[Fd; 3], i32> {
     let mut stdio = [Obj::Empty, Obj::Log, Obj::Log];
     let asks = modes & ASKS != 0;
-    let modes = modes & !ASKS;
+    let joined = modes & JOINED != 0;
+    let modes = modes & !(ASKS | JOINED);
     check_modes(modes)?;
-    if asks && modes & 1 == 0 {
+    if asks && modes & 1 == 0 || joined && modes & 0b100_110 != 0b10 {
         return Err(EINVAL);
     }
     if modes & PIPE_MASK != 0 {
@@ -340,6 +350,10 @@ pub fn startup(modes: u64) -> Result<[Obj; 3], i32> {
         if modes & (1 << (i + NULL_SHIFT)) != 0 {
             *slot = Obj::Sink;
         }
+    }
+    let mut stdio = stdio.map(|obj| Arc::new(Lock::new(obj)));
+    if joined {
+        stdio[2] = stdio[1].clone();
     }
     Ok(stdio)
 }

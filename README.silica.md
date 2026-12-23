@@ -62,7 +62,8 @@ A descriptor given that way may be the log, a pipe, a file or another child's
 pipe. No capability of the starter's is passed on for it: the child has a
 frame as for a pipe, and a thread of the starter's moves the bytes. It takes
 input only once the child waits for some, up to 4 KiB at a time, so a child
-that reads nothing takes nothing. All a child wrote has been passed on when
+that reads nothing takes nothing. Output and errors that go to one descriptor
+are one stream and keep their order (bit 7 of the child's modes). All a child wrote has been passed on when
 its end is reported.
 
 The startup page carries `command2` in the first argument word, then the

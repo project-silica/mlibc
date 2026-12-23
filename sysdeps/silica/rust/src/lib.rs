@@ -14,6 +14,7 @@
 
 extern crate alloc;
 
+mod children;
 mod command;
 mod command_record;
 mod dir_grants;

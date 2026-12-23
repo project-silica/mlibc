@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <mlibc/all-sysdeps.hpp>
+#include <mlibc/spawn-types.hpp>
 #include <mlibc/tcb.hpp>
 #include <poll.h>
 #include <pthread.h>
@@ -17,6 +18,7 @@
 #include <silica/sysdeps_abi.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
 #include <sys/resource.h>
@@ -367,6 +369,13 @@ int Sysdeps<Faccessat>::operator()(int dirfd, const char *pathname, int mode, in
 		return err;
 	if ((mode & W_OK) && s.readonly)
 		return EACCES;
+	/* A program to be run is where its parent said this one finds some. */
+	if ((mode & X_OK) && S_ISREG(s.kind)) {
+		if (dirfd != AT_FDCWD && pathname[0] != '/')
+			return ENOTSUP;
+		if (__silica_sys_native_may_run(reinterpret_cast<const uint8_t *>(pathname), strlen(pathname)))
+			return EACCES;
+	}
 	return 0;
 }
 
@@ -738,6 +747,53 @@ int Sysdeps<GetRlimit>::operator()(int resource, struct rlimit *limit) {
 		return EINVAL;
 	}
 }
+
+#ifndef MLIBC_BUILDING_RTLD
+int Sysdeps<PosixSpawn>::operator()(
+    pid_t *child, const char *path, bool search, const posix_spawn_file_actions_t *actions,
+    const posix_spawnattr_t *attributes, char *const argv[], char *const envp[]
+) {
+	/* A program starts with no signal caught or blocked. It can be asked for
+	 * no more than that, and there is nothing here to put it into: no
+	 * session, no group, no priority and no other user. */
+	if (attributes) {
+		auto attr = __mlibc_spawnattr::from(attributes);
+		if (attr->__flags & ~(POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
+			return ENOTSUP;
+		sigset_t none{};
+		if ((attr->__flags & POSIX_SPAWN_SETSIGMASK) && memcmp(&attr->__mask, &none, sizeof none))
+			return ENOTSUP;
+	}
+	frg::vector<silica_spawn_action, MemoryAllocator> list{getAllocator()};
+	if (actions) {
+		for (auto &op : __mlibc_spawn_file_actions::from(actions)->ops) {
+			/* The path of an open directory is not known. */
+			if (op.cmd == FDOP_FCHDIR)
+				return ENOTSUP;
+			list.push_back({op.cmd, op.fd, op.srcfd, op.oflag, op.path.data()});
+		}
+	}
+	const char *where = nullptr;
+	if (search) {
+		where = getenv("PATH");
+		if (!where)
+			where = "";
+	}
+	return __silica_sys_spawn(path, where, argv, envp, list.data(), list.size(), child);
+}
+
+int Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusage *ru, pid_t *ret_pid) {
+	int32_t how = 0;
+	if (int err = __silica_sys_waitpid(pid, flags, &how, ret_pid); err)
+		return err;
+	if (status)
+		*status = how;
+	/* Fields nothing is kept for are 0. */
+	if (ru)
+		memset(ru, 0, sizeof(*ru));
+	return 0;
+}
+#endif
 
 } // namespace mlibc
 

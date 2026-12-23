@@ -17,6 +17,9 @@
 #include <bits/ssize_t.h>
 #include <concepts>
 #include <mlibc-config.h>
+#if __MLIBC_POSIX_OPTION
+#include <spawn.h>
+#endif
 #include <mlibc/fsfd_target.hpp>
 #include <stddef.h>
 #include <stdint.h>
@@ -95,6 +98,8 @@ SYSDEP_FUNC(VmReadahead, void *pointer, size_t size);
 #endif /* MLIBC_BUILDING_RTLD */
 
 #if __MLIBC_POSIX_OPTION
+SYSDEP_FUNC(PosixSpawn, pid_t *child, const char *path, bool search, const posix_spawn_file_actions_t *actions,
+	const posix_spawnattr_t *attributes, char *const argv[], char *const envp[]);
 #include <abi-bits/sched_param.h>
 
 SYSDEP_FUNC(Readv, int fd, const struct iovec *iovs, int iovc, ssize_t *bytes_read);

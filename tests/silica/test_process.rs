@@ -301,6 +301,196 @@ fn passes_on() {
 
 const BYTES: usize = 100_000;
 
+/// What C has to start programs with, and to wait for them.
+mod c {
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::io;
+
+    /// `posix_spawn_file_actions_t` and `posix_spawnattr_t`.
+    #[repr(C)]
+    pub struct Opaque(*mut c_void);
+
+    unsafe extern "C" {
+        static environ: *const *const c_char;
+        fn posix_spawn(
+            pid: *mut c_int,
+            path: *const c_char,
+            actions: *const Opaque,
+            attributes: *const Opaque,
+            args: *const *const c_char,
+            env: *const *const c_char,
+        ) -> c_int;
+        fn posix_spawnp(
+            pid: *mut c_int,
+            path: *const c_char,
+            actions: *const Opaque,
+            attributes: *const Opaque,
+            args: *const *const c_char,
+            env: *const *const c_char,
+        ) -> c_int;
+        fn posix_spawn_file_actions_init(actions: *mut Opaque) -> c_int;
+        fn posix_spawn_file_actions_destroy(actions: *mut Opaque) -> c_int;
+        fn posix_spawn_file_actions_addclose(actions: *mut Opaque, fd: c_int) -> c_int;
+        fn posix_spawn_file_actions_adddup2(actions: *mut Opaque, from: c_int, fd: c_int) -> c_int;
+        fn posix_spawn_file_actions_addchdir(actions: *mut Opaque, path: *const c_char) -> c_int;
+        fn posix_spawn_file_actions_addopen(
+            actions: *mut Opaque,
+            fd: c_int,
+            path: *const c_char,
+            flags: c_int,
+            mode: u32,
+        ) -> c_int;
+        fn posix_spawnattr_init(attributes: *mut Opaque) -> c_int;
+        fn posix_spawnattr_setflags(attributes: *mut Opaque, flags: i16) -> c_int;
+        fn posix_spawnattr_destroy(attributes: *mut Opaque) -> c_int;
+        fn waitpid(pid: c_int, status: *mut c_int, flags: c_int) -> c_int;
+        fn access(path: *const c_char, mode: c_int) -> c_int;
+    }
+
+    pub const READ: c_int = 1;
+    pub const SEGV: c_int = 5;
+    pub const NOHANG: c_int = 1;
+    const RUN: c_int = 4;
+
+    pub enum Action {
+        Close(c_int),
+        Dup(c_int, c_int),
+        Open(c_int, &'static CStr, c_int),
+        Go(&'static CStr),
+    }
+
+    fn result(error: c_int) -> io::Result<()> {
+        if error == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(error)) }
+    }
+
+    /// Start `args[0]`, through `PATH` if it is a name alone.
+    pub fn start(args: &[&str], actions: &[Action], flags: i16) -> io::Result<c_int> {
+        let strings: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap()).collect();
+        let mut list: Vec<_> = strings.iter().map(|a| a.as_ptr()).collect();
+        list.push(std::ptr::null());
+        let (mut made, mut attributes) = (Opaque(std::ptr::null_mut()), Opaque(std::ptr::null_mut()));
+        let mut pid = -1;
+        let run = if args[0].contains('/') { posix_spawn } else { posix_spawnp };
+        // SAFETY: every string and record is there until the program runs.
+        unsafe {
+            result(posix_spawn_file_actions_init(&mut made))?;
+            result(posix_spawnattr_init(&mut attributes))?;
+            result(posix_spawnattr_setflags(&mut attributes, flags))?;
+            for action in actions {
+                result(match action {
+                    Action::Close(fd) => posix_spawn_file_actions_addclose(&mut made, *fd),
+                    Action::Dup(from, fd) => posix_spawn_file_actions_adddup2(&mut made, *from, *fd),
+                    Action::Go(path) => posix_spawn_file_actions_addchdir(&mut made, path.as_ptr()),
+                    Action::Open(fd, path, flags) => {
+                        posix_spawn_file_actions_addopen(&mut made, *fd, path.as_ptr(), *flags, 0o666)
+                    }
+                })?;
+            }
+            let started = result(run(&mut pid, list[0], &made, &attributes, list.as_ptr(), environ));
+            result(posix_spawn_file_actions_destroy(&mut made))?;
+            result(posix_spawnattr_destroy(&mut attributes))?;
+            started.map(|()| pid)
+        }
+    }
+
+    /// Whose end this is, what it left with and the signal it ended by.
+    pub fn wait(pid: c_int, flags: c_int) -> io::Result<(c_int, c_int, c_int)> {
+        let mut status = -1;
+        // SAFETY: a place for the status.
+        match unsafe { waitpid(pid, &mut status, flags) } {
+            -1 => Err(io::Error::last_os_error()),
+            pid => Ok((pid, status & 0xff, status >> 8)),
+        }
+    }
+
+    pub fn can_run(path: &CStr) -> bool {
+        // SAFETY: a string.
+        unsafe { access(path.as_ptr(), RUN) == 0 }
+    }
+}
+
+/// As a program in C does it, with the grants of `runs_by_name`.
+fn starts_as_c() {
+    use c::Action::{Close, Dup, Go, Open};
+    use std::fs::{self, File};
+    use std::os::fd::IntoRawFd;
+    let ran = |args: &[&str], actions: &[c::Action]| {
+        let pid = c::start(args, actions, 0).unwrap();
+        let (ended, code, signal) = c::wait(pid, 0).unwrap();
+        assert_eq!(ended, pid);
+        (code, signal)
+    };
+    assert_eq!(ran(&["probe", "ok"], &[]), (0, 0));
+    assert_eq!(ran(&["/tree/probe", "leave", "7"], &[]), (7, 0));
+    assert_eq!(ran(&["probe", "reads nothing"], &[]), (0, c::SEGV));
+
+    // Its output and its errors to one pipe, from where it is told to be.
+    let said = |args: &[&str], more: &[c::Action]| {
+        let (mut from, to) = io::pipe().unwrap();
+        let (own, to) = (from.as_raw_fd(), to.into_raw_fd());
+        let mut actions = vec![Dup(to, 1), Dup(1, 2), Close(own), Close(to)];
+        actions.extend(more.iter().map(|a| if let Go(path) = a { Go(path) } else { unreachable!() }));
+        let pid = c::start(args, &actions, 0).unwrap();
+        // SAFETY: the end this program keeps no longer.
+        drop(unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(to) });
+        let mut text = String::new();
+        from.read_to_string(&mut text).unwrap();
+        assert_eq!(c::wait(pid, 0).unwrap(), (pid, 0, 0));
+        text
+    };
+    assert_eq!(said(&["probe", "says"], &[]), "said\nsaid too\n");
+    // In the order they were written, from a child of its child's as well.
+    assert_eq!(said(&["probe", "has said"], &[]), "said\nsaid too\n");
+    assert_eq!(said(&["probe", "where"], &[Go(c"/tree"), Go(c"deep")]), "/tree/deep");
+    assert_eq!(said(&["deep/../probe", "where"], &[Go(c"/tree")]), "/tree");
+
+    // From a file through two of them into another, more than all the pipes
+    // hold, and neither waited for until both have run.
+    let data = pattern();
+    fs::write("/out/data", &data).unwrap();
+    let (from, to) = io::pipe().unwrap();
+    let create = File::options().write(true).create(true).open("/out/copy").unwrap();
+    let echo = &["probe", "echo"];
+    let first = c::start(echo, &[Open(0, c"/out/data", c::READ), Dup(to.as_raw_fd(), 1)], 0).unwrap();
+    drop(to);
+    let second = c::start(echo, &[Dup(from.as_raw_fd(), 0), Dup(create.as_raw_fd(), 1)], 0).unwrap();
+    drop(from);
+    let mut ended = [c::wait(-1, 0).unwrap(), c::wait(-1, 0).unwrap()];
+    ended.sort();
+    assert_eq!(ended, [(first, 0, 0), (second, 0, 0)]);
+    assert!(fs::read("/out/copy").unwrap() == data);
+
+    assert!(c::wait(-1, c::NOHANG).is_err() && c::wait(first, 0).is_err());
+
+    // What it may not run, and what no child can be given.
+    let refused = |args: &[&str], actions: &[c::Action]| kind(c::start(args, actions, 0));
+    assert_eq!(refused(&["none"], &[]), Some(ErrorKind::NotFound));
+    assert_eq!(refused(&["/tree/none"], &[]), Some(ErrorKind::NotFound));
+    assert_eq!(refused(&["/tree/deep"], &[]), Some(ErrorKind::PermissionDenied));
+    fs::copy("/tree/probe", "/out/own").unwrap();
+    assert_eq!(refused(&["/out/own"], &[]), Some(ErrorKind::PermissionDenied));
+    assert!(c::can_run(c"/tree/probe") && c::can_run(c"/out") && !c::can_run(c"/out/own"));
+    let at = create.as_raw_fd();
+    for actions in [vec![Close(0)], vec![Dup(at, 7)], vec![Open(9, c"/out/data", c::READ)]] {
+        assert_eq!(refused(&["probe", "ok"], &actions), Some(ErrorKind::Unsupported));
+    }
+    assert_eq!(ran(&["probe", "ok"], &[Dup(at, 7), Close(7)]), (0, 0));
+    assert!(refused(&["probe", "ok"], &[Dup(99, 1)]).is_some());
+    let created = refused(&["probe", "ok"], &[Open(0, c"/out/none", c::READ)]);
+    assert_eq!(created, Some(ErrorKind::NotFound));
+    const NEW_GROUP: i16 = 2;
+    assert_eq!(kind(c::start(&["probe", "ok"], &[], NEW_GROUP)), Some(ErrorKind::Unsupported));
+    for file in ["/out/data", "/out/copy", "/out/own"] {
+        fs::remove_file(file).unwrap();
+    }
+
+    // One that goes on until this program ends, and others beside it.
+    c::start(&["probe", "park"], &[], 0).unwrap();
+    assert_eq!(c::wait(-1, c::NOHANG).unwrap().0, 0);
+    assert_eq!(ran(&["probe", "leave", "7"], &[]), (7, 0));
+    assert_eq!(c::wait(-1, c::NOHANG).unwrap().0, 0);
+}
+
 fn pattern() -> Vec<u8> {
     (0..BYTES as u32).map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8).collect()
 }
@@ -418,6 +608,16 @@ fn directories(image: &Image, program: &[u8]) {
         .unwrap();
     assert!(status.success(), "{status}");
     assert_eq!(fs::read("/work/tree/probe").unwrap(), program);
+
+    let status = command("starts as C")
+        .image(image, 25)
+        .env("PATH", "/out:/tree")
+        .grant_dir("tree", "/work/tree", DirAccess::Run)
+        .grant_dir("tree/deep", "/work/tree/deep", DirAccess::ReadWrite)
+        .grant_dir("out", "/work/out", DirAccess::ReadWrite)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
 
     let mut child = command("passes on")
         .image(image, 25)
@@ -543,14 +743,20 @@ fn main() {
             "runs" => runs_by_name(),
             "started" => started(),
             "passes on" => passes_on(),
+            "starts as C" => starts_as_c(),
+            "leave" => std::process::exit(std::env::args().nth(2).unwrap().parse().unwrap()),
+            // SAFETY: none, which is the point.
+            "reads nothing" => drop(unsafe { std::hint::black_box(8 as *const u8).read_volatile() }),
             "says" => {
                 println!("said");
                 eprintln!("said too");
             }
+            "has said" => assert!(Command::new("probe").arg("says").status().unwrap().success()),
             "runs nothing" => {
                 for program in ["probe", "/tree/probe"] {
                     let child = Command::new(program).spawn();
                     assert_eq!(kind(child), Some(ErrorKind::Unsupported));
+                    assert_eq!(kind(c::start(&[program], &[], 0)), Some(ErrorKind::Unsupported));
                 }
             }
             "where" => print!("{}", std::env::current_dir().unwrap().display()),

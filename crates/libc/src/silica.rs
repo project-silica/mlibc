@@ -294,6 +294,10 @@ pub const SIGBUS: c_int = 7;
 pub const SIGKILL: c_int = 10;
 pub const SIGPIPE: c_int = 16;
 
+pub const WNOHANG: c_int = 1;
+pub const WUNTRACED: c_int = 2;
+pub const WCONTINUED: c_int = 8;
+
 s! {
     pub struct timespec {
         pub tv_sec: time_t,
