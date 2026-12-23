@@ -1193,8 +1193,8 @@ pub struct NativeCommand {
     pub cwd: NativeBytes,
     pub modes: u64,
     pub event: u64,
-    /// Not 0: every directory of the caller's, by the names it has them by
-    /// and with the same rights. `dirs` is empty then.
+    /// Not 0: every directory of the caller's, by the names it has them by.
+    /// 1: with the same rights. 2: to read only. `dirs` is empty then.
     pub all_dirs: u64,
     /// The caller's descriptor for each stream that `modes` names no pipe
     /// and no null device for: its own is `{0, 1, 2}`. The last is 0.
@@ -1252,10 +1252,12 @@ pub unsafe extern "C" fn __silica_sys_native_proc_spawn_command(
     if spec.grant_count != 0 || !spec.args_ptr.is_null() || spec.opts_len != 0 {
         return EINVAL;
     }
-    if command.all_dirs != 0 && command.dir_count != 0 {
-        return EINVAL;
-    }
-    let given = if command.all_dirs != 0 { all_dirs() } else { Vec::new() };
+    let given = match (command.all_dirs, command.dir_count) {
+        (0, _) => Vec::new(),
+        (1, 0) => all_dirs(),
+        (2, 0) => all_dirs().into_iter().map(|GivenDir(name, _)| GivenDir(name, Access::Read)).collect(),
+        _ => return EINVAL,
+    };
     // SAFETY: every array and string in the record is the caller's, for the
     // length it says, for this call.
     let read = || unsafe {
