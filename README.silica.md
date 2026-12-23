@@ -52,10 +52,18 @@ to be found there. A command given no such directory starts nothing by name.
 
 A command's standard streams are chosen by one mode word. Bits 0–2 request
 pipes for input, output and error respectively. Bits 3–5 select empty input or
-discarded output. An unset pair selects the runtime default. Conflicting and
-reserved bits are rejected. The call returns the child and three local
+discarded output. An unset pair gives the child the descriptor of its starter
+named in `fds`, normally the same one. Conflicting and reserved bits are
+rejected. The call returns the child and three local
 descriptors, with -1 for each unrequested pipe, and transfers ownership only
 on success.
+
+A descriptor given that way may be the log, a pipe, a file or another child's
+pipe. No capability of the starter's is passed on for it: the child has a
+frame as for a pipe, and a thread of the starter's moves the bytes. It takes
+input only once the child waits for some, up to 4 KiB at a time, so a child
+that reads nothing takes nothing. All a child wrote has been passed on when
+its end is reported.
 
 The startup page carries `command2` in the first argument word, then the
 modes, the length of the record, how many arguments, environment entries and
@@ -64,7 +72,8 @@ piped child receives a write-only data-ready notification
 with badge 2 in slot 0, a local wake notification in slot 1 and one 16 KiB
 frame for each requested descriptor in slots 2 through 4. Slots are relative
 to the first grant. Only the parent can signal cancellation. A single
-receiver waits for stream notifications and the child's exit or fault.
+receiver waits for stream notifications and the child's exit or fault. Bit 6
+of the modes has the child signal before it waits for input.
 Local descriptors keep buffered data alive after termination. The kernel
 reports termination independently of the contents of the shared frames.
 

@@ -282,6 +282,16 @@ pub fn dup(fd: i32, flags: i32, min_fd: i32) -> Result<i32, i32> {
     FDS.lock().alloc_from(min_idx, FdEntry { obj, cloexec })
 }
 
+/// A descriptor of its own for `fd`, which does not wait for a pipe even if
+/// `fd` does.
+pub fn dup_unblocking(fd: i32) -> Result<i32, i32> {
+    let copy = match &*get(fd)?.lock() {
+        Obj::ProcessPipe { end, .. } => Obj::ProcessPipe { end: end.clone(), nonblocking: true },
+        _ => return dup(fd, O_CLOEXEC, 0),
+    };
+    add(copy, true)
+}
+
 pub fn dup2(fd: i32, flags: i32, newfd: i32) -> Result<(), i32> {
     let idx = usize::try_from(newfd).map_err(|_| EBADF)?;
     if idx >= OPEN_MAX as usize {

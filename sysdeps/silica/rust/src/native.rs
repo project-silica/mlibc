@@ -12,7 +12,7 @@ use libc::*;
 use crate::sync::Lock;
 use crate::command::{Command, DirGrant, Given, Start};
 use crate::command_record::Access;
-use crate::process_pipe::{self, Session};
+use crate::process_pipe::{self, Relays, Session};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -109,6 +109,8 @@ static LENTS: Lock<Slab<Lent>> = Lock::new(Slab::new());
 struct ChildEntry {
     child: Child,
     streams: Option<Arc<Session>>,
+    /// Ends before the child's end is told, so its output is all there by then.
+    relays: Option<Relays>,
     given: Option<Given>,
 }
 static CHILDREN: Lock<Slab<ChildEntry>> = Lock::new(Slab::new());
@@ -996,7 +998,7 @@ pub unsafe extern "C" fn __silica_sys_native_proc_spawn_ex(spec_ptr: *const Nati
     // SAFETY: the caller's record, borrowed for this call.
     match unsafe { spawn(&*spec_ptr, None) } {
         Ok(child) => {
-            let entry = ChildEntry { child, streams: None, given: None };
+            let entry = ChildEntry { child, streams: None, relays: None, given: None };
             // SAFETY: the caller's place for the handle, checked above.
             unsafe { child_out.write(CHILDREN.lock().insert(entry)) };
             0
@@ -1060,6 +1062,24 @@ pub struct NativeCommand {
     /// Not 0: every directory of the caller's, by the names it has them by
     /// and with the same rights. `dirs` is empty then.
     pub all_dirs: u64,
+    /// The caller's descriptor for each stream that `modes` names no pipe
+    /// and no null device for: its own is `{0, 1, 2}`. The last is 0.
+    pub fds: [i32; 4],
+}
+
+/// Whether a command with these streams needs `NativeCommand::event`: 1, 0,
+/// or a negative error.
+///
+/// # Safety
+/// `fds` is three descriptors.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_proc_needs_event(modes: u64, fds: *const i32) -> i32 {
+    if fds.is_null() {
+        return -EINVAL;
+    }
+    // SAFETY: the caller's three.
+    let fds = unsafe { fds.cast::<[i32; 3]>().read() };
+    process_pipe::needs_event(modes, fds).map_or_else(|e| -e, i32::from)
 }
 
 /// # Safety
@@ -1094,6 +1114,7 @@ pub unsafe extern "C" fn __silica_sys_native_proc_spawn_command(
     }
     // SAFETY: the caller's records, borrowed for this call.
     let (spec, command) = unsafe { (&*spec_ptr, &*command) };
+    let [stdin, stdout, stderr, 0] = command.fds else { return EINVAL };
     if spec.grant_count != 0 || !spec.args_ptr.is_null() || spec.opts_len != 0 {
         return EINVAL;
     }
@@ -1127,7 +1148,7 @@ pub unsafe extern "C" fn __silica_sys_native_proc_spawn_command(
             cwd: command.cwd.get(),
         })
     };
-    let start = match read().and_then(|c| Start::new(&c, command.modes, Cap(command.event))) {
+    let start = match read().and_then(|c| Start::new(&c, command.modes, Cap(command.event), [stdin, stdout, stderr])) {
         Ok(start) => start,
         Err(e) => return e,
     };
@@ -1136,7 +1157,7 @@ pub unsafe extern "C" fn __silica_sys_native_proc_spawn_command(
         Ok(child) => child,
         Err(e) => return e,
     };
-    let entry = ChildEntry { child, streams: streams.session.clone(), given: Some(given) };
+    let entry = ChildEntry { child, streams: streams.session.clone(), relays: streams.relays.take(), given: Some(given) };
     // SAFETY: the caller's places for the handle and for three descriptors,
     // of which it takes over the nonnegative ones.
     unsafe {
@@ -1244,9 +1265,10 @@ unsafe fn spawn(spec: &NativeSpawnEx, command: Option<(&[Grant], [u64; 8])>) -> 
 #[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_native_proc_destroy(child_handle: u64) -> i32 {
     let removed = CHILDREN.lock().remove(child_handle);
-    let Some(ChildEntry { child, streams, given }) = removed else { return ENOENT };
+    let Some(ChildEntry { child, streams, relays, given }) = removed else { return ENOENT };
     let res = child.destroy();
     if let Some(session) = streams { session.finish(); }
+    drop(relays);
     drop(given);
     let _ = silica_rt::mem::trim();
     if res.is_ok() { 0 } else { EIO }

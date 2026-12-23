@@ -250,6 +250,61 @@ fn runs_by_name() {
     assert!(reader.unwrap().success());
 }
 
+/// Its input, output and errors are pipes of its parent's, and those of the
+/// programs it starts are its own.
+fn passes_on() {
+    use std::fs::{self, File};
+    let probe = |mode: &str| {
+        let mut cmd = Command::new("probe");
+        cmd.arg(mode);
+        cmd
+    };
+    // One that takes no input leaves it all, however long it runs.
+    assert!(probe("ok").status().unwrap().success());
+    assert!(probe("says").status().unwrap().success());
+    // Unbuffered: what this takes is all it takes.
+    let mut input = File::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
+    let mut first = [0; 6];
+    input.read_exact(&mut first).unwrap();
+    assert_eq!(&first, b"first\n");
+    // The rest goes through it and comes out before it is said to have ended.
+    let mut left = vec![0; BYTES / 2];
+    input.read_exact(&mut left).unwrap();
+    io::stdout().write_all(&left).unwrap();
+    io::stdout().flush().unwrap();
+    assert!(probe("echo").status().unwrap().success());
+    println!("end");
+
+    // Files, and one command's output as the input of another.
+    let data = pattern();
+    fs::write("/out/data", &data).unwrap();
+    let mut from = probe("echo");
+    from.stdin(File::open("/out/data").unwrap()).stdout(Stdio::piped());
+    let mut from = from.spawn().unwrap();
+    let mut to = probe("echo");
+    to.stdin(from.stdout.take().unwrap()).stdout(File::create("/out/copy").unwrap());
+    assert!(to.status().unwrap().success());
+    assert!(from.wait().unwrap().success());
+    assert!(fs::read("/out/copy").unwrap() == data);
+    // Errors where the output goes.
+    let mut says = probe("says");
+    says.stdout(Stdio::null()).stderr(io::stdout());
+    assert!(says.status().unwrap().success());
+    // It gets no end of the parent's: this one is closed to it.
+    let closed = File::open("/out/data").unwrap();
+    let broken = probe("broken").stdout(closed).status().unwrap();
+    assert!(broken.success(), "{broken}");
+    for file in ["/out/data", "/out/copy"] {
+        fs::remove_file(file).unwrap();
+    }
+}
+
+const BYTES: usize = 100_000;
+
+fn pattern() -> Vec<u8> {
+    (0..BYTES as u32).map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8).collect()
+}
+
 /// Started by name by [`runs_by_name`], with all it has.
 fn started() {
     use std::fs;
@@ -364,6 +419,29 @@ fn directories(image: &Image, program: &[u8]) {
     assert!(status.success(), "{status}");
     assert_eq!(fs::read("/work/tree/probe").unwrap(), program);
 
+    let mut child = command("passes on")
+        .image(image, 25)
+        .env("PATH", "/tree")
+        .grant_dir("tree", "/work/tree", DirAccess::Run)
+        .grant_dir("out", "/work/out", DirAccess::ReadWrite)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || {
+        stdin.write_all(b"first\n").unwrap();
+        stdin.write_all(&pattern()).unwrap();
+    });
+    let output = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}: {errors}", output.status);
+    let expected = [b"said\n", &pattern()[..], b"end\nsaid too\n"].concat();
+    assert!(output.stdout == expected, "{} bytes, not {}", output.stdout.len(), expected.len());
+    assert_eq!(errors, "said too\n");
+
     let many = |n: usize| {
         let mut cmd = command("count");
         for i in 0..n {
@@ -464,6 +542,11 @@ fn main() {
             "paths" => at_their_paths(),
             "runs" => runs_by_name(),
             "started" => started(),
+            "passes on" => passes_on(),
+            "says" => {
+                println!("said");
+                eprintln!("said too");
+            }
             "runs nothing" => {
                 for program in ["probe", "/tree/probe"] {
                     let child = Command::new(program).spawn();
@@ -548,15 +631,11 @@ fn main() {
     );
     directories(&image, &program);
     copies();
-    // A directory or file held by the caller cannot silently become a
-    // child's authority. An ordinary path still cannot select a program.
-    assert!(
-        command()
-            .arg("ok")
-            .stdin(std::fs::File::open(PROGRAM).unwrap())
-            .spawn()
-            .is_err()
-    );
+    // A file of the caller's as a stream is bytes to the child, and not the
+    // file. An ordinary path still cannot select a program.
+    let from = std::fs::File::open(PROGRAM).unwrap();
+    let output = command().arg("echo").stdin(from).output().unwrap();
+    assert!(output.status.success() && output.stdout == b"replacement");
     assert!(Command::new(PROGRAM).arg("ok").output().is_err());
     // The failure occurs after all three descriptors have been allocated.
     // Observe slot reuse through the actual descriptor table on each path.

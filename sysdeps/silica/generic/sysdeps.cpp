@@ -11,6 +11,7 @@
 #include <mlibc/all-sysdeps.hpp>
 #include <mlibc/tcb.hpp>
 #include <poll.h>
+#include <pthread.h>
 #include <silica/flock.h>
 #include <silica/futex.h>
 #include <silica/sysdeps_abi.h>
@@ -739,6 +740,35 @@ int Sysdeps<GetRlimit>::operator()(int resource, struct rlimit *limit) {
 }
 
 } // namespace mlibc
+
+/* Threads of the C library's own, which move bytes and need little stack.
+ * The loader is before all threads and starts none. */
+extern "C" int __silica_helper_start(uintptr_t *thread, void *(*run)(void *), void *argument) {
+#ifdef MLIBC_BUILDING_RTLD
+	(void)thread;
+	(void)run;
+	(void)argument;
+	return ENOSYS;
+#else
+	pthread_attr_t attributes;
+	pthread_attr_init(&attributes);
+	pthread_attr_setstacksize(&attributes, 0x10000);
+	pthread_t made;
+	int error = pthread_create(&made, &attributes, run, argument);
+	pthread_attr_destroy(&attributes);
+	if (!error)
+		*thread = reinterpret_cast<uintptr_t>(made);
+	return error;
+#endif
+}
+
+extern "C" void __silica_helper_join(uintptr_t thread) {
+#ifdef MLIBC_BUILDING_RTLD
+	(void)thread;
+#else
+	pthread_join(reinterpret_cast<pthread_t>(thread), nullptr);
+#endif
+}
 
 #ifndef MLIBC_BUILDING_RTLD
 extern "C" ssize_t getrandom(void *buffer, size_t length, unsigned int flags) {

@@ -71,8 +71,8 @@ fn record_error(e: Error) -> i32 {
 }
 
 impl Start {
-    pub fn new(command: &Command<'_>, modes: u64, event: Cap) -> Result<Start, i32> {
-        let streams = Launch::new(modes, event)?;
+    pub fn new(command: &Command<'_>, modes: u64, event: Cap, fds: [i32; 3]) -> Result<Start, i32> {
+        let streams = Launch::new(modes, event, fds)?;
         let names = command
             .dirs
             .iter()

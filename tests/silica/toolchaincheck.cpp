@@ -95,6 +95,7 @@ struct NativeCommand {
 	uint64_t modes;
 	uint64_t event;
 	uint64_t all_dirs;
+	int32_t fds[4] = {0, 1, 2, 0};
 };
 
 using ServeCallback = size_t (*)(
