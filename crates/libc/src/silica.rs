@@ -199,6 +199,8 @@ pub const _SC_PAGESIZE: c_int = 30;
 pub const _SC_PAGE_SIZE: c_int = _SC_PAGESIZE;
 pub const _SC_NPROCESSORS_ONLN: c_int = 84;
 pub const _SC_NPROCESSORS_CONF: c_int = 83;
+pub const _SC_PHYS_PAGES: c_int = 85;
+pub const _SC_AVPHYS_PAGES: c_int = 86;
 
 pub const ENOSYS: c_int = 1;
 pub const EBADF: c_int = 2;

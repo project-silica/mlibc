@@ -14,7 +14,7 @@
 //! for the record and holds the directories until the child is destroyed,
 //! which takes the child's away.
 
-use crate::command_record::{Counts, Error, Granted, Record, nested, translate};
+use crate::command_record::{Access, Counts, Error, Granted, MAX_DIRS, Record, nested, translate};
 use crate::fs::{self, LentDir};
 use crate::process_pipe::{self, Launch, STREAM_GRANTS};
 use alloc::string::String;
@@ -36,7 +36,7 @@ const PAGE_BITS: u8 = 12;
 pub struct DirGrant<'a> {
     pub name: &'a [u8],
     pub path: &'a [u8],
-    pub writes: bool,
+    pub access: Access,
 }
 
 pub struct Command<'a> {
@@ -91,7 +91,7 @@ impl Start {
         let dirs = command
             .dirs
             .iter()
-            .map(|d| fs::lend_dir(d.path, d.writes))
+            .map(|d| fs::lend_dir(d.path, d.access == Access::Write))
             .collect::<Result<Vec<_>, _>>()?;
         let cwd = {
             let granted: Vec<Granted> = record
@@ -99,7 +99,7 @@ impl Start {
                 .iter()
                 .zip(&dirs)
                 .zip(&command.dirs)
-                .map(|((name, dir), asked)| Granted { name, path: &dir.path, writes: asked.writes })
+                .map(|((name, dir), asked)| Granted { name, path: &dir.path, access: asked.access })
                 .collect();
             if !nested(&granted) {
                 return Err(EINVAL);
@@ -124,7 +124,8 @@ impl Start {
         grants.extend_from_slice(&streams.grants);
         grants.push(Grant::lend(reader.cap(), Rights::READ));
         grants.extend(dirs.iter().map(|d| Grant::lend(d.cap.cap(), fs::DIR_CAP)));
-        let args = [MARKER, streams.modes, counts.bytes, counts.args, counts.env, counts.dirs, 0, 0];
+        let runs = command.dirs.iter().rev().fold(0, |runs, d| runs << 1 | u64::from(d.access == Access::Run));
+        let args = [MARKER, streams.modes, counts.bytes, counts.args, counts.env, counts.dirs, runs, 0];
         Ok(Start { streams, grants, args, given: Given { _record: memory, _reader: reader, _dirs: dirs } })
     }
 }
@@ -133,22 +134,26 @@ impl Start {
 pub struct Started {
     pub record: Record<'static>,
     pub modes: u64,
+    /// A bit for each directory whose programs it may start by name.
+    runs: u64,
 }
 
 impl Started {
-    /// The capability of each directory, by its name.
-    pub fn dirs(&self) -> impl Iterator<Item = (&'static str, Cap)> + '_ {
-        (slots::FIRST_GRANT + DIRS as u64..).map(Cap).zip(&self.record.dirs).map(|(cap, name)| (*name, cap))
+    /// The capability of each directory, by its name, and whether it is one
+    /// of programs to run.
+    pub fn dirs(&self) -> impl Iterator<Item = (&'static str, Cap, bool)> + '_ {
+        let caps = (slots::FIRST_GRANT + DIRS as u64..).map(Cap);
+        self.record.dirs.iter().zip(caps).enumerate().map(|(i, (name, cap))| (*name, cap, self.runs >> i & 1 != 0))
     }
 }
 
 /// Take the record this program was started with. An error is a parent that
 /// did not write one correctly: nothing of the program may run on a guess.
 pub fn started(info: &ProcessInfo) -> Result<Option<Started>, i32> {
-    let [MARKER, modes, bytes, args, env, dirs, _, _] = info.args else {
+    let [MARKER, modes, bytes, args, env, dirs, runs, _] = info.args else {
         return Ok(None);
     };
-    if dirs.checked_add(DIRS as u64) != Some(info.grants) {
+    if dirs.checked_add(DIRS as u64) != Some(info.grants) || dirs > MAX_DIRS as u64 || runs >> dirs != 0 {
         return Err(EINVAL);
     }
     let (cap, bits) = process_pipe::granted(RECORD as u64, ObjectType::Frame, Rights::READ, 0)?;
@@ -166,5 +171,5 @@ pub fn started(info: &ProcessInfo) -> Result<Option<Started>, i32> {
     // SAFETY: the one capability to the frame, whose only mapping is gone.
     unsafe { sys::cap_delete(cap) }.map_err(|_| EIO)?;
     let record = Record::decode(copy.leak(), Counts { bytes, args, env, dirs }).ok_or(EINVAL)?;
-    Ok(Some(Started { record, modes }))
+    Ok(Some(Started { record, modes, runs }))
 }

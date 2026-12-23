@@ -1,7 +1,7 @@
 extern crate alloc;
 #[path = "../src/command_record.rs"]
 mod command_record;
-use command_record::{Counts, Error, Granted, MAX_BITS, MAX_DIRS, Record, nested, translate};
+use command_record::{Access, Counts, Error, Granted, MAX_BITS, MAX_DIRS, Record, nested, translate};
 
 fn record<'a>(args: &[&'a [u8]], env: &[&'a [u8]], dirs: &[&'a str], cwd: &'a str) -> Record<'a> {
     Record { args: args.to_vec(), env: env.to_vec(), dirs: dirs.to_vec(), cwd }
@@ -106,7 +106,7 @@ fn no_other_record_is_read() {
 }
 
 fn granted<'a>(name: &'a str, path: &'a str, writes: bool) -> Granted<'a> {
-    Granted { name, path, writes }
+    Granted { name, path, access: if writes { Access::Write } else { Access::Read } }
 }
 
 #[test]
@@ -147,6 +147,15 @@ fn a_directory_inside_another_is_the_one_there_with_more_rights() {
     assert!(!ok(&[all, granted("w/out", "/work/out", false)]));
     assert!(!ok(&[all, granted("w/out", "/work/out", true)]));
     assert!(!ok(&[work, granted("w/out", "/work/out", false)]));
+    // Programs to run are read, never written, wherever they are.
+    let tools = |name, path| Granted { name, path, access: Access::Run };
+    assert!(ok(&[work, tools("w/bin", "/work/bin")]));
+    assert!(ok(&[tools("w", "/work"), granted("w/out", "/work/out", true)]));
+    assert!(!ok(&[all, tools("w/bin", "/work/bin")]));
+    assert!(!ok(&[tools("w", "/work"), tools("w/bin", "/work/bin")]));
+    assert!(!ok(&[tools("w", "/work"), granted("w/bin", "/work/bin", false)]));
+    assert_eq!([0, 1, 2].map(Access::from_word), [Access::Read, Access::Write, Access::Run].map(Some));
+    assert_eq!([3, u64::MAX].map(Access::from_word), [None, None]);
     // The nearest one around it is what counts.
     let out = granted("w/out", "/work/out", true);
     assert!(!ok(&[work, out, granted("w/out/x", "/work/out/x", true)]));

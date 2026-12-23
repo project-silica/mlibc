@@ -144,6 +144,24 @@ impl<'a> Record<'a> {
     }
 }
 
+/// What a command may do in a directory it is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+    /// Read, and start the programs in it by name. It is no right a reader
+    /// lacks, who could load what it reads: the parent says here which
+    /// programs those are, and nowhere the command can write one.
+    Run,
+}
+
+impl Access {
+    /// As callers write it.
+    pub fn from_word(word: u64) -> Option<Access> {
+        [Access::Read, Access::Write, Access::Run].into_iter().nth(usize::try_from(word).ok()?)
+    }
+}
+
 /// A directory a command is given.
 #[derive(Clone, Copy, Debug)]
 pub struct Granted<'a> {
@@ -151,18 +169,22 @@ pub struct Granted<'a> {
     pub name: &'a str,
     /// Its path in the parent's.
     pub path: &'a str,
-    pub writes: bool,
+    pub access: Access,
 }
 
 /// Whether every directory given inside another is really there, and is given
-/// to be changed inside one that is not. Anything else would look like
-/// something it is not: another directory in the place of the one there, or
-/// one that seems safe from a child who can change it by the way around it.
+/// for more than reading inside one that is not to be changed. Anything else
+/// would look like something it is not: another directory in the place of the
+/// one there, or one that seems safe from a child who can change it by the
+/// way around it.
 pub fn nested(dirs: &[Granted]) -> bool {
     dirs.iter().all(|inner| {
         let Some(name) = around(inner.name, dirs.iter().map(|d| d.name)) else { return true };
         dirs.iter().find(|d| d.name == name).is_some_and(|outer| {
-            below(inner.path, outer.path) == below(inner.name, outer.name) && inner.writes && !outer.writes
+            below(inner.path, outer.path) == below(inner.name, outer.name)
+                && inner.access != Access::Read
+                && inner.access != outer.access
+                && outer.access != Access::Write
         })
     })
 }

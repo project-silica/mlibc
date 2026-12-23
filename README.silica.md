@@ -27,7 +27,7 @@ wrong. No string in it can name a capability, so an argument that looks like
 a grant is an argument.
 
 `NativeCommand` names each directory by a path in the parent's tree, the name
-it has in the root of the child's tree and whether the child may write. The
+it has in the root of the child's tree and what the child may do in it. The
 filesystem itself narrows the directory (`silica.fs.Directory.restrict`), so a
 parent cannot give more than it has, and a child cannot write where it was
 given reading or reach what is beside or above. There are at most 32. A name
@@ -42,6 +42,14 @@ one. Without one it starts where the parent is, or in `/` if it was not given
 that. The parent holds the record and the directories until it destroys the
 child, which takes them from it.
 
+A directory may be given to be run (`access` 2): the child reads it, and may
+start the programs in it by name. `__silica_sys_native_may_run` says whether
+that is so for a path, and with `all_dirs` the started program gets every
+directory of its starter with the same rights. Compilers and build scripts
+start their tools this way. It carries no authority, since the child could
+read the program and start it itself; it says that the parent means programs
+to be found there. A command given no such directory starts nothing by name.
+
 A command's standard streams are chosen by one mode word. Bits 0–2 request
 pipes for input, output and error respectively. Bits 3–5 select empty input or
 discarded output. An unset pair selects the runtime default. Conflicting and
@@ -50,8 +58,8 @@ descriptors, with -1 for each unrequested pipe, and transfers ownership only
 on success.
 
 The startup page carries `command2` in the first argument word, then the
-modes, the length of the record and how many arguments, environment entries and
-directories it has. The record is in slot 5 and the directories follow it. A
+modes, the length of the record, how many arguments, environment entries and
+directories it has, and a bit for each directory to be run. The record is in slot 5 and the directories follow it. A
 piped child receives a write-only data-ready notification
 with badge 2 in slot 0, a local wake notification in slot 1 and one 16 KiB
 frame for each requested descriptor in slots 2 through 4. Slots are relative

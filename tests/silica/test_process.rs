@@ -175,7 +175,6 @@ fn in_nested_directories() {
     assert!(fs::rename("/work/deep", "/work/other").is_err());
 }
 
-/// What a parent whose directory is /work gives its children of it.
 /// A child with /work/tree/deep to read and /work/out to change, and nothing
 /// of /work or /work/tree but the way there.
 fn at_their_paths() {
@@ -200,6 +199,65 @@ fn at_their_paths() {
     std::env::set_current_dir("/work").unwrap();
     fs::write("out/dir/deeper", b"deeper").unwrap();
     assert_eq!(fs::canonicalize("tree/deep/here").unwrap().to_str(), Some("/work/tree/deep/here"));
+}
+
+/// A child with /tree to run, /tree/deep and /out to change, and both /tree
+/// and /out in its PATH.
+fn runs_by_name() {
+    use std::fs;
+    let same = Command::new("probe").arg("started").status().unwrap();
+    assert!(same.success(), "{same}");
+    assert_eq!(fs::read("/out/started").unwrap(), b"yes");
+    for name in ["/tree/probe", "tree/probe", "/tree/deep/../probe"] {
+        let output = Command::new(name).arg("where").current_dir("/out").output();
+        assert_eq!(output.map(|o| o.stdout).ok().as_deref(), Some(&b"/out"[..]), "{name}");
+    }
+    let fewer = Command::new("probe")
+        .args(["count", "1"])
+        .grant_dir("only", "/out", DirAccess::Read)
+        .status();
+    assert!(fewer.unwrap().success());
+
+    // Not from where a program could have been put, whatever PATH says.
+    for path in ["/out/own", "/tree/deep/own"] {
+        fs::copy("/tree/probe", path).unwrap();
+        assert_eq!(kind(Command::new(path).spawn()), Some(ErrorKind::PermissionDenied));
+    }
+    assert_eq!(kind(Command::new("own").spawn()), Some(ErrorKind::NotFound));
+    assert_eq!(kind(Command::new("own").env("PATH", "/tree/deep:/").spawn()), Some(ErrorKind::NotFound));
+    assert_eq!(kind(Command::new("probe").env_clear().spawn()), Some(ErrorKind::NotFound));
+    assert_eq!(kind(Command::new("probe").env("PATH", "/out").spawn()), Some(ErrorKind::NotFound));
+    assert_eq!(kind(Command::new("/none/probe").spawn()), Some(ErrorKind::NotFound));
+    let text = Command::new("/tree/top").spawn().unwrap_err();
+    assert_eq!(text.raw_os_error(), Some(110)); // Silica ENOEXEC
+    for path in ["/tree/new", "/tree/probe"] {
+        assert_eq!(kind(fs::write(path, b"changed")), Some(ErrorKind::PermissionDenied));
+    }
+    // But by its file it can start what it likes, with what it has.
+    let own = Image::open("/out/own").unwrap();
+    let mut cmd = Command::new("own");
+    cmd.image(&own, 23).arg("started").grant_dir("x", "/out", DirAccess::Read).grant_all_dirs();
+    assert!(cmd.status().unwrap().success());
+    fs::write("/out/own", b"text").unwrap();
+    assert_eq!(Image::open("/out/own").unwrap_err().raw_os_error(), Some(110));
+    assert_eq!(kind(Image::open("/out/none")), Some(ErrorKind::NotFound));
+
+    // A child it only lets read has the program and starts nothing by name.
+    let reader = Command::new("probe")
+        .arg("runs nothing")
+        .grant_dir("tree", "/tree", DirAccess::Read)
+        .status();
+    assert!(reader.unwrap().success());
+}
+
+/// Started by name by [`runs_by_name`], with all it has.
+fn started() {
+    use std::fs;
+    assert_eq!(names("/"), ["out", "tree"]);
+    assert_eq!(kind(fs::write("/tree/probe", b"changed")), Some(ErrorKind::PermissionDenied));
+    fs::write("/tree/deep/started", b"yes").unwrap();
+    assert!(Command::new("probe").arg("ok").status().unwrap().success());
+    fs::write("/out/started", b"yes").unwrap();
 }
 
 fn directories(image: &Image, program: &[u8]) {
@@ -294,6 +352,17 @@ fn directories(image: &Image, program: &[u8]) {
     assert!(status.success(), "{status}");
     assert_eq!(fs::read("/work/out/dir/deeper").unwrap(), b"deeper");
     fs::remove_file("/work/out/dir/deeper").unwrap();
+
+    let status = command("runs")
+        .image(image, 25)
+        .env("PATH", "/tree:/out")
+        .grant_dir("tree", "/work/tree", DirAccess::Run)
+        .grant_dir("tree/deep", "/work/tree/deep", DirAccess::ReadWrite)
+        .grant_dir("out", "/work/out", DirAccess::ReadWrite)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
+    assert_eq!(fs::read("/work/tree/probe").unwrap(), program);
 
     let many = |n: usize| {
         let mut cmd = command("count");
@@ -393,6 +462,14 @@ fn main() {
             "directories" => in_directories(),
             "nested" => in_nested_directories(),
             "paths" => at_their_paths(),
+            "runs" => runs_by_name(),
+            "started" => started(),
+            "runs nothing" => {
+                for program in ["probe", "/tree/probe"] {
+                    let child = Command::new(program).spawn();
+                    assert_eq!(kind(child), Some(ErrorKind::Unsupported));
+                }
+            }
             "where" => print!("{}", std::env::current_dir().unwrap().display()),
             "reads" => {
                 let path = std::env::args().nth(2).unwrap();

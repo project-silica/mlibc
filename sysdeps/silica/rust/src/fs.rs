@@ -6,6 +6,7 @@
 //! Any `..` escape or revoked capability fails closed with `EACCES`.
 #![allow(dead_code)]
 
+use crate::command_record::Access;
 use crate::dir_grants::{names_in, nearest};
 use crate::pipe::{self, ReadEnd, WriteEnd};
 use crate::sync::Lock;
@@ -162,8 +163,9 @@ static ROOTS: Lock<Vec<(String, Root)>> = Lock::new(Vec::new());
 /// What a name this program was given in its file tree stands for.
 #[derive(Clone)]
 enum Root {
-    /// A directory granted at launch.
-    Dir { cap: Cap, readonly: bool },
+    /// A directory granted at launch. `runs`: its programs are to be started
+    /// by name. It is one to be read then, whatever its capability allows.
+    Dir { cap: Cap, readonly: bool, runs: bool },
     /// A directory holding the one file or directory received while running.
     Holder { name: String, cap: Cap, is_dir: bool, readonly: bool },
 }
@@ -182,8 +184,8 @@ pub fn start(command: Option<&crate::command::Started>) {
     }
     let mut dirs = ROOTS.lock();
     if let Some(command) = command {
-        for (name, cap) in command.dirs() {
-            let root = Root::Dir { cap, readonly: probe_dir_readonly(cap) };
+        for (name, cap, runs) in command.dirs() {
+            let root = Root::Dir { cap, readonly: runs || probe_dir_readonly(cap), runs };
             dirs.push((String::from(name), root));
         }
         *CWD_PATH.lock() = String::from(command.record.cwd);
@@ -196,7 +198,7 @@ pub fn start(command: Option<&crate::command::Started>) {
         let cap = Cap(slots::FIRST_GRANT + n);
         // Probe read-only status once at startup: `bundle:ro` and `:r` grants have no write scope.
         let readonly = name == "bundle" || probe_dir_readonly(cap);
-        dirs.push((String::from(name), Root::Dir { cap, readonly }));
+        dirs.push((String::from(name), Root::Dir { cap, readonly, runs: false }));
     }
     let cwd = if let Some(c) = silica_rt::option("cwd") {
         if dirs.iter().any(|(n, _)| n == c) {
@@ -476,7 +478,7 @@ fn resolve_parts(mut parts: Vec<String>) -> Result<Resolved, i32> {
     };
     parts.drain(..depth);
     match root {
-        Root::Dir { cap, readonly } => Ok(Resolved::Path { grant, root: cap, readonly, parts }),
+        Root::Dir { cap, readonly, .. } => Ok(Resolved::Path { grant, root: cap, readonly, parts }),
         Root::Holder { name, is_dir, .. } if parts.is_empty() => {
             Ok(Resolved::Holder { path: format_path(&grant, &[]), entry: name, is_dir })
         }
@@ -710,6 +712,30 @@ pub fn lend_dir(path: &[u8], writes: bool) -> Result<LentDir, i32> {
     let mut d = base.client().ok_or(ENOENT)?;
     let cap = d.restrict(if writes { ALL } else { READ }).map_err(dir_error)?.dir;
     Ok(LentDir { cap, path })
+}
+
+/// Every directory this program was given, to give a command all of them: its
+/// name and what may be done in it.
+pub fn given_dirs() -> Vec<(String, Access)> {
+    let access = |root: &Root| match root {
+        Root::Dir { runs: true, .. } => Some(Access::Run),
+        Root::Dir { readonly: true, .. } => Some(Access::Read),
+        Root::Dir { .. } => Some(Access::Write),
+        Root::Holder { .. } => None,
+    };
+    ROOTS.lock().iter().filter_map(|(name, root)| Some((name.clone(), access(root)?))).collect()
+}
+
+/// Whether `path` is in a directory whose programs this one may start by
+/// name: `EACCES` if not, `ENOTSUP` if it was given no such directory.
+pub fn may_run(path: &[u8]) -> Result<(), i32> {
+    let runs = |root: &Root| matches!(root, Root::Dir { runs: true, .. });
+    if !ROOTS.lock().iter().any(|(_, root)| runs(root)) {
+        return Err(ENOTSUP);
+    }
+    let Resolved::Path { grant, .. } = resolve_at(AT_FDCWD, path)? else { return Err(EACCES) };
+    let found = ROOTS.lock().iter().any(|(name, root)| *name == grant && runs(root));
+    if found { Ok(()) } else { Err(EACCES) }
 }
 
 /// The path of the directory at `path`, which there is.

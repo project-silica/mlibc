@@ -161,9 +161,7 @@ int Sysdeps<Sysconf>::operator()(int num, long *ret) {
 			return 0;
 		case _SC_PHYS_PAGES:
 		case _SC_AVPHYS_PAGES: {
-			uint64_t avail = __silica_sys_mem_available();
-			uint64_t pages = avail / 4096;
-			*ret = static_cast<long>(pages > 0 ? pages : 1024);
+			*ret = static_cast<long>(__silica_sys_mem_available() / 4096);
 			return 0;
 		}
 		default:

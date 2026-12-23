@@ -11,7 +11,10 @@
 use libc::*;
 use crate::sync::Lock;
 use crate::command::{Command, DirGrant, Given, Start};
+use crate::command_record::Access;
 use crate::process_pipe::{self, Session};
+use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
 use crate::threads;
 use alloc::vec::Vec;
@@ -1002,6 +1005,17 @@ pub unsafe extern "C" fn __silica_sys_native_proc_spawn_ex(spec_ptr: *const Nati
     }
 }
 
+/// Whether the caller may start the program at `path` by its name, which its
+/// parent decided: 0, `EACCES`, or `ENOTSUP` for none at all.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_native_may_run(path: *const u8, len: usize) -> i32 {
+    if path.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's path, borrowed for this call.
+    crate::fs::may_run(unsafe { core::slice::from_raw_parts(path, len) }).err().unwrap_or(0)
+}
+
 #[repr(C)]
 pub struct NativeBytes {
     pub ptr: *const u8,
@@ -1023,8 +1037,9 @@ pub struct NativeDir {
     pub name: NativeBytes,
     /// Where it is in the caller's.
     pub path: NativeBytes,
-    /// 0: to read only.
-    pub writes: u64,
+    /// 0: to read only. 1: to change as well. 2: to read, and to start the
+    /// programs in it by name.
+    pub access: u64,
 }
 
 /// What a command gets beside its image and memory. No string has a NUL.
@@ -1042,6 +1057,9 @@ pub struct NativeCommand {
     pub cwd: NativeBytes,
     pub modes: u64,
     pub event: u64,
+    /// Not 0: every directory of the caller's, by the names it has them by
+    /// and with the same rights. `dirs` is empty then.
+    pub all_dirs: u64,
 }
 
 /// # Safety
@@ -1079,6 +1097,15 @@ pub unsafe extern "C" fn __silica_sys_native_proc_spawn_command(
     if spec.grant_count != 0 || !spec.args_ptr.is_null() || spec.opts_len != 0 {
         return EINVAL;
     }
+    let given: Vec<(String, Access)> = if command.all_dirs == 0 {
+        Vec::new()
+    } else {
+        if command.dir_count != 0 {
+            return EINVAL;
+        }
+        // By absolute paths, wherever the caller is.
+        crate::fs::given_dirs().into_iter().map(|(name, access)| (format!("/{name}"), access)).collect()
+    };
     // SAFETY: every array and string in the record is the caller's, for the
     // length it says, for this call.
     let read = || unsafe {
@@ -1090,8 +1117,12 @@ pub unsafe extern "C" fn __silica_sys_native_proc_spawn_command(
                 .iter()
                 .map(|d| {
                     let (name, path) = (d.name.get().ok_or(EINVAL)?, d.path.get().ok_or(EINVAL)?);
-                    Ok(DirGrant { name, path, writes: d.writes != 0 })
+                    Ok(DirGrant { name, path, access: Access::from_word(d.access).ok_or(EINVAL)? })
                 })
+                .chain(given.iter().map(|(path, access)| {
+                    let path = path.as_bytes();
+                    Ok(DirGrant { name: &path[1..], path, access: *access })
+                }))
                 .collect::<Result<_, i32>>()?,
             cwd: command.cwd.get(),
         })
