@@ -30,7 +30,10 @@ a grant is an argument.
 it has in the root of the child's tree and whether the child may write. The
 filesystem itself narrows the directory (`silica.fs.Directory.restrict`), so a
 parent cannot give more than it has, and a child cannot write where it was
-given reading or reach what is beside or above. There are at most 32. The
+given reading or reach what is beside or above. There are at most 32. A name
+may be a path inside another directory the child is given to read (`work` and
+`work/target`): it is then that same directory, to be changed, and anything
+else is refused. A compiler is given its sources and its output this way. The
 working directory is a path in the parent's tree too, and the child starts in
 the same directory by its own name for it: `EACCES` if it was not given that
 one. Without one it starts where the parent is, or in `/` if it was not given

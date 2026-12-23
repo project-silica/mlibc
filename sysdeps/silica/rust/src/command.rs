@@ -14,7 +14,7 @@
 //! for the record and holds the directories until the child is destroyed,
 //! which takes the child's away.
 
-use crate::command_record::{Counts, Error, Record, translate};
+use crate::command_record::{Counts, Error, Granted, Record, nested, translate};
 use crate::fs::{self, LentDir};
 use crate::process_pipe::{self, Launch, STREAM_GRANTS};
 use alloc::string::String;
@@ -94,8 +94,16 @@ impl Start {
             .map(|d| fs::lend_dir(d.path, d.writes))
             .collect::<Result<Vec<_>, _>>()?;
         let cwd = {
-            let granted: Vec<(&str, &str)> =
-                record.dirs.iter().copied().zip(dirs.iter().map(|d| d.path.as_str())).collect();
+            let granted: Vec<Granted> = record
+                .dirs
+                .iter()
+                .zip(&dirs)
+                .zip(&command.dirs)
+                .map(|((name, dir), asked)| Granted { name, path: &dir.path, writes: asked.writes })
+                .collect();
+            if !nested(&granted) {
+                return Err(EINVAL);
+            }
             match command.cwd {
                 Some(path) => translate(&fs::existing_dir(path)?, &granted).ok_or(EACCES)?,
                 None => translate(&fs::current_dir(), &granted).unwrap_or_else(|| String::from("/")),

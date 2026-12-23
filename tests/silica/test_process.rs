@@ -154,6 +154,26 @@ fn in_directories() {
     assert!(same.unwrap().success());
 }
 
+/// A child with /work to read and, inside it, /work/deep to change.
+fn in_nested_directories() {
+    use std::fs;
+    assert_eq!(names("/"), ["work"]);
+    assert_eq!(names("/work"), ["deep", "probe", "top"]);
+    assert_eq!(names("/work/deep"), ["here"]);
+    assert_eq!(std::env::current_dir().unwrap().to_str(), Some("/work/deep"));
+    fs::write("made", b"made").unwrap();
+    fs::create_dir("/work/deep/dir").unwrap();
+    fs::rename("/work/deep/made", "/work/deep/dir/made").unwrap();
+    fs::rename("dir/made", "../deep/made").unwrap();
+    for path in ["/work/new", "../new", "/work/deep/../new", "/work/top", "../top"] {
+        assert_eq!(kind(fs::write(path, b"x")), Some(ErrorKind::PermissionDenied), "{path}");
+    }
+    assert!(fs::rename("/work/deep/made", "/work/made").is_err());
+    assert!(fs::rename("/work/top", "/work/deep/top").is_err());
+    assert!(fs::remove_dir("/work/deep").is_err());
+    assert!(fs::rename("/work/deep", "/work/other").is_err());
+}
+
 /// What a parent whose directory is /work gives its children of it.
 fn directories(image: &Image, program: &[u8]) {
     use std::fs;
@@ -197,6 +217,27 @@ fn directories(image: &Image, program: &[u8]) {
     };
     assert_eq!(nested(command("where").current_dir("tree")), "/w/tree");
     assert_eq!(nested(command("where").current_dir("tree/deep")), "/d");
+
+    // A directory inside another: the same one, and it alone can be changed.
+    let status = command("nested")
+        .grant_dir("work", "/work/tree", DirAccess::Read)
+        .grant_dir("work/deep", "/work/tree/deep", DirAccess::ReadWrite)
+        .current_dir("/work/tree/deep")
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
+    assert_eq!(fs::read("/work/tree/deep/made").unwrap(), b"made");
+    fs::remove_dir_all("/work/tree/deep/dir").unwrap();
+    fs::remove_file("/work/tree/deep/made").unwrap();
+    for (path, outer, inner) in [
+        ("/work/out", DirAccess::Read, DirAccess::ReadWrite),
+        ("/work/tree/deep", DirAccess::ReadWrite, DirAccess::Read),
+        ("/work/tree/deep", DirAccess::Read, DirAccess::Read),
+    ] {
+        let mut cmd = command("ok");
+        cmd.grant_dir("work", "/work/tree", outer).grant_dir("work/deep", path, inner);
+        assert_eq!(kind(cmd.spawn()), Some(ErrorKind::InvalidInput));
+    }
 
     let from = |dir: &str| {
         let mut cmd = command("ok");
@@ -274,6 +315,7 @@ fn main() {
             }
             "ok" => {}
             "directories" => in_directories(),
+            "nested" => in_nested_directories(),
             "where" => print!("{}", std::env::current_dir().unwrap().display()),
             "reads" => {
                 let path = std::env::args().nth(2).unwrap();

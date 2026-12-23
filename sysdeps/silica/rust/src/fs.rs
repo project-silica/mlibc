@@ -6,6 +6,7 @@
 //! Any `..` escape or revoked capability fails closed with `EACCES`.
 #![allow(dead_code)]
 
+use crate::dir_grants::nearest;
 use crate::pipe::{self, ReadEnd, WriteEnd};
 use crate::sync::Lock;
 use alloc::collections::{BTreeSet, VecDeque};
@@ -463,8 +464,12 @@ fn resolve_abs_str(raw: &str) -> Result<Resolved, i32> {
 
 /// Resolve a normalized, non-empty absolute path.
 fn resolve_parts(mut parts: Vec<String>) -> Result<Resolved, i32> {
-    let mut grant = parts.remove(0);
-    let root = ROOTS.lock().iter().find(|(n, _)| n == &grant).map(|(_, r)| r.clone()).ok_or(ENOENT)?;
+    let (mut grant, root, depth) = {
+        let roots = ROOTS.lock();
+        let (i, depth) = nearest(&parts, roots.iter().map(|(n, _)| n.as_str())).ok_or(ENOENT)?;
+        (roots[i].0.clone(), roots[i].1.clone(), depth)
+    };
+    parts.drain(..depth);
     match root {
         Root::Dir { cap, readonly } => Ok(Resolved::Path { grant, root: cap, readonly, parts }),
         Root::Holder { name, is_dir, .. } if parts.is_empty() => {
@@ -482,6 +487,25 @@ fn resolve_parts(mut parts: Vec<String>) -> Result<Resolved, i32> {
             if parts.is_empty() { Ok(Resolved::File { cap, readonly }) } else { Err(ENOTDIR) }
         }
     }
+}
+
+/// The names in the root of this program's tree.
+fn top_names(roots: &[(String, Root)]) -> impl Iterator<Item = &String> {
+    roots.iter().map(|(name, _)| name).filter(|name| !name.contains('/'))
+}
+
+/// The whole path of `parts` below `base` if it goes through a directory that
+/// was given inside the one `base` is in: that has rights `base` has not.
+fn in_nested_root(base: &str, parts: &[String]) -> Option<Vec<String>> {
+    let roots = ROOTS.lock();
+    if roots.iter().all(|(name, _)| !name.contains('/')) {
+        return None;
+    }
+    let mut whole: Vec<String> = base.split('/').filter(|s| !s.is_empty()).map(String::from).collect();
+    let above = whole.len();
+    whole.extend_from_slice(parts);
+    let (_, depth) = nearest(&whole, roots.iter().map(|(name, _)| name.as_str()))?;
+    (depth > above).then_some(whole)
 }
 
 fn resolve_at(dirfd: i32, raw_bytes: &[u8]) -> Result<Resolved, i32> {
@@ -522,6 +546,9 @@ fn resolve_at(dirfd: i32, raw_bytes: &[u8]) -> Result<Resolved, i32> {
             }
         }
         if !escaped_dirfd {
+            if let Some(inside) = in_nested_root(&base_path, &parts) {
+                return resolve_parts(inside);
+            }
             return Ok(Resolved::DirCap { base_fd: f, base_path, readonly, parts });
         }
         // Relative `..` above `dirfd`: resolve within the same grant root, refusing escape above the grant.
@@ -1122,7 +1149,7 @@ fn stat_file(f: &mut File, cap: Cap, readonly: bool) -> Result<StatInfo, i32> {
 /// path, so that two of them are not taken for the same directory.
 fn stat_names(path: &str) -> StatInfo {
     let (id, size) = if path == "/" {
-        (0, ROOTS.lock().len() as u64)
+        (0, top_names(&ROOTS.lock()).count() as u64)
     } else {
         // FNV-1a, with the top bit set: the ids file services give start at 1.
         let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
@@ -1221,8 +1248,8 @@ pub fn read_entries(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
             Obj::Names { path, next, pending } => {
                 if path == "/" {
                     let roots = ROOTS.lock();
-                    pending.extend(roots.iter().skip(*next).map(|(name, _)| Entry { name: name.clone(), id: 0, dir: true }));
-                    *next = roots.len();
+                    pending.extend(top_names(&roots).skip(*next).map(|name| Entry { name: name.clone(), id: 0, dir: true }));
+                    *next = top_names(&roots).count();
                 } else if *next == 0
                     && let Resolved::Holder { entry, is_dir, .. } = resolve_abs_str(path)?
                 {

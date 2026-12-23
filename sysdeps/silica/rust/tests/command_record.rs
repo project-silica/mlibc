@@ -1,7 +1,7 @@
 extern crate alloc;
 #[path = "../src/command_record.rs"]
 mod command_record;
-use command_record::{Counts, Error, MAX_BITS, MAX_DIRS, Record, translate};
+use command_record::{Counts, Error, Granted, MAX_BITS, MAX_DIRS, Record, nested, translate};
 
 fn record<'a>(args: &[&'a [u8]], env: &[&'a [u8]], dirs: &[&'a str], cwd: &'a str) -> Record<'a> {
     Record { args: args.to_vec(), env: env.to_vec(), dirs: dirs.to_vec(), cwd }
@@ -15,7 +15,7 @@ fn what_the_parent_writes_is_what_the_child_reads() {
         record(
             &[b"cc", b"-o dirs=work:0", b"", b"\xff\xfe\n"],
             &[b"dirs=work:0", b"A=b=c", b"E=\xff"],
-            &["src", "out dir"],
+            &["src/out dir", "src"],
             "/src/a/b",
         ),
     ] {
@@ -37,6 +37,12 @@ fn nothing_a_program_cannot_be_given_is_written() {
         record(&[b"a"], &[], &["."], "/"),
         record(&[b"a"], &[], &[".."], "/"),
         record(&[b"a"], &[], &["a/b"], "/"),
+        record(&[b"a"], &[], &["a", "ab/c"], "/"),
+        record(&[b"a"], &[], &["a", "a/"], "/"),
+        record(&[b"a"], &[], &["a", "/a"], "/"),
+        record(&[b"a"], &[], &["a", "a//b"], "/"),
+        record(&[b"a"], &[], &["a", "a/../b"], "/"),
+        record(&[b"a"], &[], &["a", "a/b", "a/b"], "/"),
         record(&[b"a"], &[], &["a\0"], "/"),
         record(&[b"a"], &[], &["a", "b", "a"], "/"),
         record(&[b"a"], &[], &[], ""),
@@ -100,10 +106,19 @@ fn no_other_record_is_read() {
     assert!(!check(&longer, Counts { bytes: longer.len() as u64, ..counts }));
 }
 
+fn granted<'a>(name: &'a str, path: &'a str, writes: bool) -> Granted<'a> {
+    Granted { name, path, writes }
+}
+
 #[test]
 fn a_directory_is_found_under_the_nearest_grant() {
-    let granted = [("src", "/work/app"), ("all", "/work"), ("out", "/work/app/target"), ("photo", "/picked-1/a")];
-    let at = |path| translate(path, &granted);
+    let dirs = [
+        granted("src", "/work/app", false),
+        granted("all", "/work", false),
+        granted("out", "/work/app/target", true),
+        granted("photo", "/picked-1/a", false),
+    ];
+    let at = |path| translate(path, &dirs);
     assert_eq!(at("/work/app").as_deref(), Some("/src"));
     assert_eq!(at("/work/app/x/y").as_deref(), Some("/src/x/y"));
     assert_eq!(at("/work/app/target/debug").as_deref(), Some("/out/debug"));
@@ -112,4 +127,28 @@ fn a_directory_is_found_under_the_nearest_grant() {
     for outside in ["/", "/works", "/picked-1", "/picked-1/ab", "/other"] {
         assert_eq!(at(outside), None, "{outside}");
     }
+}
+
+#[test]
+fn a_directory_inside_another_is_the_one_there_with_more_rights() {
+    let work = granted("w", "/work", false);
+    let ok = |dirs: &[Granted]| nested(dirs);
+    assert!(ok(&[]));
+    assert!(ok(&[work, granted("o", "/work/out", false)]));
+    assert!(ok(&[work, granted("w/out", "/work/out", true)]));
+    assert!(ok(&[granted("w/out", "/work/out", true), work]));
+    assert!(ok(&[work, granted("w/a/b", "/work/a/b", true), granted("wa", "/x", true)]));
+    // Another directory in its place, by any way of being another.
+    for path in ["/work", "/work/other", "/other/out", "/work/out/x", "/works/out", "/"] {
+        assert!(!ok(&[work, granted("w/out", path, true)]), "{path}");
+    }
+    // One the child could change through the directory around it, and one
+    // that adds nothing.
+    let all = granted("w", "/work", true);
+    assert!(!ok(&[all, granted("w/out", "/work/out", false)]));
+    assert!(!ok(&[all, granted("w/out", "/work/out", true)]));
+    assert!(!ok(&[work, granted("w/out", "/work/out", false)]));
+    // The nearest one around it is what counts.
+    let out = granted("w/out", "/work/out", true);
+    assert!(!ok(&[work, out, granted("w/out/x", "/work/out/x", true)]));
 }

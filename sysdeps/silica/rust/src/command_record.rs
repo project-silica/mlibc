@@ -27,8 +27,8 @@ pub struct Counts {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     /// A string no program could be given: one with a NUL, no arguments, an
-    /// environment entry without a name, or a directory name that is not one
-    /// path component or is there twice.
+    /// environment entry without a name, or a directory name that is no path,
+    /// is there twice, or has several components and no other's in front.
     Invalid,
     /// More than [`MAX_BITS`] or [`MAX_DIRS`] allow.
     TooBig,
@@ -50,7 +50,18 @@ fn is_entry(entry: &[u8]) -> bool {
 }
 
 fn is_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains('/')
+    name.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// The rest of `path` below `dir`: empty for `dir` itself, and otherwise it
+/// starts with the slash. `None` if it is not in `dir`.
+fn below<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+    path.strip_prefix(dir).filter(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The nearest other of `names` that `name` is in.
+fn around<'a>(name: &str, names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    names.filter(|n| *n != name && below(name, n).is_some()).max_by_key(|n| n.len())
 }
 
 fn check_dirs(dirs: &[&str]) -> Result<(), Error> {
@@ -58,7 +69,8 @@ fn check_dirs(dirs: &[&str]) -> Result<(), Error> {
         return Err(Error::TooBig);
     }
     for (i, name) in dirs.iter().enumerate() {
-        if !is_name(name) || dirs[..i].contains(name) {
+        let placed = !name.contains('/') || around(name, dirs.iter().copied()).is_some();
+        if !is_name(name) || !placed || dirs[..i].contains(name) {
             return Err(Error::Invalid);
         }
     }
@@ -133,17 +145,35 @@ impl<'a> Record<'a> {
     }
 }
 
+/// A directory a command is given.
+#[derive(Clone, Copy, Debug)]
+pub struct Granted<'a> {
+    /// Its name in the child's tree.
+    pub name: &'a str,
+    /// Its path in the parent's.
+    pub path: &'a str,
+    pub writes: bool,
+}
+
+/// Whether every directory given inside another is really there, and is given
+/// to be changed inside one that is not. Anything else would look like
+/// something it is not: another directory in the place of the one there, or
+/// one that seems safe from a child who can change it by the way around it.
+pub fn nested(dirs: &[Granted]) -> bool {
+    dirs.iter().all(|inner| {
+        let Some(name) = around(inner.name, dirs.iter().map(|d| d.name)) else { return true };
+        dirs.iter().find(|d| d.name == name).is_some_and(|outer| {
+            below(inner.path, outer.path) == below(inner.name, outer.name) && inner.writes && !outer.writes
+        })
+    })
+}
+
 /// Where `path`, a directory of the parent's, is in the child's tree: under
-/// the granted directory nearest above it. `granted` pairs each one's name in
-/// the child with its path in the parent. `None` if it is in none of them.
-pub fn translate(path: &str, granted: &[(&str, &str)]) -> Option<alloc::string::String> {
-    let below = |parent: &str| -> Option<usize> {
-        let rest = path.strip_prefix(parent)?;
-        (rest.is_empty() || rest.starts_with('/')).then_some(parent.len())
-    };
-    let (name, len) = granted
+/// the granted directory nearest above it. `None` if it is in none of them.
+pub fn translate(path: &str, dirs: &[Granted]) -> Option<alloc::string::String> {
+    let (dir, rest) = dirs
         .iter()
-        .filter_map(|(name, parent)| Some((name, below(parent)?)))
-        .max_by_key(|&(_, len)| len)?;
-    Some(alloc::format!("/{name}{}", &path[len..]))
+        .filter_map(|dir| Some((dir, below(path, dir.path)?)))
+        .max_by_key(|(dir, _)| dir.path.len())?;
+    Some(alloc::format!("/{}{rest}", dir.name))
 }
