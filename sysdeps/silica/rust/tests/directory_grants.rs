@@ -1,6 +1,8 @@
+extern crate alloc;
+
 #[path = "../src/dir_grants.rs"]
 mod dir_grants;
-use dir_grants::{directories, nearest};
+use dir_grants::{directories, names_in, nearest};
 use silica_pkg::app::{SLOT_BUNDLE, SLOT_CERTS, SLOT_FIRST_DIR, SLOT_FONTS, SLOT_HOME, SLOT_VOLUMES};
 
 #[test]
@@ -60,4 +62,21 @@ fn a_path_is_in_the_nearest_root() {
     assert_eq!(at("bundle/work/b"), Some((2, 1)));
     assert_eq!(at("works"), None);
     assert_eq!(at("a/target"), None);
+}
+
+#[test]
+fn the_way_to_a_root_is_a_directory_of_names() {
+    let roots = ["home/me/work", "home/me/work/target", "home/me/cache", "tools", "home/you"];
+    let names = |path: &str| {
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        names_in(&parts, roots.into_iter())
+    };
+    assert_eq!(names(""), ["home", "tools"]);
+    assert_eq!(names("home"), ["me", "you"]);
+    assert_eq!(names("home/me"), ["work", "cache"]);
+    assert_eq!(names("tools"), [""; 0]);
+    assert_eq!(names("hom"), [""; 0]);
+    assert_eq!(names("home/m"), [""; 0]);
+    assert_eq!(names("home/them"), [""; 0]);
+    assert_eq!(names("me"), [""; 0]);
 }

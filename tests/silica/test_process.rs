@@ -176,6 +176,32 @@ fn in_nested_directories() {
 }
 
 /// What a parent whose directory is /work gives its children of it.
+/// A child with /work/tree/deep to read and /work/out to change, and nothing
+/// of /work or /work/tree but the way there.
+fn at_their_paths() {
+    use std::fs;
+    assert_eq!(std::env::current_dir().unwrap().to_str(), Some("/work/tree/deep"));
+    assert_eq!(names("/"), ["work"]);
+    assert_eq!(names("/work"), ["out", "tree"]);
+    assert_eq!(names("/work/tree"), ["deep"]);
+    assert_eq!(names("../.."), ["out", "tree"]);
+    assert_eq!(fs::read("here").unwrap(), b"here");
+    assert_eq!(kind(fs::read("../top")), Some(ErrorKind::NotFound));
+    assert_eq!(kind(fs::read("/work/secret")), Some(ErrorKind::NotFound));
+    let way = fs::metadata("/work/tree").unwrap();
+    assert!(way.is_dir() && way.permissions().readonly());
+    assert!(fs::write("/work/made", b"made").is_err());
+    assert!(fs::create_dir("/work/tree/made").is_err());
+    assert!(fs::rename("/work/out", "/work/in").is_err());
+    assert!(fs::remove_dir_all("/work/tree").is_err());
+    assert_eq!(fs::read("here").unwrap(), b"here");
+    assert_eq!(kind(fs::write("made", b"made")), Some(ErrorKind::PermissionDenied));
+    fs::create_dir_all("/work/out/dir").unwrap();
+    std::env::set_current_dir("/work").unwrap();
+    fs::write("out/dir/deeper", b"deeper").unwrap();
+    assert_eq!(fs::canonicalize("tree/deep/here").unwrap().to_str(), Some("/work/tree/deep/here"));
+}
+
 fn directories(image: &Image, program: &[u8]) {
     use std::fs;
     let command = |mode: &str| {
@@ -256,7 +282,18 @@ fn directories(image: &Image, program: &[u8]) {
     assert_eq!(give("a", "/work/none"), Some(ErrorKind::NotFound));
     assert_eq!(give("a", "/work/secret"), Some(ErrorKind::NotADirectory));
     assert_eq!(give("a", "/"), Some(ErrorKind::PermissionDenied));
-    assert_eq!(give("a/b", "/work"), Some(ErrorKind::InvalidInput));
+    assert_eq!(give("a/../b", "/work"), Some(ErrorKind::InvalidInput));
+
+    // At the paths they have here, and nothing of what is around them.
+    let status = command("paths")
+        .grant_dir("work/tree/deep", "/work/tree/deep", DirAccess::Read)
+        .grant_dir("work/out", "/work/out", DirAccess::ReadWrite)
+        .current_dir("/work/tree/deep")
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
+    assert_eq!(fs::read("/work/out/dir/deeper").unwrap(), b"deeper");
+    fs::remove_file("/work/out/dir/deeper").unwrap();
 
     let many = |n: usize| {
         let mut cmd = command("count");
@@ -355,6 +392,7 @@ fn main() {
             "ok" => {}
             "directories" => in_directories(),
             "nested" => in_nested_directories(),
+            "paths" => at_their_paths(),
             "where" => print!("{}", std::env::current_dir().unwrap().display()),
             "reads" => {
                 let path = std::env::args().nth(2).unwrap();

@@ -1,6 +1,7 @@
 //! Resolve directory grant offsets without guessing from endpoint type.
 //! The parent either names a slot explicitly or supplies the ordered
 //! private-directory list from an AppManifest.
+use alloc::vec::Vec;
 use silica_pkg::app::{SLOT_BUNDLE, SLOT_CERTS, SLOT_FIRST_DIR, SLOT_FONTS};
 
 /// Which of `roots` a normalized path is in, and how many of its components
@@ -19,6 +20,23 @@ pub fn nearest<'a>(parts: &[impl AsRef<str>], roots: impl Iterator<Item = &'a st
             Some((i, depth))
         })
         .max_by_key(|&(_, depth)| depth)
+}
+
+/// What `parts` lists when it is in none of `roots` but on the way to some:
+/// the next component of each of those, once, in their order. Nothing for a
+/// path that leads to none.
+pub fn names_in<'a>(parts: &[impl AsRef<str>], roots: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut names = Vec::new();
+    for root in roots {
+        let mut rest = root.split('/');
+        if parts.iter().all(|part| rest.next() == Some(part.as_ref()))
+            && let Some(name) = rest.next()
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    names
 }
 
 pub fn directories(

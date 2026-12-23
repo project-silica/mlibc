@@ -27,8 +27,8 @@ pub struct Counts {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     /// A string no program could be given: one with a NUL, no arguments, an
-    /// environment entry without a name, or a directory name that is no path,
-    /// is there twice, or has several components and no other's in front.
+    /// environment entry without a name, or a directory name that is no path
+    /// or is there twice.
     Invalid,
     /// More than [`MAX_BITS`] or [`MAX_DIRS`] allow.
     TooBig,
@@ -69,8 +69,7 @@ fn check_dirs(dirs: &[&str]) -> Result<(), Error> {
         return Err(Error::TooBig);
     }
     for (i, name) in dirs.iter().enumerate() {
-        let placed = !name.contains('/') || around(name, dirs.iter().copied()).is_some();
-        if !is_name(name) || !placed || dirs[..i].contains(name) {
+        if !is_name(name) || dirs[..i].contains(name) {
             return Err(Error::Invalid);
         }
     }
