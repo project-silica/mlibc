@@ -377,6 +377,31 @@ s! {
         pub events: c_short,
         pub revents: c_short,
     }
+
+    pub struct fd_set {
+        fds_bits: [c_ulong; 128],
+    }
+}
+
+/// Room for every descriptor a program may have.
+pub const FD_SETSIZE: usize = 8192;
+
+f! {
+    pub unsafe fn FD_ZERO(set: *mut fd_set) -> () {
+        (*set).fds_bits.fill(0);
+    }
+
+    pub unsafe fn FD_SET(fd: c_int, set: *mut fd_set) -> () {
+        (*set).fds_bits[fd as usize / 64] |= 1 << (fd as usize % 64);
+    }
+
+    pub unsafe fn FD_CLR(fd: c_int, set: *mut fd_set) -> () {
+        (*set).fds_bits[fd as usize / 64] &= !(1 << (fd as usize % 64));
+    }
+
+    pub unsafe fn FD_ISSET(fd: c_int, set: *const fd_set) -> bool {
+        (*set).fds_bits[fd as usize / 64] & 1 << (fd as usize % 64) != 0
+    }
 }
 
 extern "C" {
@@ -438,6 +463,7 @@ extern "C" {
     pub fn mkdir(path: *const c_char, mode: mode_t) -> c_int;
     pub fn rename(old: *const c_char, new: *const c_char) -> c_int;
     pub fn poll(fds: *mut pollfd, nfds: nfds_t, timeout: c_int) -> c_int;
+    pub fn select(nfds: c_int, readfds: *mut fd_set, writefds: *mut fd_set, exceptfds: *mut fd_set, timeout: *mut timeval) -> c_int;
     pub fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
     pub fn connect(socket: c_int, address: *const sockaddr, len: socklen_t) -> c_int;
     pub fn bind(socket: c_int, address: *const sockaddr, len: socklen_t) -> c_int;

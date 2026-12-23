@@ -755,6 +755,23 @@ pub unsafe extern "C" fn __silica_sys_truncate(path: *const c_char, size: u64) -
     fs::truncate(p, size).err().unwrap_or(0)
 }
 
+/// Copy the rest of the file `from` to where `to` is, without its bytes
+/// passing through this program: `ENOTSUP` if either is not a file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_copy(from: i32, to: i32, copied: *mut u64) -> i32 {
+    if copied.is_null() {
+        return EFAULT;
+    }
+    match fs::copy(from, to) {
+        Ok(n) => {
+            // SAFETY: caller's out pointer.
+            unsafe { *copied = n };
+            0
+        }
+        Err(e) => e,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_ftruncate(fd: i32, size: u64) -> i32 {
     fs::ftruncate(fd, size).err().unwrap_or(0)

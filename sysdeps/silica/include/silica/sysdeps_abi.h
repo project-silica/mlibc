@@ -104,6 +104,7 @@ int32_t __silica_sys_dup2(int32_t fd, int32_t flags, int32_t newfd);
 int32_t __silica_sys_fcntl(int32_t fd, int32_t cmd, int64_t arg, int32_t *result);
 int32_t __silica_sys_fsync(int32_t fd);
 int32_t __silica_sys_truncate(const char *path, uint64_t size);
+int32_t __silica_sys_copy(int32_t from, int32_t to, uint64_t *copied);
 int32_t __silica_sys_ftruncate(int32_t fd, uint64_t size);
 int32_t __silica_sys_mkdirat(int32_t dirfd, const char *path, uint32_t mode);
 int32_t __silica_sys_unlinkat(int32_t dirfd, const char *path, int32_t flags);

@@ -1,7 +1,7 @@
 //! Exercise std::process::Command against the live capability runtime.
 
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::silica::process::{CommandExt, DirAccess, Image};
 use std::process::{Command, Stdio};
 
@@ -15,6 +15,7 @@ struct PollFd {
 }
 
 unsafe extern "C" {
+    fn __silica_sys_copy(from: i32, to: i32, copied: *mut u64) -> i32;
     fn __silica_sys_poll(fds: *mut PollFd, count: usize, ns: i64, ready: *mut i32) -> i32;
     safe fn __silica_sys_native_first_grant() -> u64;
     safe fn __silica_sys_native_cap_free_slot() -> u64;
@@ -268,6 +269,44 @@ fn directories(image: &Image, program: &[u8]) {
     assert_eq!(kind(many(33)), Some(ErrorKind::ArgumentListTooLong));
 }
 
+/// A file copied by the service that has it, in pieces and from its middle.
+fn copies() {
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{Seek, SeekFrom};
+    let data: Vec<u8> = (0..2_500_123u32).map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8).collect();
+    for len in [0, 1, 4096, 1 << 20, (1 << 20) + 1, data.len()] {
+        fs::write("/work/from", &data[..len]).unwrap();
+        assert_eq!(fs::copy("/work/from", "/work/to").unwrap(), len as u64);
+        assert!(fs::read("/work/to").unwrap() == data[..len], "{len}");
+    }
+    assert_eq!(kind(fs::copy("/work/none", "/work/to")), Some(ErrorKind::NotFound));
+    assert_eq!(fs::read("/work/to").unwrap().len(), data.len());
+
+    let copy = |from: &File, to: &File| {
+        let mut copied = 0;
+        let error = unsafe { __silica_sys_copy(from.as_raw_fd(), to.as_raw_fd(), &mut copied) };
+        (error == 0).then_some(copied)
+    };
+    fs::write("/work/from", b"0123456789").unwrap();
+    let mut from = File::open("/work/from").unwrap();
+    let mut to = File::create("/work/to").unwrap();
+    from.seek(SeekFrom::Start(6)).unwrap();
+    to.write_all(b"ab").unwrap();
+    assert_eq!(copy(&from, &to), Some(4));
+    assert_eq!(copy(&from, &to), Some(0));
+    to.write_all(b"c").unwrap();
+    assert_eq!(fs::read("/work/to").unwrap(), b"ab6789c");
+    assert_eq!(copy(&to, &to), None);
+    assert_eq!(copy(&File::open("/work/to").unwrap(), &from), None);
+    // To its own end: what it had when that began.
+    let end = OpenOptions::new().append(true).open("/work/from").unwrap();
+    assert_eq!(copy(&File::open("/work/from").unwrap(), &end), Some(10));
+    assert_eq!(fs::read("/work/from").unwrap(), b"01234567890123456789");
+    for name in ["from", "to"] {
+        fs::remove_file(format!("/work/{name}")).unwrap();
+    }
+}
+
 fn main() {
     if let Some(mode) = std::env::args().nth(1) {
         return match mode.as_str() {
@@ -393,6 +432,7 @@ fn main() {
         Some(ErrorKind::ArgumentListTooLong)
     );
     directories(&image, &program);
+    copies();
     // A directory or file held by the caller cannot silently become a
     // child's authority. An ordinary path still cannot select a program.
     assert!(
@@ -458,13 +498,13 @@ fn main() {
         .spawn()
         .unwrap();
     assert!(buffered.wait().unwrap().success());
+    // The stream is a descriptor like any other, and outlives the handle.
+    let stream = buffered.stdout.take().unwrap();
+    assert_eq!(stream.as_fd().as_raw_fd(), stream.as_raw_fd());
+    let mut stream = std::fs::File::from(OwnedFd::from(stream));
+    drop(buffered);
     let mut bytes = Vec::new();
-    buffered
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_end(&mut bytes)
-        .unwrap();
+    stream.read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, b"before exit");
 
     let mut broken = command()

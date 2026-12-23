@@ -31,6 +31,8 @@ const RW_RIGHTS: u32 = 0x0f;
 const ALL: u32 = 0x0f;
 const CHUNK: usize = 4096;
 const BULK_BITS: u8 = 16;
+/// The most a file service moves in one call.
+const COPY_BITS: u8 = 20;
 
 pub struct Entry {
     pub name: String,
@@ -1050,6 +1052,68 @@ pub fn pwrite(fd: i32, bytes: &[u8], offset: u64) -> Result<usize, i32> {
         Obj::Dir { .. } | Obj::Names { .. } => Err(EISDIR),
         _ => Err(ESPIPE),
     }
+}
+
+/// Copy what the file at `from` has left now to where the one at `to` is, both
+/// moving on by as much: how much that was. One service fills a frame of
+/// this program's and the other empties it, so the bytes pass through no
+/// buffer here. `ENOTSUP` before anything is done if either is not a file.
+pub fn copy(from: i32, to: i32) -> Result<u64, i32> {
+    let (from, to) = (get(from)?, get(to)?);
+    let left = match &mut *from.lock() {
+        Obj::File { f, pos, flags, .. } if *flags & O_ACCMODE != O_WRONLY => file_size(f)?.saturating_sub(*pos),
+        Obj::File { .. } => return Err(EBADF),
+        _ => return Err(ENOTSUP),
+    };
+    match &*to.lock() {
+        Obj::File { flags, .. } if *flags & O_ACCMODE != O_RDONLY => {}
+        Obj::File { .. } => return Err(EBADF),
+        _ => return Err(ENOTSUP),
+    }
+    let bits = left.clamp(1 << 12, 1 << COPY_BITS).next_power_of_two().trailing_zeros() as u8;
+    let mem = Memory::new(bits).map_err(|_| ENOMEM)?;
+    let mut copied = 0u64;
+    while copied < left {
+        let want = (left - copied).min(mem.len() as u64) as u32;
+        // One of the two at a time: another thread may copy the other way.
+        let got = match &mut *from.lock() {
+            Obj::File { f, pos, lock, .. } => {
+                let frame = lend_cap(mem.frame(), Rights(Rights::READ.0 | Rights::WRITE.0)).ok_or(EMFILE)?;
+                let got = f.read_frame(*pos, frame, 0, want).map_err(file_error)?.read.min(want);
+                lock.kept()?;
+                *pos += u64::from(got);
+                got
+            }
+            _ => return Err(EBADF),
+        };
+        if got == 0 {
+            break;
+        }
+        match &mut *to.lock() {
+            Obj::File { f, pos, flags, lock, .. } => lock.during(|| {
+                if *flags & O_APPEND != 0 {
+                    *pos = file_size(f)?;
+                }
+                let mut put = 0;
+                while put < got {
+                    let frame = lend_cap(mem.frame(), Rights::READ).ok_or(EMFILE)?;
+                    let n = f.write_frame(*pos, frame, put, got - put).map_err(file_error)?.written;
+                    if n == 0 {
+                        return Err(ENOSPC);
+                    }
+                    put += n;
+                    *pos += u64::from(n);
+                }
+                if *flags & O_SYNC != 0 {
+                    f.sync().map_err(file_error)?;
+                }
+                Ok(())
+            })?,
+            _ => return Err(EBADF),
+        }
+        copied += u64::from(got);
+    }
+    Ok(copied)
 }
 
 pub fn seek(fd: i32, offset: i64, whence: i32) -> Result<i64, i32> {

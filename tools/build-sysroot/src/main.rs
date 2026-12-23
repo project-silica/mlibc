@@ -424,7 +424,7 @@ fn check_rust_abi(arch: Arch, file: &Path, llvm_bin: &Path, sysroot_inc: &Path, 
     let mut c = String::new();
     for header in [
         "dirent.h", "dlfcn.h", "elf.h", "errno.h", "fcntl.h", "limits.h", "netinet/in.h", "netinet/tcp.h", "poll.h", "pthread.h",
-        "signal.h", "stddef.h", "stdio.h", "stdlib.h", "sys/file.h", "sys/ioctl.h", "sys/mman.h", "sys/socket.h", "sys/stat.h",
+        "signal.h", "stddef.h", "stdio.h", "stdlib.h", "sys/file.h", "sys/ioctl.h", "sys/mman.h", "sys/select.h", "sys/socket.h", "sys/stat.h",
         "sys/time.h", "sys/uio.h", "time.h", "unistd.h", "silica/sysdeps_abi.h",
     ] {
         c.push_str(&format!("#include <{header}>\n"));
@@ -450,7 +450,7 @@ fn check_rust_abi(arch: Arch, file: &Path, llvm_bin: &Path, sysroot_inc: &Path, 
         let rust = name.to_string();
         // A name without a tag is C's as it is.
         let name = match name {
-            "Dl_info" => name.to_string(),
+            "Dl_info" | "fd_set" => name.to_string(),
             _ if name.contains(|c: char| c.is_ascii_uppercase()) => format!("struct {}", c_name(name)),
             _ => format!("struct {name}"),
         };
