@@ -3,10 +3,12 @@
 use crate::sync::{Lock, SpinLock};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use libc::*;
-use silica_rt::mem::Object;
+use silica_rt::heap::Cache;
+use silica_rt::mem::{Object, heap};
 use silica_rt::sys::{self, Cap, ObjectType, Wait, block};
 use silica_rt::thread::Thread;
 
@@ -31,6 +33,8 @@ pub struct Record {
     /// The [`crate::faults::Handler`] that answers the thread's faults (0: none).
     pub fault_handler: AtomicUsize,
     pub fault_handler_ex: AtomicUsize,
+    /// What the thread keeps of the heap ([`with_cache`]).
+    cache: UnsafeCell<Cache>,
 }
 
 impl Record {
@@ -44,7 +48,8 @@ impl Record {
 
 // SAFETY: `Record` is shared between the thread and the reaper/wakers using atomics and locks.
 unsafe impl Send for Record {}
-// SAFETY: `Record` is synchronized via atomics and `WAITERS` / `DEAD` locks.
+// SAFETY: `Record` is synchronized via atomics and `WAITERS` / `DEAD` locks,
+// and its `cache` is only used by its thread.
 unsafe impl Sync for Record {}
 
 struct Ptr(*const Record);
@@ -111,6 +116,28 @@ pub fn me() -> &'static Record {
     let w = silica_rt::thread::runtime_word();
     // SAFETY: `start_main` and `spawn` always store a valid `Record` pointer in `block::RUNTIME`.
     unsafe { &*(w as *const Record) }
+}
+
+/// `f` with what the calling thread keeps of the heap. `f` calls the heap and
+/// nothing else.
+#[inline]
+pub fn with_cache<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
+    if !is_ready() {
+        return before_threads(f);
+    }
+    // SAFETY: only its own thread uses a record's cache, here and in
+    // `thread_exit`, and the heap does not call back.
+    f(unsafe { &mut *me().cache.get() })
+}
+
+/// The program's first requests, before its thread has a record.
+#[cold]
+#[inline(never)]
+fn before_threads<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
+    let mut cache = Cache::new();
+    let r = f(&mut cache);
+    heap::flush(&mut cache);
+    r
 }
 
 pub fn gettid() -> i32 {
@@ -204,6 +231,7 @@ fn new_record(
         name: SpinLock::new([0u8; 16]),
         fault_handler: AtomicUsize::new(0),
         fault_handler_ex: AtomicUsize::new(0),
+        cache: UnsafeCell::new(Cache::new()),
     }))
 }
 
@@ -385,6 +413,7 @@ pub fn spawn(
 
 pub fn thread_exit() -> ! {
     let rec = me();
+    with_cache(heap::flush);
     LIVE_MAP.lock().retain(|(t, _)| *t != rec.tid);
     rec.exited.store(true, Ordering::Release);
     if LIVE_THREADS.fetch_sub(1, Ordering::AcqRel) == 1 {

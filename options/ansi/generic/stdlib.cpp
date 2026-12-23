@@ -148,12 +148,19 @@ void *calloc(size_t count, size_t size) {
 		return nullptr;
 	}
 
+#if defined(__silica__)
+	void *ptr = getAllocator().allocate_zeroed(count * size);
+	if(!ptr)
+		errno = ENOMEM;
+	return ptr;
+#else
 	// TODO: this could be done more efficient if the OS gives us already zero'd pages
 	void *ptr = malloc(count * size);
 	if(!ptr)
 		return nullptr;
 	memset(ptr, 0, count * size);
 	return ptr;
+#endif
 }
 // free() is provided by the platform
 // malloc() is provided by the platform

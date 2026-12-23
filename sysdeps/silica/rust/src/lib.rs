@@ -260,6 +260,11 @@ pub extern "C" fn __silica_sys_malloc(size: usize) -> *mut c_void {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn __silica_sys_malloc_zeroed(size: usize) -> *mut c_void {
+    mem::heap_malloc_zeroed(size) as *mut c_void
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_malloc_aligned(size: usize, align: usize) -> *mut c_void {
     mem::heap_malloc_aligned(size, align) as *mut c_void
 }

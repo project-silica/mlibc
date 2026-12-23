@@ -23,7 +23,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use libc::*;
-use silica_rt::mem::Object;
+use silica_rt::mem::{Object, heap};
 use silica_rt::sys::{self, ObjectType, Rights};
 
 const PAGE_BITS: u8 = 12;
@@ -512,13 +512,21 @@ fn prot_to_rights(prot: i32) -> Option<Rights> {
 
 // ---- Unified Heap Allocator (decoupled from VMA lock) -----------------------
 
+/// What a request of C's for `size` bytes is.
+fn c_layout(size: usize) -> Option<Layout> {
+    Layout::from_size_align(size.max(1), 16).ok()
+}
+
 pub fn heap_malloc(size: usize) -> *mut u8 {
-    let req = size.max(1);
-    let Ok(layout) = Layout::from_size_align(req, 16) else {
-        return core::ptr::null_mut();
-    };
-    // SAFETY: `req > 0` and `align == 16`.
-    unsafe { alloc::alloc::alloc(layout) }
+    c_layout(size).map_or(core::ptr::null_mut(), |layout| {
+        crate::threads::with_cache(|cache| heap::alloc(cache, layout))
+    })
+}
+
+pub fn heap_malloc_zeroed(size: usize) -> *mut u8 {
+    c_layout(size).map_or(core::ptr::null_mut(), |layout| {
+        crate::threads::with_cache(|cache| heap::alloc_zeroed(cache, layout))
+    })
 }
 
 pub fn heap_malloc_aligned(size: usize, align: usize) -> *mut u8 {
@@ -530,23 +538,22 @@ pub fn heap_malloc_aligned(size: usize, align: usize) -> *mut u8 {
     let Ok(layout) = Layout::from_size_align(req, eff_align) else {
         return core::ptr::null_mut();
     };
-    // SAFETY: `req > 0` and `eff_align` is a valid power of two.
-    unsafe { alloc::alloc::alloc(layout) }
+    crate::threads::with_cache(|cache| heap::alloc(cache, layout))
 }
 
 pub unsafe fn heap_free(ptr: *mut u8) {
     if ptr.is_null() {
         return;
     }
-    // SAFETY: `ptr` came from `heap_malloc` (`silica_rt::HEAP`).
-    unsafe { silica_rt::mem::heap_free(ptr) };
+    // SAFETY: `ptr` came from `heap_malloc`, and is the caller's to free.
+    crate::threads::with_cache(|cache| unsafe { heap::free(cache, ptr) });
 }
 
 pub unsafe fn heap_usable_size(ptr: *mut u8) -> usize {
     if ptr.is_null() {
         return 0;
     }
-    silica_rt::mem::heap_usable_size(ptr)
+    heap::usable_size(ptr)
 }
 
 pub unsafe fn heap_realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
@@ -558,24 +565,10 @@ pub unsafe fn heap_realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
         unsafe { heap_free(ptr) };
         return core::ptr::null_mut();
     }
-    let old_usable = silica_rt::mem::heap_usable_size(ptr);
-    if old_usable == 0 {
-        return core::ptr::null_mut();
-    }
-    if new_size <= old_usable && (old_usable <= 64 || new_size > old_usable / 2) {
-        return ptr;
-    }
-    let new_ptr = heap_malloc(new_size);
-    if new_ptr.is_null() {
-        return core::ptr::null_mut();
-    }
-    let copy_len = old_usable.min(new_size);
-    // SAFETY: disjoint non-null allocations of at least `copy_len` bytes.
-    unsafe {
-        core::ptr::copy_nonoverlapping(ptr, new_ptr, copy_len);
-        heap_free(ptr);
-    }
-    new_ptr
+    c_layout(new_size).map_or(core::ptr::null_mut(), |layout| {
+        // SAFETY: `ptr` came from `heap_malloc`, and is the caller's to give up.
+        crate::threads::with_cache(|cache| unsafe { heap::realloc(cache, ptr, layout) })
+    })
 }
 
 pub fn anon_alloc(size: usize) -> Result<*mut u8, i32> {
@@ -596,9 +589,8 @@ pub fn anon_free(ptr: *mut u8, size: usize) -> Result<(), i32> {
     if ptr.is_null() || size == 0 {
         return Ok(());
     }
-    // SAFETY: `ptr` was allocated from `silica_rt::HEAP` in `anon_alloc`; `heap_free`
-    // frees unsized allocations in O(1) without an auxiliary metadata list.
-    unsafe { silica_rt::mem::heap_free(ptr) };
+    // SAFETY: `ptr` came from `anon_alloc`, which is the same heap.
+    unsafe { heap_free(ptr) };
     Ok(())
 }
 
