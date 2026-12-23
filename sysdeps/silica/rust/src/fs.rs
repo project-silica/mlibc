@@ -928,9 +928,8 @@ fn read_file_at(f: &mut File, pos: &mut u64, bulk: &mut Option<Memory>, out: &mu
             if bulk.is_none() {
                 *bulk = Memory::new(BULK_BITS).ok();
             }
-            if let Some(mem) = bulk.as_ref()
-                && let Some(frame) = lend_cap(mem.frame(), Rights(Rights::READ.0 | Rights::WRITE.0))
-            {
+            if let Some(mem) = bulk.as_ref() {
+                let frame = Handle::mint(mem.frame(), Rights(Rights::READ.0 | Rights::WRITE.0), 0);
                 let n = rem.min(mem.len());
                 let got = (f.read_frame(*pos, frame, 0, n as u32).map_err(file_error)?.read as usize).min(n);
                 if got == 0 {
@@ -975,9 +974,8 @@ fn write_file_at(f: &mut File, pos: &mut u64, flags: i32, bulk: &mut Option<Memo
             if bulk.is_none() {
                 *bulk = Memory::new(BULK_BITS).ok();
             }
-            if let Some(mem) = bulk.as_ref()
-                && let Some(frame) = lend_cap(mem.frame(), Rights::READ)
-            {
+            if let Some(mem) = bulk.as_ref() {
+                let frame = Handle::mint(mem.frame(), Rights::READ, 0);
                 let n = rem.min(mem.len());
                 mem.shared().write_bytes(0, &bytes[done..done + n]);
                 let w = (f.write_frame(*pos, frame, 0, n as u32).map_err(file_error)?.written as usize).min(n);
@@ -1129,7 +1127,7 @@ pub fn copy(from: i32, to: i32) -> Result<u64, i32> {
         // One of the two at a time: another thread may copy the other way.
         let got = match &mut *from.lock() {
             Obj::File { f, pos, lock, .. } => {
-                let frame = lend_cap(mem.frame(), Rights(Rights::READ.0 | Rights::WRITE.0)).ok_or(EMFILE)?;
+                let frame = Handle::mint(mem.frame(), Rights(Rights::READ.0 | Rights::WRITE.0), 0);
                 let got = f.read_frame(*pos, frame, 0, want).map_err(file_error)?.read.min(want);
                 lock.kept()?;
                 *pos += u64::from(got);
@@ -1147,7 +1145,7 @@ pub fn copy(from: i32, to: i32) -> Result<u64, i32> {
                 }
                 let mut put = 0;
                 while put < got {
-                    let frame = lend_cap(mem.frame(), Rights::READ).ok_or(EMFILE)?;
+                    let frame = Handle::mint(mem.frame(), Rights::READ, 0);
                     let n = f.write_frame(*pos, frame, put, got - put).map_err(file_error)?.written;
                     if n == 0 {
                         return Err(ENOSPC);
