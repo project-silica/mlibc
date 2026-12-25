@@ -66,7 +66,7 @@ int32_t __silica_sys_thread_spawn(
 	int32_t *tid_out
 );
 void __silica_sys_threads_reap(void);
-void __silica_sys_threads_reap_wait(void);
+void __silica_sys_thread_joined(int32_t tid);
 _Noreturn void __silica_sys_thread_exit(void);
 int32_t __silica_sys_main_stack_info(void **stack_base_out, size_t *stack_size_out);
 int32_t __silica_sys_futex_wait(int32_t *word, int32_t expected, int32_t has_timeout, int64_t secs, int64_t nanos);

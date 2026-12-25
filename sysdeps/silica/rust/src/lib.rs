@@ -361,8 +361,8 @@ pub extern "C" fn __silica_sys_threads_reap() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn __silica_sys_threads_reap_wait() {
-    threads::reap_dead(true)
+pub extern "C" fn __silica_sys_thread_joined(tid: i32) {
+    threads::reap_joined(tid)
 }
 
 #[unsafe(no_mangle)]

@@ -246,31 +246,28 @@ pub fn tcb_set(tp_ptr: *mut c_void) -> i32 {
     0
 }
 
-pub fn reap_dead(wait_parked: bool) {
+pub fn reap_joined(tid: i32) {
+    while LIVE_MAP.lock().iter().any(|(t, ..)| *t == tid) {
+        sys::yield_now();
+    }
+    reap_dead(true);
+}
+
+pub fn reap_dead(wait: bool) {
     let mut ready = Vec::new();
     {
         let mut dead = DEAD.lock();
         let mut i = 0;
         while i < dead.len() {
             let rec = unsafe { &*dead[i].0 };
-            if !rec.ready_to_reap.load(Ordering::Acquire) {
+            let gone =
+                || rec.ready_to_reap.load(Ordering::Acquire) && rec.exited.load(Ordering::Acquire);
+            while wait && !gone() {
+                sys::yield_now();
+            }
+            if !gone() {
                 i += 1;
                 continue;
-            }
-            if let Some(t) = &rec.thread {
-                let parked = || {
-                    sys::inspect_thread(t.cap())
-                        .is_ok_and(|info| info.state == sys::THREAD_RECEIVING)
-                };
-                if !parked() {
-                    if !wait_parked {
-                        i += 1;
-                        continue;
-                    }
-                    while !parked() {
-                        sys::yield_now();
-                    }
-                }
             }
             ready.push(dead.swap_remove(i));
         }
@@ -381,17 +378,19 @@ pub fn serve_the_others() {
 
 pub fn thread_exit() -> ! {
     let rec = me();
-    with_cache(heap::flush);
-    LIVE_MAP.lock().retain(|(t, ..)| *t != rec.tid);
-    rec.exited.store(true, Ordering::Release);
+    let note = rec.note.cap();
+    {
+        let mut dead = DEAD.lock();
+        if rec.thread.is_some() {
+            dead.push(OwnedRec(rec as *const Record as *mut Record));
+        }
+        LIVE_MAP.lock().retain(|(t, ..)| *t != rec.tid);
+    }
     if LIVE_THREADS.fetch_sub(1, Ordering::AcqRel) == 1 {
         silica_rt::exit(0);
     }
-    let note = rec.note.cap();
-    if rec.thread.is_some() {
-        DEAD.lock()
-            .push(OwnedRec(rec as *const Record as *mut Record));
-    }
+    with_cache(heap::flush);
+    rec.exited.store(true, Ordering::Release);
     loop {
         let _ = sys::recv(note, Wait::Forever);
     }

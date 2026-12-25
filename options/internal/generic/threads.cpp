@@ -10,7 +10,7 @@
 #include <mlibc/threads.hpp>
 
 #if defined(__silica__)
-extern "C" void __silica_sys_threads_reap_wait(void);
+extern "C" void __silica_sys_thread_joined(int tid);
 #endif
 #include <mlibc/tcb.hpp>
 #include <mlibc/time-helpers.hpp>
@@ -181,9 +181,12 @@ int thread_join(struct __mlibc_thread_data *thread, void *ret) {
 		*reinterpret_cast<int *>(ret) = tcb->returnValue.integer;
 
 	// Nobody needs the TCB any more: it goes once the thread has left it.
+#if defined(__silica__)
+	int tid = tcb->tid;
+#endif
 	__atomic_store_n(&tcb->isJoinable, 0, __ATOMIC_RELEASE);
 #if defined(__silica__)
-	__silica_sys_threads_reap_wait();
+	__silica_sys_thread_joined(tid);
 #endif
 
 	return 0;
