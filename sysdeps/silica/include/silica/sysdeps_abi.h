@@ -9,17 +9,16 @@
 extern "C" {
 #endif
 
-/* What __silica_sys_stat is asked about. */
 #define STAT_TARGET_PATH    1
 #define STAT_TARGET_FD      2
 #define STAT_TARGET_FD_PATH 3
 
 struct silica_stat_abi {
-	uint64_t volume; /* st_dev */
-	uint64_t id;     /* st_ino */
+	uint64_t volume;
+	uint64_t id;
 	uint64_t size;
 	uint64_t modified_ns;
-	uint32_t kind;   /* S_IF* */
+	uint32_t kind;
 	int32_t readonly;
 };
 
@@ -31,10 +30,8 @@ struct silica_pollfd_abi {
 	int16_t revents;
 };
 
-/* Capability-scoped dynamic library loader (silica.pkg.Loader) */
 int32_t __silica_sys_loader_open(const char *soname, size_t len, int32_t *fd_out);
 
-/* Core process, logging, clocks, entropy */
 void __silica_sys_log(const char *msg, size_t len);
 _Noreturn void __silica_sys_exit(int32_t status);
 void __silica_sys_yield(void);
@@ -46,7 +43,6 @@ int32_t __silica_sys_getentropy(void *buf, size_t len);
 uint64_t __silica_sys_num_cpus(void);
 uint64_t __silica_sys_mem_available(void);
 
-/* Memory (backed by process Untyped + Frame mapping, W^X enforced) */
 void *__silica_sys_malloc(size_t size);
 void *__silica_sys_malloc_aligned(size_t size, size_t align);
 void __silica_sys_free(void *ptr);
@@ -57,7 +53,6 @@ int32_t __silica_sys_vm_unmap(void *ptr, size_t size);
 int32_t __silica_sys_vm_protect(void *ptr, size_t size, int32_t prot);
 int32_t __silica_sys_vm_madvise(void *ptr, size_t size, int32_t advice);
 
-/* Threads, TLS/TCB, futex */
 int32_t __silica_sys_tcb_set(void *tp);
 int32_t __silica_sys_thread_spawn(
 	void (*enter)(void *, void *, void *),
@@ -70,8 +65,8 @@ int32_t __silica_sys_thread_spawn(
 	size_t stack_alloc_len,
 	int32_t *tid_out
 );
-void __silica_sys_threads_reap(void); /* takes back the memory of threads that ended */
-void __silica_sys_threads_reap_wait(void); /* blocks until exited threads park and reclaims them */
+void __silica_sys_threads_reap(void);
+void __silica_sys_threads_reap_wait(void);
 _Noreturn void __silica_sys_thread_exit(void);
 int32_t __silica_sys_main_stack_info(void **stack_base_out, size_t *stack_size_out);
 int32_t __silica_sys_futex_wait(int32_t *word, int32_t expected, int32_t has_timeout, int64_t secs, int64_t nanos);
@@ -89,10 +84,6 @@ int32_t __silica_sys_thread_setname(int32_t tid, const char *name);
 int32_t __silica_sys_thread_getname(int32_t tid, char *buf, size_t len);
 void __silica_sys_cpu_features(uint64_t out[4]);
 
-/* Children of this program's. The list of actions is applied in its order to
- * a table of the caller's descriptors: 1 closes `fd`, 2 makes it what `from`
- * is, 3 opens `path` there with `flags`, 4 goes to the directory `path`.
- * With `search`, a list of directories as in PATH, `name` is looked for there. */
 struct silica_spawn_action {
 	int32_t kind;
 	int32_t fd;
@@ -105,7 +96,6 @@ int32_t __silica_sys_spawn(const char *name, const char *search, const char *con
 int32_t __silica_sys_waitpid(int32_t pid, int32_t flags, int32_t *status, int32_t *ended);
 int32_t __silica_sys_native_may_run(const uint8_t *path, size_t len);
 
-/* Capability-scoped filesystem and descriptors */
 int32_t __silica_sys_openat(int32_t dirfd, const char *path, int32_t flags, uint32_t mode, int32_t *fd_out);
 int32_t __silica_sys_read(int32_t fd, void *buf, size_t count, ssize_t *out);
 int32_t __silica_sys_pread(int32_t fd, void *buf, size_t count, int64_t offset, ssize_t *out);
@@ -131,7 +121,6 @@ int32_t __silica_sys_getcwd(char *buf, size_t size);
 int32_t __silica_sys_chdir(const char *path);
 int32_t __silica_sys_pipe(int32_t fds[2], int32_t flags);
 
-/* Capability-scoped networking and polling */
 int32_t __silica_sys_socket(int32_t family, int32_t type, int32_t protocol, int32_t *fd_out);
 int32_t __silica_sys_bind(int32_t fd, const void *addr, uint32_t addrlen);
 int32_t __silica_sys_listen(int32_t fd, int32_t backlog);
@@ -160,4 +149,4 @@ int32_t __silica_sys_inet_configured(int32_t *ipv4, int32_t *ipv6);
 }
 #endif
 
-#endif /* _SILICA_SYSDEPS_ABI_H */
+#endif

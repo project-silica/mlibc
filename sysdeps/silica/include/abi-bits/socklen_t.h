@@ -3,4 +3,4 @@
 
 typedef unsigned int socklen_t;
 
-#endif /* _ABIBITS_SOCKLEN_T_H */
+#endif

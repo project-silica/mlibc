@@ -13,7 +13,6 @@ silica-accel = { path = "../../../../kernel/accel" }
 
 [workspace]
 
-# One object with these functions and nothing else in it.
 [profile.release]
 opt-level = 3
 panic = "abort"

@@ -5,4 +5,4 @@ typedef struct {
 	unsigned long __sig[1];
 } sigset_t;
 
-#endif /* _ABIBITS_SIGSET_T_H */
+#endif

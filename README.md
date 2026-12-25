@@ -48,9 +48,9 @@ The type of library to be built (static, shared, or both) is controlled by meson
 
 We also support building with `-Db_sanitize=undefined` to use UBSan inside mlibc. Note that this does not enable UBSan for external applications which link against `libc.so`, but it can be useful during development to detect internal bugs (e.g when adding new sysdeps).
 
-## Running pre-commit hooks
+## Formatting
 
-To format your code before submitting a PR, you should install [`pre-commit`](https://pre-commit.com/). Then do `pre-commit install` to install the git hook which runs each time you commit. Alternatively, you can do `pre-commit run -a` to manually format all files.
+Before submitting a PR, format each C and C++ file you changed under `sysdeps/managarm` and `sysdeps/demo` with `clang-format-19 -i`. The `pre-commit` workflow checks them.
 
 ## Running Tests
 

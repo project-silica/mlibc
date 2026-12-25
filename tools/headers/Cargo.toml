@@ -1,0 +1,6 @@
+[package]
+name = "headers"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Compares mlibc's headers with another libc's, and generates bindings and system call tables from headers."

@@ -1,6 +1,3 @@
-/* Dynamic PIE startup (Scrt1.o) for aarch64-projectsilica-silica.
- * Entered by ld-silica.so with x0 = SysV entry stack (argc/argv/envp/auxv).
- */
 .section .text
 .global _start
 .type _start, @function

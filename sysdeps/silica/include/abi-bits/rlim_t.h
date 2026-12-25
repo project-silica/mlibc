@@ -5,4 +5,4 @@
 
 typedef __mlibc_uint64 rlim_t;
 
-#endif /* _ABIBITS_RLIM_T_H */
+#endif

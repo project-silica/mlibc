@@ -33,7 +33,6 @@ struct cmsghdr {
 }
 #endif
 
-/* The families are the versions of the protocol. */
 #define AF_UNSPEC 0
 #define AF_INET   4
 #define AF_INET6  6
@@ -43,12 +42,11 @@ struct cmsghdr {
 #define PF_INET6  AF_INET6
 #endif
 
-#define SOCK_STREAM   1 /* silica.net.Tcp */
-#define SOCK_DGRAM    2 /* silica.net.Udp */
+#define SOCK_STREAM   1
+#define SOCK_DGRAM    2
 #define SOCK_NONBLOCK O_NONBLOCK
 #define SOCK_CLOEXEC  O_CLOEXEC
 
-/* A level below 256 is a protocol's number. */
 #define SOL_SOCKET    256
 #define SO_ACCEPTCONN 1
 #define SO_DOMAIN     2
@@ -68,7 +66,6 @@ struct cmsghdr {
 #define MSG_PEEK     0x1
 #define MSG_DONTWAIT 0x2
 #define MSG_WAITALL  0x4
-/* Writing to a closed connection is an error and never a signal. */
 #define MSG_NOSIGNAL 0x8
 #define MSG_TRUNC    0x10
 #define MSG_CTRUNC   0x20
@@ -77,4 +74,4 @@ struct cmsghdr {
 #define SHUT_WR   2
 #define SHUT_RDWR 3
 
-#endif /* _ABIBITS_SOCKET_H */
+#endif

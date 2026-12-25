@@ -8,10 +8,9 @@
 #define POLLHUP  0x10
 #define POLLNVAL 0x20
 
-/* A stream has one band. */
 #define POLLRDNORM POLLIN
 #define POLLRDBAND POLLPRI
 #define POLLWRNORM POLLOUT
 #define POLLWRBAND POLLOUT
 
-#endif /* _ABIBITS_POLL_H */
+#endif

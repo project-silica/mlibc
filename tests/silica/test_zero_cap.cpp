@@ -29,10 +29,9 @@ void check(const char *name, bool ok) {
 		g_failed = g_check_idx;
 }
 
-} // namespace
+}
 
 int main() {
-	/* 1. Filesystem completely unreachable */
 	DIR *root = opendir("/");
 	int entries = 0;
 	if (root) {
@@ -68,7 +67,6 @@ int main() {
 	}
 	check("no filesystem path reachable without grants", all_fs_blocked);
 
-	/* 2. Networking completely unreachable */
 	errno = 0;
 	check("IPv4 TCP socket refused with EACCES", socket(AF_INET, SOCK_STREAM, 0) == -1 && errno == EACCES);
 	errno = 0;
@@ -84,11 +82,9 @@ int main() {
 		freeaddrinfo(ai);
 	check("DNS lookup for remote host refused without dns cap", gai != 0);
 
-	/* 3. Dynamic loader unreachable without loader/dir capability */
 	check("dlopen(libplugin.so) refused without loader cap", dlopen("libplugin.so", RTLD_NOW) == nullptr);
 	check("dlopen(/work/libdirplugin.so) refused without dir cap", dlopen("/work/libdirplugin.so", RTLD_NOW) == nullptr);
 
-	/* 4. Other processes completely unreachable */
 	errno = 0;
 	check("kill(1, 0) refused with ENOSYS", kill(1, 0) == -1 && errno == ENOSYS);
 	errno = 0;

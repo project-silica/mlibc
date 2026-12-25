@@ -21,7 +21,7 @@ jobs:
           apt-get install -y meson ninja-build qemu-user \
                              python3-setuptools python3-jsonschema \
                              python3-pip abigail-tools git rsync wget file
-          pip install --break-system-packages -U xbstrap pyexpect
+          pip install --break-system-packages -U xbstrap
 
       - name: Checkout base branch
         if: ${{ github.base_ref }}
@@ -125,9 +125,8 @@ jobs:
           )
       - name: Compare
         run: |
-          # TODO(arsen): does this require handling for version suffixes?
           set -e +x
-          exec 2>&1 # work around GHA foolishly decoupling stdout and stderr
+          exec 2>&1
 
           exitcode=0
           git -C mlibc-branch show -s --format=%s | grep -q abi-break || \

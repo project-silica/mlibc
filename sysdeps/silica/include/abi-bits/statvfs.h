@@ -21,4 +21,4 @@ struct statvfs {
 	unsigned long f_namemax;
 };
 
-#endif /* _ABIBITS_STATVFS_H */
+#endif

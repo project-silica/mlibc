@@ -96,7 +96,6 @@ struct NonTrivialTls {
 };
 thread_local NonTrivialTls g_tl_obj;
 
-// Deliberate fault continuation test (<silica/fault.h>)
 std::atomic<uintptr_t> g_fault_expected_addr{0};
 std::atomic<uintptr_t> g_fault_resume_ip{0};
 std::atomic<int> g_fault_caught{0};
@@ -177,9 +176,6 @@ bool test_jit_rw_to_rx() {
 	return ok;
 }
 
-/* Wave 1: Concurrent atomic mprotect on a 2 MiB region — reader continuously
- * reads page 0 while writer splits page 1 (offset 4096) across RW/RX/PROT_NONE
- * 200 times. Under the old Unmap+Map model, this crashed immediately. */
 bool test_concurrent_atomic_mprotect() {
 	const size_t sz = 2 * 1024 * 1024;
 	auto *base = static_cast<uint8_t *>(mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -214,9 +210,6 @@ bool test_concurrent_atomic_mprotect() {
 	return ok.load(std::memory_order_acquire) && mprot_ok && intact;
 }
 
-/* Wave 1: Sparse 4 GiB WebAssembly-style PROT_NONE guard cage touching 24
- * widely spaced pages (each in its own 128 MiB window, requiring >48 L0/L1
- * page tables -> exceeds default 30-page AddressSpace pool, triggering Grow). */
 bool test_sparse_wasm_cage_grow() {
 	const size_t cage_sz = 4ULL * 1024 * 1024 * 1024;
 	auto *cage = static_cast<uint8_t *>(mmap(nullptr, cage_sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -240,7 +233,6 @@ bool test_sparse_wasm_cage_grow() {
 	return ok;
 }
 
-/* Wave 1: Extended fault handler (`silica_fault_handle_ex`) redirecting IP + ARG0. */
 static std::atomic<uintptr_t> g_ex_resume_ip{0};
 static std::atomic<uintptr_t> g_ex_expected_addr{0};
 
@@ -420,11 +412,10 @@ bool test_loopback_udp(int family) {
 	return ok;
 }
 
-} // namespace
+}
 
 int main() {
 	try {
-		/* 1. Startup, identity, STL */
 		check("global C++ constructor ran", g_global_ctor_ran == 1);
 		struct utsname uts{};
 		check("uname reports Silica", uname(&uts) == 0 && std::strcmp(uts.sysname, "Silica") == 0);
@@ -436,7 +427,6 @@ int main() {
 		m["silica"] = sum;
 		check("STL vector/sort/unordered_map", v[0] == 1 && v[4] == 5 && m["silica"] == 15);
 
-		/* 2. C++ exception unwinding + RAII via libunwind + dl_iterate_phdr */
 		int unwound = 0;
 		std::string caught;
 		try {
@@ -446,8 +436,6 @@ int main() {
 		}
 		check("C++ throw/catch + RAII stack unwinding", unwound == 1 && caught == "silica-unwind-ok");
 
-		/* 3. std::thread, mutex, condvar, non-trivial thread_local destructors (__cxa_thread_atexit),
-		 *    C++20 futex-backed std::atomic::wait & std::counting_semaphore */
 		std::mutex mu;
 		std::condition_variable cv;
 		int shared_count = 0;
@@ -464,7 +452,6 @@ int main() {
 					if (g_tl_obj.id == 1000 + t)
 						tl_ok.fetch_add(1, std::memory_order_relaxed);
 				}
-				// Verify worker-thread exceptions work too
 				try {
 					throw std::logic_error("worker-exc");
 				} catch (const std::logic_error &) {
@@ -497,7 +484,6 @@ int main() {
 		check("non-trivial C++ thread_local destructors ran (__cxa_thread_atexit)",
 			g_tl_dtors.load(std::memory_order_acquire) == 3);
 
-		/* Post-join thread resource reclamation loop */
 		int reclaim_ok = 0;
 		for (int i = 0; i < 32; i++) {
 			std::thread w([&]() { reclaim_ok++; });
@@ -505,7 +491,6 @@ int main() {
 		}
 		check("32 sequential threads join and reclaim resources", reclaim_ok == 32);
 
-		/* 4. Dynamic loading (ld-silica.so + dlopen via Loader & granted dir + ASLR + hostile W^X DSO) */
 		void *plug = dlopen("libplugin.so", RTLD_NOW);
 		check("dlopen(libplugin.so) via silica.pkg.Loader", plug != nullptr);
 		if (plug) {
@@ -546,13 +531,11 @@ int main() {
 			check("dlsym dirplugin_mul returns 42", d_mul && d_mul(6, 7) == 42);
 		}
 
-		/* Security attacks on dynamic loader */
 		void *badwx = dlopen("/work/libbadwx.so", RTLD_NOW);
 		check("dlopen rejects hostile W^X DSO cleanly without crashing", badwx == nullptr && dlerror() != nullptr);
 		void *missing = dlopen("ungranted_missing.so", RTLD_NOW);
 		check("dlopen fails closed on ungranted SONAME", missing == nullptr);
 
-		/* 5. Memory allocation, alignment, MAP_FIXED bounds, W^X, & JIT RW->RX */
 		void *aligned64k = aligned_alloc(65536, 65536);
 		check("aligned_alloc(65536) succeeds with exact alignment",
 			aligned64k != nullptr && (reinterpret_cast<uintptr_t>(aligned64k) & 65535) == 0);
@@ -572,7 +555,6 @@ int main() {
 		check("sparse 4 GiB Wasm PROT_NONE cage grows AddressSpace page tables", test_sparse_wasm_cage_grow());
 		check("_SC_OPEN_MAX raised to 8192 for browser workloads", sysconf(_SC_OPEN_MAX) == 8192);
 
-		/* 6. Time & randomness */
 		auto t0 = std::chrono::steady_clock::now();
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
 		auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -589,7 +571,6 @@ int main() {
 			getrandom(gr1, sizeof(gr1), 0) == 512 && getrandom(gr2, sizeof(gr2), 0) == 512 &&
 			std::memcmp(gr1, gr2, sizeof(gr1)) != 0);
 
-		/* 7. Networking (dual-stack TCP/UDP + localhost v4/v6 + getnameinfo without /etc/hosts) */
 		check("loopback IPv4 TCP + poll", test_loopback_tcp(AF_INET));
 		check("loopback IPv6 TCP + poll", test_loopback_tcp(AF_INET6));
 		check("loopback IPv4 UDP + poll", test_loopback_udp(AF_INET));
@@ -627,7 +608,6 @@ int main() {
 		check("getnameinfo(192.0.2.1) falls back cleanly to numeric",
 			gni_ext == 0 && std::strcmp(hbuf, "192.0.2.1") == 0 && std::strcmp(sbuf, "443") == 0);
 
-		/* 8. Silica-native fault continuation (<silica/fault.h>), CPU features (<silica/cpu.h>), & deleted POSIX ENOSYS */
 		{
 			uint64_t cf[4] = {0, 0, 0, 0};
 			__silica_cpu_features(cf);
@@ -636,7 +616,6 @@ int main() {
 			check("aarch64 CPU features report FEAT_LSE + AES + SHA256 + CRC32",
 				silica_aarch64_has_lse() && silica_aarch64_has_aes() &&
 				silica_aarch64_has_sha256() && silica_aarch64_has_crc32());
-			/* Exercise lazy FP/NEON across threads and syscalls */
 			double fp_a = 1.5, fp_b = 2.25;
 			std::thread fp_t([&] {
 				volatile double acc = 0.0;
@@ -665,7 +644,6 @@ int main() {
 		errno = 0;
 		check("fork returns ENOSYS", fork() == -1 && errno == ENOSYS);
 
-		/* 9. Capability-scoped FS, no ambient /tmp or /etc, timed flock, & live revocation */
 		std::error_code tmp_ec;
 		auto tmp_p = std::filesystem::temp_directory_path(tmp_ec);
 		check("std::filesystem::temp_directory_path fails without TMPDIR (no /tmp)",
@@ -701,7 +679,6 @@ int main() {
 			check("silica_flock_timed acquires and releases lock", lock_ok);
 		}
 		{
-			/* Wave 4A: shared lock succeeds on RO grant; exclusive lock fails EACCES. */
 			int rfd = open("/ro/readme.txt", O_RDONLY);
 			bool ro_sh_ok = rfd >= 0 && flock(rfd, LOCK_SH | LOCK_NB) == 0;
 			bool ro_ex_denied = false;
@@ -715,7 +692,6 @@ int main() {
 			check("Wave 4A: flock(LOCK_EX) fails EACCES on RO grant", ro_ex_denied);
 		}
 		{
-			/* Wave 4A: POSIX fcntl byte-range advisory locks (SQLite WAL lock bytes). */
 			int f1 = open("/work/cxx_out.txt", O_RDWR);
 			int f2 = open("/work/cxx_out.txt", O_RDWR);
 			bool br_ok = false;
@@ -723,25 +699,22 @@ int main() {
 				struct flock fl{};
 				fl.l_type = F_WRLCK;
 				fl.l_whence = SEEK_SET;
-				fl.l_start = 0x40000001; /* RESERVED byte */
+				fl.l_start = 0x40000001;
 				fl.l_len = 1;
 				bool r1 = fcntl(f1, F_SETLK, &fl) == 0;
 				struct flock fl2{};
 				fl2.l_type = F_RDLCK;
 				fl2.l_whence = SEEK_SET;
-				fl2.l_start = 0x40000002; /* SHARED range */
+				fl2.l_start = 0x40000002;
 				fl2.l_len = 510;
 				bool r2 = fcntl(f2, F_SETLK, &fl2) == 0;
-				/* Conflicting exclusive lock on SHARED range from f1 must fail EAGAIN. */
 				struct flock conflict = fl2;
 				conflict.l_type = F_WRLCK;
 				errno = 0;
 				bool r3 = (fcntl(f1, F_SETLK, &conflict) != 0 && (errno == EAGAIN || errno == EACCES));
-				/* F_GETLK probe reports conflict on SHARED range. */
 				struct flock probe = fl2;
 				probe.l_type = F_WRLCK;
 				bool r4 = (fcntl(f1, F_GETLK, &probe) == 0 && probe.l_type != F_UNLCK);
-				/* Unlock f2 and retry f1 exclusive lock -> succeeds! */
 				fl2.l_type = F_UNLCK;
 				bool r5 = fcntl(f2, F_SETLK, &fl2) == 0;
 				bool r6 = fcntl(f1, F_SETLK, &conflict) == 0;
@@ -752,7 +725,6 @@ int main() {
 			check("Wave 4A: fcntl(F_SETLK/F_GETLK) SQLite byte-range locks", br_ok);
 		}
 		{
-			/* Wave 4D: TCP & UDP setsockopt/getsockopt backed by netd v2/v3 options. */
 			int ts = socket(AF_INET, SOCK_STREAM, 0);
 			int us = socket(AF_INET, SOCK_DGRAM, 0);
 			bool opts_ok = false;
@@ -783,7 +755,6 @@ int main() {
 			check("realpath(/work/..) fails EACCES", realpath("/work/..", rp) == nullptr && errno == EACCES);
 		}
 
-		/* Signal parent to revoke /work live, then verify immediate EACCES */
 		{
 			std::ofstream rdy("/work/ready");
 			rdy << "ready\n";
@@ -804,7 +775,6 @@ int main() {
 		}
 		check("live revocation of /work immediately returns EACCES", saw_revoked);
 
-		/* /ro must still work after /work is revoked */
 		{
 			std::ifstream in("/ro/readme.txt");
 			std::string line;

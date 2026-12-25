@@ -9,4 +9,4 @@ struct utsname {
 	char machine[64];
 };
 
-#endif /* _ABIBITS_UTSNAME_H */
+#endif

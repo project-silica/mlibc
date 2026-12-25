@@ -11,23 +11,23 @@ jobs:
     name: check / pre-merge
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: mlibc
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: project-silica/idl
           ref: 23e639dc00136cb050c24caea7d2e84292e06f22
           path: idl
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: project-silica/kernel
           ref: 54ab104034625b250574c3ee0782524e633ff57e
           path: kernel
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: project-silica/system
           ref: 0eccdc71c68744c27c13f8635fca0f6a0bb8cba0
@@ -40,3 +40,7 @@ jobs:
           export RUSTUP_TOOLCHAIN=1.100.1
           cargo test --locked --offline --manifest-path tools/build-sysroot/Cargo.toml
           cargo test --locked --offline --manifest-path sysdeps/silica/rust/Cargo.toml --test directory_grants --test command_record
+  rules:
+    uses: project-silica/.github/.github/workflows/rules.yml@main
+    with:
+      paths: sysdeps/silica tools tests/silica tests/wrap.c README.silica.md

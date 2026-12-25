@@ -18,4 +18,4 @@ ssize_t getrandom(void *__buffer, size_t __length, unsigned int __flags);
 }
 #endif
 
-#endif /* _SYS_RANDOM_H */
+#endif

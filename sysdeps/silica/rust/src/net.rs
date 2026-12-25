@@ -1,6 +1,3 @@
-//! Capability-scoped dual-stack TCP & UDP sockets, DNS resolution, and
-//! 0%-CPU `poll()` over `silica.net.{Tcp,Udp,Dns}`.
-
 use crate::fs::{self, Obj};
 use crate::native::process_info;
 use crate::sync::Lock;
@@ -13,29 +10,24 @@ use silica_net::tcp::{Failure, Read, Reason, Stream, Tcp};
 use silica_net::udp::{
     self, DEFAULT_RING_BITS, Failure as UdpFailure, SockAddr as UdpSockAddr, UdpSocket,
 };
-use silica_protocols::net::dns::{self as dns_proto, Error as DnsError, QueryKind};
-use silica_protocols::net::tcp::{self as tcp_proto, Error as TcpError, SockAddr as TcpSockAddr, TcpOptions, TcpOptionsV2};
-use silica_protocols::net::udp::{Error as UdpError, UdpOptions};
 use silica_pkg::app::{SLOT_DNS, SLOT_TCP};
 use silica_proc::Grant;
-use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
+use silica_protocols::net::dns::{self as dns_proto, Error as DnsError, QueryKind};
+use silica_protocols::net::tcp::{
+    self as tcp_proto, Error as TcpError, SockAddr as TcpSockAddr, TcpOptions, TcpOptionsV2,
+};
+use silica_protocols::net::udp::{Error as UdpError, UdpOptions};
 use silica_protocols::scope;
+use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
 use silica_rt::mem::{Object, OwnedObject};
 use silica_rt::slots;
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 
-/// Minimum and maximum memory sizes lent to `netd` for TCP streams:
-/// 1 MiB (16 connections of 64 KiB) up to 8 MiB (128 connections of 64 KiB).
 const MIN_MEMORY_BITS: u8 = 20;
 const MAX_MEMORY_BITS: u8 = 23;
 
-/// Maximum concurrent in-flight `silica.net.Dns` queries per process.
 const DNS_INFLIGHT_LIMIT: u32 = 24;
 
-/// Notification bit layout on the shared `NET_NOTE`:
-/// - bit 0: internal `wake_pollers()` wakeups (pipes, threads)
-/// - bit 1: holder-paid `UdpSocket` RX readiness
-/// - bits 2..63: `Tcp::on(..., first = 2, restarted = 0)`
 const WAKE_BIT: u64 = 1 << 0;
 const UDP_READY_BIT: u64 = 1 << 1;
 const TCP_FIRST_BIT: u32 = 2;
@@ -104,7 +96,6 @@ impl NetAddr {
             out[8..].copy_from_slice(&self.lo.to_be_bytes());
             out
         } else {
-            // IPv4-mapped IPv6 `::ffff:a.b.c.d` when writing an IPv4 address to an AF_INET6 socket.
             let v4 = self.v4_be_bytes();
             [
                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, v4[0], v4[1], v4[2], v4[3],
@@ -174,7 +165,10 @@ impl Default for SockOpts {
             sndbuf_bytes: 32 * 1024,
             ttl: 64,
             only_v6: false,
-            linger: linger { l_onoff: 0, l_linger: 0 },
+            linger: linger {
+                l_onoff: 0,
+                l_linger: 0,
+            },
         }
     }
 }
@@ -205,7 +199,11 @@ impl SockOpts {
             ipv6_only: self.only_v6,
             dscp_tos: 0,
             user_timeout_ms: 0,
-            linger_s: if self.linger.l_onoff != 0 { self.linger.l_linger } else { -1 },
+            linger_s: if self.linger.l_onoff != 0 {
+                self.linger.l_linger
+            } else {
+                -1
+            },
             dont_fragment: false,
             ecn: false,
         }
@@ -280,8 +278,6 @@ impl Wake {
 static NET_NOTE: Lock<Option<Wake>> = Lock::new(None);
 static TCP: Lock<Option<Tcp>> = Lock::new(None);
 static EPOCH: AtomicU32 = AtomicU32::new(0);
-/// Threads in [`poll`]. Each is counted before it looks at anything: what
-/// changes after it looked has to be told to it.
 static POLLERS: AtomicU32 = AtomicU32::new(0);
 static POLLER: AtomicBool = AtomicBool::new(false);
 static DNS_INFLIGHT: AtomicU32 = AtomicU32::new(0);
@@ -308,7 +304,9 @@ impl Drop for Poller {
 fn net_note_cap() -> Result<Cap, i32> {
     let mut n = NET_NOTE.lock();
     if n.is_none() {
-        *n = Some(Wake::Local(Object::new(ObjectType::Notification, 0).map_err(|_| ENOMEM)?));
+        *n = Some(Wake::Local(
+            Object::new(ObjectType::Notification, 0).map_err(|_| ENOMEM)?,
+        ));
     }
     Ok(n.as_ref().unwrap().cap())
 }
@@ -317,12 +315,11 @@ fn existing_net_note() -> Option<Cap> {
     NET_NOTE.lock().as_ref().map(Wake::cap)
 }
 
-/// At startup a child can be supplied its own notification. Its parent
-/// signals bit 0 for standard streams. The rest of the bit layout is
-/// unchanged. Exactly one local poller listens on it at any time.
 pub fn install_wake(cap: Cap) -> Result<(), i32> {
     let mut slot = NET_NOTE.lock();
-    if slot.is_some() { return Err(EINVAL); }
+    if slot.is_some() {
+        return Err(EINVAL);
+    }
     *slot = Some(Wake::Granted(cap));
     Ok(())
 }
@@ -347,9 +344,6 @@ pub fn wake_pollers() {
     }
 }
 
-/// This program's endpoint for the network, or for its names: the grant the
-/// option names, or the one the session gives every application at `slot`. A
-/// command has what its parent gave it and nothing else.
 fn granted(command: usize, option: &str, slot: u64) -> Result<Cap, i32> {
     let cap = match process_info().and_then(crate::command::network) {
         Some(network) => network[command].ok_or(EACCES)?,
@@ -359,7 +353,10 @@ fn granted(command: usize, option: &str, slot: u64) -> Result<Cap, i32> {
             Cap(slots::FIRST_GRANT + named.or_else(app).ok_or(EACCES)?)
         }
     };
-    let endpoint = sys::inspect_slot(slots::SPACE, cap.0).ok().flatten().is_some_and(|i| i.ty == ObjectType::Endpoint);
+    let endpoint = sys::inspect_slot(slots::SPACE, cap.0)
+        .ok()
+        .flatten()
+        .is_some_and(|i| i.ty == ObjectType::Endpoint);
     endpoint.then_some(cap).ok_or(EACCES)
 }
 
@@ -371,25 +368,24 @@ fn dns_cap() -> Result<Cap, i32> {
     granted(1, "dns", SLOT_DNS)
 }
 
-/// The network of a child: it may do what this program may, as a client of the
-/// stack's of its own. With this program's own capability it could end this
-/// program's connections, and see what it looks up.
 pub struct Delegated {
     net: Handle,
     dns: Option<Handle>,
-    /// The stack lets go of all that the child had when this goes.
     _watch: OwnedObject,
 }
 
 impl Delegated {
-    /// `None` if this program has no network.
     pub fn new() -> Result<Option<Delegated>, i32> {
         let Ok(own) = tcp_cap() else { return Ok(None) };
         let refused = |e: CallError<TcpError>| match e {
             CallError::Error(e) => failure(Failure::Refused(e)),
             CallError::Transport(_) => EACCES,
         };
-        let badge = sys::inspect_slot(slots::SPACE, own.0).ok().flatten().ok_or(EACCES)?.badge;
+        let badge = sys::inspect_slot(slots::SPACE, own.0)
+            .ok()
+            .flatten()
+            .ok_or(EACCES)?
+            .badge;
         let watch = OwnedObject::new(ObjectType::Notification, 0).map_err(|_| ENOMEM)?;
         let slot = free_slot().ok_or(EMFILE)?;
         if sys::cap_derive(slots::SPACE, slot, watch.cap(), Rights::READ, 0).is_err() {
@@ -397,19 +393,29 @@ impl Delegated {
             return Err(ENOMEM);
         }
         let mut stack = tcp_proto::Client::<Channel, Handle>::from(Channel::new(own));
-        let net = stack.delegate(scope::of(badge), Handle::new(Cap(slot))).map_err(refused)?.net;
+        let net = stack
+            .delegate(scope::of(badge), Handle::new(Cap(slot)))
+            .map_err(refused)?
+            .net;
         let dns = if scope::has(badge, scope::TCP_DNS) {
             let mut stack = tcp_proto::Client::<Channel, Handle>::from(Channel::new(net.cap()));
             Some(stack.open_dns().map_err(refused)?.resolver)
         } else {
             None
         };
-        Ok(Some(Delegated { net, dns, _watch: watch }))
+        Ok(Some(Delegated {
+            net,
+            dns,
+            _watch: watch,
+        }))
     }
 
     pub fn grants(&self) -> [Grant; 2] {
         let lend = |cap: &Handle| Grant::lend(cap.cap(), Rights(Rights::WRITE.0 | Rights::GRANT.0));
-        [lend(&self.net), self.dns.as_ref().map_or(Grant::none(), lend)]
+        [
+            lend(&self.net),
+            self.dns.as_ref().map_or(Grant::none(), lend),
+        ]
     }
 }
 
@@ -597,13 +603,11 @@ unsafe fn parse_addr(a: *const u8, len: u32) -> Result<NetAddr, i32> {
     if a.is_null() || (len as usize) < 2 {
         return Err(EINVAL);
     }
-    // SAFETY: caller's sockaddr buffer has at least 2 bytes for `sa_family`.
     let family = i32::from(unsafe { (a as *const u16).read_unaligned() });
     if family == AF_INET {
         if (len as usize) < core::mem::size_of::<sockaddr_in>() {
             return Err(EINVAL);
         }
-        // SAFETY: caller's sockaddr_in buffer of `len` bytes.
         let s = unsafe { (a as *const sockaddr_in).read_unaligned() };
         let v4 = u32::from_be_bytes(s.sin_addr.s_addr.to_ne_bytes());
         Ok(NetAddr {
@@ -616,11 +620,9 @@ unsafe fn parse_addr(a: *const u8, len: u32) -> Result<NetAddr, i32> {
         if (len as usize) < core::mem::size_of::<sockaddr_in6>() {
             return Err(EINVAL);
         }
-        // SAFETY: caller's sockaddr_in6 buffer of `len` bytes.
         let s = unsafe { (a as *const sockaddr_in6).read_unaligned() };
         let whole = u128::from_be_bytes(s.sin6_addr.s6_addr);
         let (hi, lo) = ((whole >> 64) as u64, whole as u64);
-        // Unwrap IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to IPv4 wire representation when connecting/sending.
         if hi == 0 && (lo >> 32) == 0xffff {
             let v4 = (lo & 0xffff_ffff) as u32;
             return Ok(NetAddr {
@@ -648,33 +650,33 @@ unsafe fn write_addr(domain: i32, addr: NetAddr, a: *mut u8, max_len: u32, actua
             sin6_family: AF_INET6 as u16,
             sin6_port: addr.port.to_be(),
             sin6_flowinfo: 0,
-            sin6_addr: in6_addr { s6_addr: addr.v6_bytes() },
+            sin6_addr: in6_addr {
+                s6_addr: addr.v6_bytes(),
+            },
             sin6_scope_id: 0,
         };
         let size = core::mem::size_of::<sockaddr_in6>();
         if !a.is_null() && max_len > 0 {
             let n = (max_len as usize).min(size);
-            // SAFETY: caller's output buffer of `max_len` bytes.
             unsafe { core::ptr::copy_nonoverlapping(&raw const s as *const u8, a, n) };
         }
         if !actual_len.is_null() {
-            // SAFETY: caller's length pointer.
             unsafe { actual_len.write(size as u32) };
         }
     } else {
         let s = sockaddr_in {
             sin_family: AF_INET as u16,
             sin_port: addr.port.to_be(),
-            sin_addr: in_addr { s_addr: u32::from_ne_bytes(addr.v4_be_bytes()) },
+            sin_addr: in_addr {
+                s_addr: u32::from_ne_bytes(addr.v4_be_bytes()),
+            },
         };
         let size = core::mem::size_of::<sockaddr_in>();
         if !a.is_null() && max_len > 0 {
             let n = (max_len as usize).min(size);
-            // SAFETY: caller's output buffer of `max_len` bytes.
             unsafe { core::ptr::copy_nonoverlapping(&raw const s as *const u8, a, n) };
         }
         if !actual_len.is_null() {
-            // SAFETY: caller's length pointer.
             unsafe { actual_len.write(size as u32) };
         }
     }
@@ -697,7 +699,6 @@ fn ensure_udp_open(s: &mut Socket, bind: NetAddr) -> Result<(), i32> {
 }
 
 pub unsafe fn bind(fd: i32, a: *const u8, len: u32) -> Result<(), i32> {
-    // SAFETY: forwarded to `parse_addr`.
     let p = unsafe { parse_addr(a, len)? };
     with_sock(&socket_of(fd)?, |s| {
         if s.domain == AF_INET && p.v6 {
@@ -802,7 +803,6 @@ pub unsafe fn accept(fd: i32, a: *mut u8, len: *mut u32, flags: i32) -> Result<i
                 })
                 .unwrap_or_default();
             if !a.is_null() && !len.is_null() {
-                // SAFETY: caller's output buffer and length pointer.
                 let max = unsafe { *len };
                 unsafe { write_addr(domain, peer, a, max, len) };
             }
@@ -887,12 +887,10 @@ fn poll_connect_progress(s: &mut Socket) -> Result<bool, i32> {
         };
         return Ok(true);
     }
-    // The stack signals once when the connection is made, or ends.
     Ok(false)
 }
 
 pub unsafe fn connect(fd: i32, a: *const u8, len: u32) -> Result<(), i32> {
-    // SAFETY: forwarded to `parse_addr`.
     let p = unsafe { parse_addr(a, len)? };
     let f = socket_of(fd)?;
     let (is_udp, nonblocking, timeout) = with_sock(&f, |s| {
@@ -961,13 +959,8 @@ pub unsafe fn connect(fd: i32, a: *const u8, len: u32) -> Result<(), i32> {
     }
 }
 
-/// What a caller may ask of one send or receive; anything else is refused
-/// rather than passed over.
 const MSG_KNOWN: i32 = MSG_PEEK | MSG_DONTWAIT | MSG_WAITALL | MSG_NOSIGNAL;
 
-/// Receive into `out`. With `MSG_WAITALL`, a connection's read goes on until
-/// `out` is full, the peer closes, or it fails with nothing received. Answers how
-/// much was received, and whether a datagram had more than `out` holds.
 pub unsafe fn recvfrom(
     fd: i32,
     out: &mut [u8],
@@ -978,14 +971,22 @@ pub unsafe fn recvfrom(
     if flags & !MSG_KNOWN != 0 {
         return Err(EOPNOTSUPP);
     }
-    // SAFETY: the caller's address buffer and length pointer.
     let (mut done, cut) = unsafe { recv_once(fd, out, flags, src_addr, src_len)? };
     let all = flags & MSG_WAITALL != 0
         && flags & (MSG_PEEK | MSG_DONTWAIT) == 0
-        && with_sock(&socket_of(fd)?, |s| Ok(s.sock_type == SOCK_STREAM && !s.nonblocking))?;
+        && with_sock(&socket_of(fd)?, |s| {
+            Ok(s.sock_type == SOCK_STREAM && !s.nonblocking)
+        })?;
     while all && done != 0 && done < out.len() {
-        // SAFETY: no address is asked for.
-        match unsafe { recv_once(fd, &mut out[done..], flags, core::ptr::null_mut(), core::ptr::null_mut()) } {
+        match unsafe {
+            recv_once(
+                fd,
+                &mut out[done..],
+                flags,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        } {
             Ok((0, _)) | Err(_) => break,
             Ok((n, _)) => done += n,
         }
@@ -1115,7 +1116,6 @@ unsafe fn recv_once(
                     && !src_addr.is_null()
                     && !src_len.is_null()
                 {
-                    // SAFETY: caller's output buffer and length pointer.
                     let max = unsafe { *src_len };
                     unsafe { write_addr(domain, addr, src_addr, max, src_len) };
                 }
@@ -1133,12 +1133,12 @@ unsafe fn recv_once(
 }
 
 pub fn recv(fd: i32, out: &mut [u8], flags: i32) -> Result<usize, i32> {
-    // SAFETY: null address pointers are explicitly guarded in `recvfrom`.
-    unsafe { recvfrom(fd, out, flags, core::ptr::null_mut(), core::ptr::null_mut()).map(|(n, _)| n) }
+    unsafe {
+        recvfrom(fd, out, flags, core::ptr::null_mut(), core::ptr::null_mut()).map(|(n, _)| n)
+    }
 }
 
 pub fn send(fd: i32, bytes: &[u8]) -> Result<usize, i32> {
-    // SAFETY: null destination address is valid for connected sockets.
     unsafe { sendto(fd, bytes, 0, core::ptr::null(), 0) }
 }
 
@@ -1153,7 +1153,6 @@ pub unsafe fn sendto(
         return Err(EOPNOTSUPP);
     }
     let explicit = if !dest.is_null() && dest_len > 0 {
-        // SAFETY: caller's destination sockaddr buffer.
         Some(unsafe { parse_addr(dest, dest_len)? })
     } else {
         None
@@ -1359,7 +1358,6 @@ pub unsafe fn sockname(
             )),
         }
     })?;
-    // SAFETY: caller's output buffer and length pointer.
     unsafe { write_addr(domain, addr, a, max_len, actual_len) };
     Ok(())
 }
@@ -1381,14 +1379,12 @@ pub unsafe fn setsockopt(
         if v.is_null() || (len as usize) < 4 {
             return Err(EINVAL);
         }
-        // SAFETY: caller's `int` buffer.
         Ok(unsafe { (v as *const i32).read_unaligned() })
     };
     let read_tv = || {
         if v.is_null() || (len as usize) < core::mem::size_of::<timeval>() {
             return Err(EINVAL);
         }
-        // SAFETY: caller's `timeval` buffer.
         Ok(ns_of(unsafe { (v as *const timeval).read_unaligned() }))
     };
     with_sock(&socket_of(fd)?, |s| {
@@ -1408,7 +1404,6 @@ pub unsafe fn setsockopt(
                 if v.is_null() || (len as usize) < core::mem::size_of::<linger>() {
                     return Err(EINVAL);
                 }
-                // SAFETY: caller's `linger` buffer.
                 s.opts.linger = unsafe { (v as *const linger).read_unaligned() };
                 push_tcp_opts = true;
             }
@@ -1510,8 +1505,15 @@ pub unsafe fn getsockopt(
         (SOL_SOCKET, SO_SNDTIMEO) => Ok(Val::Time(s.write_timeout)),
         (SOL_SOCKET, SO_TYPE) => Ok(Val::Int(s.sock_type)),
         (SOL_SOCKET, SO_DOMAIN) => Ok(Val::Int(s.domain)),
-        (SOL_SOCKET, SO_PROTOCOL) => Ok(Val::Int(if s.sock_type == SOCK_STREAM { IPPROTO_TCP } else { IPPROTO_UDP })),
-        (SOL_SOCKET, SO_ACCEPTCONN) => Ok(Val::Int(i32::from(matches!(s.state, State::TcpListening { .. })))),
+        (SOL_SOCKET, SO_PROTOCOL) => Ok(Val::Int(if s.sock_type == SOCK_STREAM {
+            IPPROTO_TCP
+        } else {
+            IPPROTO_UDP
+        })),
+        (SOL_SOCKET, SO_ACCEPTCONN) => Ok(Val::Int(i32::from(matches!(
+            s.state,
+            State::TcpListening { .. }
+        )))),
         (SOL_SOCKET, SO_SNDBUF) => Ok(Val::Int(s.opts.sndbuf_bytes as i32)),
         (SOL_SOCKET, SO_RCVBUF) => Ok(Val::Int(s.opts.rcvbuf_bytes as i32)),
         (SOL_SOCKET, SO_ERROR) => {
@@ -1551,7 +1553,6 @@ pub unsafe fn getsockopt(
         }
         _ => Err(ENOPROTOOPT),
     })?;
-    // SAFETY: caller's buffer and length pointer.
     unsafe {
         match val {
             Val::Int(i) => {
@@ -1584,8 +1585,6 @@ pub unsafe fn getsockopt(
     Ok(())
 }
 
-/// Only `FIONBIO` on a socket is permitted; any other request is
-/// refused, as is any descriptor that is not one.
 pub unsafe fn ioctl(fd: i32, request: u64, arg: *mut u8) -> Result<i32, i32> {
     let f = fs::get(fd)?;
     if request != FIONBIO {
@@ -1598,13 +1597,11 @@ pub unsafe fn ioctl(fd: i32, request: u64, arg: *mut u8) -> Result<i32, i32> {
     if arg.is_null() {
         return Err(EFAULT);
     }
-    // SAFETY: caller's `int *` for `FIONBIO`.
     let on = unsafe { (arg as *const i32).read_unaligned() } != 0;
     s.nonblocking = on;
     Ok(0)
 }
 
-/// Check readiness of one fd for `poll()`, returning `(revents, is_net_socket)`.
 fn check_poll_fd(fd: i32, events: i16) -> (i16, bool) {
     if fd < 0 {
         return (0, false);
@@ -1728,7 +1725,6 @@ pub fn poll(fds: &mut [pollfd], timeout_ns: i64) -> Result<i32, i32> {
     } else {
         threads::now().saturating_add(timeout_ns as u64)
     };
-    // Empty `fds` with positive timeout sleeps directly without waking on unrelated sockets (0% CPU).
     if fds.is_empty() {
         if timeout_ns == 0 {
             return Ok(0);
@@ -1806,7 +1802,6 @@ impl Drop for DnsSlotGuard {
     }
 }
 
-/// Resolve an IPv4 hostname using the process's `silica.net.Dns` capability.
 pub fn dns_lookup(hostname: &str, out_addrs_be: &mut [u32]) -> Result<usize, i32> {
     let mut buf = [SilicaDnsAddrAbi::default(); 16];
     let want = out_addrs_be.len().min(buf.len());
@@ -1821,7 +1816,6 @@ pub fn dns_lookup(hostname: &str, out_addrs_be: &mut [u32]) -> Result<usize, i32
     Ok(k)
 }
 
-/// Dual-stack IPv4+IPv6 DNS lookup (`AF_INET`, `AF_INET6`, or `AF_UNSPEC`).
 pub fn dns_lookup_v2(
     hostname: &str,
     family: i32,
@@ -1840,7 +1834,6 @@ pub fn dns_lookup_v2(
     let ready_slot = free_slot().ok_or(EMFILE)?;
     if sys::cap_derive(slots::SPACE, ready_slot, note.cap(), Rights::WRITE, 1).is_err() {
         release_slot(ready_slot);
-        // SAFETY: `note` is unused on error.
         unsafe { note.destroy() };
         return Err(ENOMEM);
     }
@@ -1849,7 +1842,6 @@ pub fn dns_lookup_v2(
     let qid = match client.query_v2(hostname, kind, ready_handle) {
         Ok(r) => r.query_id,
         Err(e) => {
-            // SAFETY: query failed before stack could signal `note`.
             unsafe { note.destroy() };
             return Err(dns_error(e));
         }
@@ -1880,7 +1872,6 @@ pub fn dns_lookup_v2(
             Err(e) => break Err(dns_error(e)),
         }
     };
-    // SAFETY: query completed (`poll_v2` freed its slot), so nothing signals `note`.
     unsafe { note.destroy() };
     result
 }

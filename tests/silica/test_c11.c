@@ -82,10 +82,8 @@ static int test_jit_rw_to_rx(void) {
 	if (page == MAP_FAILED)
 		return 0;
 #if defined(__amd64__)
-	/* lea eax, [rdi + rsi]; ret */
 	static const uint8_t code[] = { 0x8d, 0x04, 0x37, 0xc3 };
 #elif defined(__aarch64__)
-	/* add w0, w0, w1; ret */
 	static const uint8_t code[] = { 0x00, 0x00, 0x01, 0x0b, 0xc0, 0x03, 0x5f, 0xd6 };
 #else
 #error "unsupported architecture"
@@ -110,7 +108,6 @@ int main(int argc, char **argv) {
 	struct utsname uts;
 	check("uname reports Silica", uname(&uts) == 0 && strcmp(uts.sysname, "Silica") == 0);
 
-	/* Heap allocation, alignment, + math */
 	double *arr = (double *)calloc(64, sizeof(double));
 	check("calloc allocates zeroed memory", arr != NULL && arr[0] == 0.0 && arr[63] == 0.0);
 	if (arr) {
@@ -132,7 +129,6 @@ int main(int argc, char **argv) {
 	}
 	check("posix_memalign respects 64/4096/65536 alignments", align_ok);
 
-	/* Entropy & getrandom (> 256 bytes) */
 	uint8_t r1[32] = {0}, r2[32] = {0};
 	check("getentropy succeeds", getentropy(r1, sizeof(r1)) == 0 && getentropy(r2, sizeof(r2)) == 0);
 	check("getentropy produces distinct bytes", memcmp(r1, r2, sizeof(r1)) != 0);
@@ -142,7 +138,6 @@ int main(int argc, char **argv) {
 	errno = 0;
 	check("getrandom rejects invalid flags with EINVAL", getrandom(r1, sizeof(r1), 0xff) == -1 && errno == EINVAL);
 
-	/* Clocks & nanosleep */
 	struct timespec t0, t1, res;
 	check("clock_gettime monotonic", clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
 	check("clock_getres monotonic", clock_getres(CLOCK_MONOTONIC, &res) == 0 && res.tv_nsec == 1);
@@ -154,7 +149,6 @@ int main(int argc, char **argv) {
 		clock_gettime(CLOCK_MONOTONIC, &t1) == 0 &&
 		((t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec)) >= 5000000LL);
 
-	/* W^X enforcement, MAP_FIXED bounds, and JIT RW->RX execution */
 	errno = 0;
 	void *rwx = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	check("mmap refuses PROT_WRITE|PROT_EXEC with EACCES", rwx == MAP_FAILED && errno == EACCES);
@@ -163,7 +157,6 @@ int main(int argc, char **argv) {
 	check("mmap refuses out-of-arena MAP_FIXED with EINVAL", oob == MAP_FAILED && errno == EINVAL);
 	check("JIT RW->RX machine code executes", test_jit_rw_to_rx());
 
-	/* Deleted POSIX legacy returns ENOSYS honestly (no shims, no FD leaks) */
 	errno = 0;
 	check("fork returns ENOSYS", fork() == -1 && errno == ENOSYS);
 	errno = 0;
@@ -185,7 +178,6 @@ int main(int argc, char **argv) {
 	errno = 0;
 	check("chmod returns ENOSYS", chmod("x", 0777) == -1 && errno == ENOSYS);
 
-	/* A program given none to run starts none, with ZERO FD leak across 64 calls */
 	int probe1[2] = { -1, -1 }, probe2[2] = { -1, -1 };
 	check("pipe probe1 succeeds", pipe(probe1) == 0);
 	int base_fd = probe1[0];
@@ -204,7 +196,6 @@ int main(int argc, char **argv) {
 	close(probe2[1]);
 	check("posix_spawn returns ENOTSUP without leaking pipe FDs", spawn_ok && no_fd_leak);
 
-	/* Pipe + poll */
 	int pfd[2] = {-1, -1};
 	check("pipe succeeds", pipe(pfd) == 0);
 	struct pollfd pf = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
@@ -216,7 +207,6 @@ int main(int argc, char **argv) {
 	close(pfd[0]);
 	close(pfd[1]);
 
-	/* Threads, mutex, condvar, TLS */
 	pthread_t th[4];
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
@@ -245,7 +235,6 @@ int main(int argc, char **argv) {
 		check("4 pthreads join with exact counter and TLS", 0);
 	}
 
-	/* Capability-scoped FS */
 	FILE *f = fopen("given.txt", "r");
 	check("fopen granted given.txt", f != NULL);
 	if (f) {
@@ -263,7 +252,6 @@ int main(int argc, char **argv) {
 		check("rename mlibc_out.txt", rename("mlibc_out.txt", "mlibc_ren.txt") == 0);
 		check("unlink mlibc_ren.txt", unlink("mlibc_ren.txt") == 0);
 
-		/* Attack: .. escape, realpath escape, and read-only grant write must fail EACCES */
 		errno = 0;
 		check("open ../given.txt fails EACCES", open("../given.txt", O_RDONLY) == -1 && errno == EACCES);
 		errno = 0;
@@ -274,7 +262,6 @@ int main(int argc, char **argv) {
 		errno = 0;
 		check("open /ro/x O_CREAT fails EACCES", open("/ro/x", O_WRONLY | O_CREAT, 0644) == -1 && errno == EACCES);
 
-		/* Directory listing */
 		DIR *d = opendir("/");
 		int saw_work = 0, saw_ro = 0, total = 0;
 		if (d) {

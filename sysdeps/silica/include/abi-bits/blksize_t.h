@@ -3,4 +3,4 @@
 
 typedef int blksize_t;
 
-#endif /* _ABIBITS_BLKSIZE_T_H */
+#endif

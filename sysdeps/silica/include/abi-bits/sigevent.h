@@ -20,4 +20,4 @@ struct sigevent {
 }
 #endif
 
-#endif /* _ABIBITS_SIGEVENT_H */
+#endif

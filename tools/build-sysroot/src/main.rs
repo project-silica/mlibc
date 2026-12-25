@@ -28,7 +28,6 @@ impl Arch {
         }
     }
 
-    // Directory names in the upstream source and header packages.
     fn upstream_dir(self) -> &'static str {
         match self {
             Self::Amd64 => "x86_64",
@@ -52,16 +51,24 @@ impl Arch {
 }
 
 fn run(cmd: &mut Command, label: &str) {
-    let status = cmd.status().unwrap_or_else(|e| panic!("{label}: failed to spawn: {e}"));
+    let status = cmd
+        .status()
+        .unwrap_or_else(|e| panic!("{label}: failed to spawn: {e}"));
     if !status.success() {
         panic!("{label}: failed with status {status}");
     }
 }
 
 fn run_capture(cmd: &mut Command, label: &str) -> String {
-    let out = cmd.output().unwrap_or_else(|e| panic!("{label}: failed to spawn: {e}"));
+    let out = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("{label}: failed to spawn: {e}"));
     if !out.status.success() {
-        panic!("{label}: failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr));
+        panic!(
+            "{label}: failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
@@ -83,24 +90,23 @@ fn write_if_changed(path: &Path, content: &str) {
     }
 }
 
-/// What the libraries name the workshop's directory, whichever it is: the
-/// same sources give the same bytes from every directory.
 const WORKSHOP: &str = "/silica";
 
-/// Clang's flag for it.
 fn named(ws_root: &Path) -> String {
     format!("-ffile-prefix-map={}={WORKSHOP}", ws_root.display())
 }
 
-/// Check whether `obj` was made by the command recorded beside it
-/// (`made_by`), by this `compiler`, and since its source and every header its
-/// `.d` depfile names last changed.
 fn depfile_is_fresh(obj: &Path, dep: &Path, src: &Path, compiler: &Path, made_by: &str) -> bool {
     let Ok(obj_mtime) = fs::metadata(obj).and_then(|m| m.modified()) else {
         return false;
     };
-    if fs::read_to_string(obj.with_extension("cmd")).ok().as_deref() != Some(made_by)
-        || !fs::metadata(compiler).and_then(|m| m.modified()).is_ok_and(|m| m <= obj_mtime)
+    if fs::read_to_string(obj.with_extension("cmd"))
+        .ok()
+        .as_deref()
+        != Some(made_by)
+        || !fs::metadata(compiler)
+            .and_then(|m| m.modified())
+            .is_ok_and(|m| m <= obj_mtime)
     {
         return false;
     }
@@ -134,8 +140,6 @@ fn write_configs(gen_static: &Path, gen_dynamic: &Path, sysroot_inc: &Path) {
     fs::create_dir_all(gen_dynamic).unwrap();
     fs::create_dir_all(sysroot_inc).unwrap();
 
-    // Zero ambient library paths: Silica resolves shared objects strictly via silica.pkg.Loader.
-    // MLIBC_MMAP_ALLOCATE_DSO=1 enables randomized DSO base addresses via VmMap(PROT_NONE).
     let internal_static = r#"#pragma once
 #define MLIBC_SYSTEM_NAME "silica"
 #define MLIBC_DEFAULT_LIBRARY_PATHS ""
@@ -162,18 +166,54 @@ fn write_configs(gen_static: &Path, gen_dynamic: &Path, sysroot_inc: &Path) {
 
     let template = fs::read_to_string("mlibc-config.h.in").expect("read mlibc-config.h.in");
     let replacements = [
-        ("#mesondefine __MLIBC_BSD_OPTION", "#define __MLIBC_BSD_OPTION 0"),
-        ("#mesondefine __MLIBC_BSD_PROCDESC_OPTION", "#define __MLIBC_BSD_PROCDESC_OPTION 0"),
-        ("#mesondefine __MLIBC_LINUX_EPOLL_OPTION", "#define __MLIBC_LINUX_EPOLL_OPTION 0"),
-        ("#mesondefine __MLIBC_LINUX_TIMERFD_OPTION", "#define __MLIBC_LINUX_TIMERFD_OPTION 0"),
-        ("#mesondefine __MLIBC_LINUX_SIGNALFD_OPTION", "#define __MLIBC_LINUX_SIGNALFD_OPTION 0"),
-        ("#mesondefine __MLIBC_LINUX_EVENTFD_OPTION", "#define __MLIBC_LINUX_EVENTFD_OPTION 0"),
-        ("#mesondefine __MLIBC_LINUX_REBOOT_OPTION", "#define __MLIBC_LINUX_REBOOT_OPTION 0"),
-        ("#mesondefine __MLIBC_POSIX_OPTION", "#define __MLIBC_POSIX_OPTION 1"),
-        ("#mesondefine __MLIBC_LINUX_OPTION", "#define __MLIBC_LINUX_OPTION 0"),
-        ("#mesondefine __MLIBC_GLIBC_OPTION", "#define __MLIBC_GLIBC_OPTION 0"),
-        ("#mesondefine __MLIBC_LINUX_WRAPPERS_OPTION", "#define __MLIBC_LINUX_WRAPPERS_OPTION 0"),
-        ("#mesondefine __MLIBC_SYSDEP_HAS_BITS_SYSCALL_H", "#define __MLIBC_SYSDEP_HAS_BITS_SYSCALL_H 0"),
+        (
+            "#mesondefine __MLIBC_BSD_OPTION",
+            "#define __MLIBC_BSD_OPTION 0",
+        ),
+        (
+            "#mesondefine __MLIBC_BSD_PROCDESC_OPTION",
+            "#define __MLIBC_BSD_PROCDESC_OPTION 0",
+        ),
+        (
+            "#mesondefine __MLIBC_LINUX_EPOLL_OPTION",
+            "#define __MLIBC_LINUX_EPOLL_OPTION 0",
+        ),
+        (
+            "#mesondefine __MLIBC_LINUX_TIMERFD_OPTION",
+            "#define __MLIBC_LINUX_TIMERFD_OPTION 0",
+        ),
+        (
+            "#mesondefine __MLIBC_LINUX_SIGNALFD_OPTION",
+            "#define __MLIBC_LINUX_SIGNALFD_OPTION 0",
+        ),
+        (
+            "#mesondefine __MLIBC_LINUX_EVENTFD_OPTION",
+            "#define __MLIBC_LINUX_EVENTFD_OPTION 0",
+        ),
+        (
+            "#mesondefine __MLIBC_LINUX_REBOOT_OPTION",
+            "#define __MLIBC_LINUX_REBOOT_OPTION 0",
+        ),
+        (
+            "#mesondefine __MLIBC_POSIX_OPTION",
+            "#define __MLIBC_POSIX_OPTION 1",
+        ),
+        (
+            "#mesondefine __MLIBC_LINUX_OPTION",
+            "#define __MLIBC_LINUX_OPTION 0",
+        ),
+        (
+            "#mesondefine __MLIBC_GLIBC_OPTION",
+            "#define __MLIBC_GLIBC_OPTION 0",
+        ),
+        (
+            "#mesondefine __MLIBC_LINUX_WRAPPERS_OPTION",
+            "#define __MLIBC_LINUX_WRAPPERS_OPTION 0",
+        ),
+        (
+            "#mesondefine __MLIBC_SYSDEP_HAS_BITS_SYSCALL_H",
+            "#define __MLIBC_SYSDEP_HAS_BITS_SYSCALL_H 0",
+        ),
     ];
     let mut cfg = template;
     for (k, v) in replacements {
@@ -184,11 +224,6 @@ fn write_configs(gen_static: &Path, gen_dynamic: &Path, sysroot_inc: &Path) {
     write_if_changed(&sysroot_inc.join("mlibc-config.h"), &cfg);
 }
 
-/// What POSIX has and Silica does not: System V and POSIX message queues,
-/// shared memory and semaphores, terminals, login records, asynchronous file
-/// I/O, saved machine contexts, device control, sockets in the file system, a
-/// system log beside standard error and raw network frames. Neither header nor function is there to call, so a
-/// program finds out when it is configured and not when it runs.
 const ABSENT_HEADERS: [&str; 22] = [
     "aio.h",
     "devctl.h",
@@ -229,21 +264,26 @@ const ABSENT_SOURCES: [&str; 13] = [
     "utmpx.cpp",
 ];
 
-/// The headers the C++ runtimes install beside these (`build_cxx_runtimes`).
 fn is_runtimes_header(rel: &Path) -> bool {
-    let first = rel.components().next().and_then(|c| c.as_os_str().to_str()).unwrap_or_default();
-    ["c++", "mach-o"].contains(&first) || ["unwind", "libunwind", "__libunwind"].iter().any(|p| first.starts_with(p))
+    let first = rel
+        .components()
+        .next()
+        .and_then(|c| c.as_os_str().to_str())
+        .unwrap_or_default();
+    ["c++", "mach-o"].contains(&first)
+        || ["unwind", "libunwind", "__libunwind"]
+            .iter()
+            .any(|p| first.starts_with(p))
 }
 
-// A previous build can leave links anywhere in the output tree, including
-// parent directories of files we are about to overwrite. Validate the whole
-// include tree before writing even the generated config. As with the rest
-// of the build, this requires exclusive access to the output directory.
 #[cfg(unix)]
 fn check_header_tree(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     if !dir.symlink_metadata()?.is_dir() {
-        return Err(std::io::Error::other(format!("invalid include directory: {}", dir.display())));
+        return Err(std::io::Error::other(format!(
+            "invalid include directory: {}",
+            dir.display()
+        )));
     }
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -251,14 +291,15 @@ fn check_header_tree(dir: &Path) -> std::io::Result<()> {
         if meta.is_dir() {
             check_header_tree(&entry.path())?;
         } else if !meta.is_file() || meta.nlink() != 1 {
-            return Err(std::io::Error::other(format!("unsafe header: {}", entry.path().display())));
+            return Err(std::io::Error::other(format!(
+                "unsafe header: {}",
+                entry.path().display()
+            )));
         }
     }
     Ok(())
 }
 
-/// Delete the headers below `dir` that are not in `want`: an include directory
-/// says what there is, and one left from an earlier build says it wrongly.
 fn sweep_headers(dir: &Path, root: &Path, want: &BTreeSet<PathBuf>) {
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -276,7 +317,12 @@ fn sweep_headers(dir: &Path, root: &Path, want: &BTreeSet<PathBuf>) {
 }
 
 fn install_headers(mlibc_root: &Path, sysroot_inc: &Path) {
-    let options = ["options/ansi/include", "options/posix/include", "options/elf/include", "options/lsb/include"];
+    let options = [
+        "options/ansi/include",
+        "options/posix/include",
+        "options/elf/include",
+        "options/lsb/include",
+    ];
     let mut want = BTreeSet::from([PathBuf::from("mlibc-config.h")]);
     let mut install = |from: PathBuf, rel: &Path| {
         if !want.insert(rel.to_path_buf()) {
@@ -289,25 +335,46 @@ fn install_headers(mlibc_root: &Path, sysroot_inc: &Path) {
             fs::write(&to, text).unwrap();
         }
     };
-    // Silica's own first: where it has a header, that is the one.
     for dir in ["abi-bits", "sys"] {
         let from = mlibc_root.join("sysdeps/silica/include").join(dir);
-        for_each_header(&from, &mut |p| install(p.to_path_buf(), &Path::new(dir).join(p.strip_prefix(&from).unwrap())));
+        for_each_header(&from, &mut |p| {
+            install(
+                p.to_path_buf(),
+                &Path::new(dir).join(p.strip_prefix(&from).unwrap()),
+            )
+        });
     }
-    // Of what is Silica's alone, what programs use (the rest is between the
-    // C library's halves).
-    install(mlibc_root.join("sysdeps/silica/include/silica/cpu.h"), Path::new("silica/cpu.h"));
-    install(mlibc_root.join("sysdeps/silica/include/silica/fault.h"), Path::new("silica/fault.h"));
-    install(mlibc_root.join("sysdeps/silica/include/silica/flock.h"), Path::new("silica/flock.h"));
-    install(mlibc_root.join("sysdeps/silica/include/silica/futex.h"), Path::new("silica/futex.h"));
-    install(mlibc_root.join("options/internal/include/stdint.h"), Path::new("stdint.h"));
+    install(
+        mlibc_root.join("sysdeps/silica/include/silica/cpu.h"),
+        Path::new("silica/cpu.h"),
+    );
+    install(
+        mlibc_root.join("sysdeps/silica/include/silica/fault.h"),
+        Path::new("silica/fault.h"),
+    );
+    install(
+        mlibc_root.join("sysdeps/silica/include/silica/flock.h"),
+        Path::new("silica/flock.h"),
+    );
+    install(
+        mlibc_root.join("sysdeps/silica/include/silica/futex.h"),
+        Path::new("silica/futex.h"),
+    );
+    install(
+        mlibc_root.join("options/internal/include/stdint.h"),
+        Path::new("stdint.h"),
+    );
     let bits = mlibc_root.join("options/internal/include/bits");
-    for_each_header(&bits, &mut |p| install(p.to_path_buf(), &Path::new("bits").join(p.strip_prefix(&bits).unwrap())));
+    for_each_header(&bits, &mut |p| {
+        install(
+            p.to_path_buf(),
+            &Path::new("bits").join(p.strip_prefix(&bits).unwrap()),
+        )
+    });
     for option in options {
         let from = mlibc_root.join(option);
         for_each_header(&from, &mut |p| {
             let rel = p.strip_prefix(&from).unwrap();
-            // `mlibc/` is between the C library's own sources.
             if !rel.starts_with("mlibc") && !ABSENT_HEADERS.iter().any(|a| rel == Path::new(a)) {
                 install(p.to_path_buf(), rel);
             }
@@ -316,14 +383,16 @@ fn install_headers(mlibc_root: &Path, sysroot_inc: &Path) {
     sweep_headers(sysroot_inc, sysroot_inc, &want);
 }
 
-/// Every function the installed headers declare is in the C library under the
-/// name a program calls it by. A declaration with nothing behind it lets a
-/// program be written and compiled that cannot be linked.
-fn check_declared(arch: Arch, llvm_bin: &Path, sysroot_inc: &Path, libs: &[&Path], build_dir: &Path) {
+fn check_declared(
+    arch: Arch,
+    llvm_bin: &Path,
+    sysroot_inc: &Path,
+    libs: &[&Path],
+    build_dir: &Path,
+) {
     let mut headers = BTreeSet::new();
     for_each_header(sysroot_inc, &mut |p| {
         let rel = p.strip_prefix(sysroot_inc).unwrap();
-        // Parts of other headers, and the C++ runtimes' own library's.
         if !is_runtimes_header(rel) && !rel.starts_with("bits") && !rel.starts_with("abi-bits") {
             headers.insert(rel.to_path_buf());
         }
@@ -347,18 +416,30 @@ fn check_declared(arch: Arch, llvm_bin: &Path, sysroot_inc: &Path, libs: &[&Path
         ]),
         "reading the installed headers",
     );
-    // A declaration of the file is one step into the tree, what belongs to it two.
     let mut declared = BTreeSet::new();
     let mut last: Option<String> = None;
     for line in dump.lines() {
         if line.starts_with("|-") || line.starts_with("`-") {
             declared.extend(last.take());
-            let Some((head, ty)) = line[2..].strip_prefix("FunctionDecl ").and_then(|l| l.split_once(" '")) else { continue };
-            let local = ty.rsplit('\'').next().unwrap().split(' ').any(|w| w == "static");
+            let Some((head, ty)) = line[2..]
+                .strip_prefix("FunctionDecl ")
+                .and_then(|l| l.split_once(" '"))
+            else {
+                continue;
+            };
+            let local = ty
+                .rsplit('\'')
+                .next()
+                .unwrap()
+                .split(' ')
+                .any(|w| w == "static");
             if !local && !head.contains(" implicit ") {
                 last = head.rsplit(' ').next().map(str::to_string);
             }
-        } else if line[1..].trim_start_matches([' ', '|', '`']).starts_with("-CompoundStmt ") {
+        } else if line[1..]
+            .trim_start_matches([' ', '|', '`'])
+            .starts_with("-CompoundStmt ")
+        {
             last = None;
         } else if line.contains("-AsmLabelAttr ") && last.is_some() {
             last = line.split('"').nth(1).map(str::to_string);
@@ -370,22 +451,43 @@ fn check_declared(arch: Arch, llvm_bin: &Path, sysroot_inc: &Path, libs: &[&Path
     let mut defined = BTreeSet::new();
     for lib in libs {
         let names = run_capture(
-            Command::new(llvm_bin.join("llvm-nm")).args(["-D", "--defined-only", "--format=just-symbols", lib.to_str().unwrap()]),
+            Command::new(llvm_bin.join("llvm-nm")).args([
+                "-D",
+                "--defined-only",
+                "--format=just-symbols",
+                lib.to_str().unwrap(),
+            ]),
             "llvm-nm",
         );
-        defined.extend(names.lines().map(|n| n.split('@').next().unwrap().to_string()));
+        defined.extend(
+            names
+                .lines()
+                .map(|n| n.split('@').next().unwrap().to_string()),
+        );
     }
     let missing: Vec<&String> = declared.difference(&defined).collect();
-    assert!(missing.is_empty(), "declared by the headers and not in the C library: {missing:?}");
-    eprintln!("[build-sysroot] {} functions declared, all in the C library", declared.len());
+    assert!(
+        missing.is_empty(),
+        "declared by the headers and not in the C library: {missing:?}"
+    );
+    eprintln!(
+        "[build-sysroot] {} functions declared, all in the C library",
+        declared.len()
+    );
 }
 
-/// The C type of a field of Rust type `ty` named `name`, as a declaration.
 fn c_field(ty: &str, name: &str) -> String {
-    if let Some((elem, len)) = ty.strip_prefix('[').and_then(|t| t.strip_suffix(']')).and_then(|t| t.split_once(';')) {
+    if let Some((elem, len)) = ty
+        .strip_prefix('[')
+        .and_then(|t| t.strip_suffix(']'))
+        .and_then(|t| t.split_once(';'))
+    {
         return c_field(elem.trim(), &format!("{name}[{}]", len.trim()));
     }
-    if let Some(to) = ty.strip_prefix("*mut ").or_else(|| ty.strip_prefix("*const ")) {
+    if let Some(to) = ty
+        .strip_prefix("*mut ")
+        .or_else(|| ty.strip_prefix("*const "))
+    {
         return c_field(to, &format!("*{name}"));
     }
     let c = match ty {
@@ -404,7 +506,6 @@ fn c_field(ty: &str, name: &str) -> String {
     format!("{c} {name}")
 }
 
-/// `SockaddrIn6` as C spells it: `sockaddr_in6`.
 fn c_name(name: &str) -> String {
     let mut out = String::new();
     for (i, c) in name.chars().enumerate() {
@@ -416,23 +517,57 @@ fn c_name(name: &str) -> String {
     out
 }
 
-/// The Rust source `file` declares the C library's constants and structures
-/// for programs that cannot include its headers: have the compiler compare
-/// each with the header's.
-fn check_rust_abi(arch: Arch, file: &Path, llvm_bin: &Path, sysroot_inc: &Path, abi_inc: &Path, build_dir: &Path) {
+fn check_rust_abi(
+    arch: Arch,
+    file: &Path,
+    llvm_bin: &Path,
+    sysroot_inc: &Path,
+    abi_inc: &Path,
+    build_dir: &Path,
+) {
     let text = fs::read_to_string(file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
     let mut c = String::new();
     for header in [
-        "dirent.h", "dlfcn.h", "elf.h", "errno.h", "fcntl.h", "limits.h", "netinet/in.h", "netinet/tcp.h", "poll.h", "pthread.h",
-        "signal.h", "stddef.h", "stdio.h", "stdlib.h", "sys/file.h", "sys/ioctl.h", "sys/mman.h", "sys/select.h", "sys/socket.h", "sys/stat.h",
-        "sys/time.h", "sys/uio.h", "time.h", "unistd.h", "silica/sysdeps_abi.h",
+        "dirent.h",
+        "dlfcn.h",
+        "elf.h",
+        "errno.h",
+        "fcntl.h",
+        "limits.h",
+        "netinet/in.h",
+        "netinet/tcp.h",
+        "poll.h",
+        "pthread.h",
+        "signal.h",
+        "stddef.h",
+        "stdio.h",
+        "stdlib.h",
+        "sys/file.h",
+        "sys/ioctl.h",
+        "sys/mman.h",
+        "sys/select.h",
+        "sys/socket.h",
+        "sys/stat.h",
+        "sys/time.h",
+        "sys/uio.h",
+        "time.h",
+        "unistd.h",
+        "silica/sysdeps_abi.h",
     ] {
         c.push_str(&format!("#include <{header}>\n"));
     }
     let (mut constants, mut structs) = (0, 0);
     for line in text.lines() {
-        let Some((name, rest)) = line.trim().strip_prefix("pub const ").and_then(|l| l.split_once(':')) else { continue };
-        let Some((_, value)) = rest.split_once('=') else { continue };
+        let Some((name, rest)) = line
+            .trim()
+            .strip_prefix("pub const ")
+            .and_then(|l| l.split_once(':'))
+        else {
+            continue;
+        };
+        let Some((_, value)) = rest.split_once('=') else {
+            continue;
+        };
         let value = value.split(';').next().unwrap().trim();
         if value.contains(" as ") {
             continue;
@@ -445,16 +580,18 @@ fn check_rust_abi(arch: Arch, file: &Path, llvm_bin: &Path, sysroot_inc: &Path, 
     let mut rest = text.as_str();
     while let Some(at) = rest.find("pub struct ") {
         rest = &rest[at + "pub struct ".len()..];
-        let Some((name, after)) = rest.split_once(" {") else { break };
+        let Some((name, after)) = rest.split_once(" {") else {
+            break;
+        };
         let body = after.split('}').next().unwrap();
         let rust = name.to_string();
-        // A name without a tag is C's as it is.
         let name = match name {
             "Dl_info" | "fd_set" => name.to_string(),
-            _ if name.contains(|c: char| c.is_ascii_uppercase()) => format!("struct {}", c_name(name)),
+            _ if name.contains(|c: char| c.is_ascii_uppercase()) => {
+                format!("struct {}", c_name(name))
+            }
             _ => format!("struct {name}"),
         };
-        // Opaque here, or only the start of what C has.
         if name == "struct dirent_header" || name.contains("_t") {
             continue;
         }
@@ -463,10 +600,18 @@ fn check_rust_abi(arch: Arch, file: &Path, llvm_bin: &Path, sysroot_inc: &Path, 
             .filter_map(|l| l.trim().trim_end_matches(',').split_once(": "))
             .map(|(f, t)| (f.trim_start_matches("pub "), t))
             .collect();
-        let decl: String = fields.iter().map(|(f, t)| format!("{}; ", c_field(t, &format!("r_{f}")))).collect();
+        let decl: String = fields
+            .iter()
+            .map(|(f, t)| format!("{}; ", c_field(t, &format!("r_{f}"))))
+            .collect();
         c.push_str(&format!("struct rust_{rust} {{ {decl}}};\n"));
-        c.push_str(&format!("_Static_assert(sizeof(struct rust_{rust}) <= sizeof({name}), \"size of {name}\");\n"));
-        for (f, _) in fields.iter().filter(|(f, _)| !["s6_addr", "raw"].contains(f) && !f.starts_with('_')) {
+        c.push_str(&format!(
+            "_Static_assert(sizeof(struct rust_{rust}) <= sizeof({name}), \"size of {name}\");\n"
+        ));
+        for (f, _) in fields
+            .iter()
+            .filter(|(f, _)| !["s6_addr", "raw"].contains(f) && !f.starts_with('_'))
+        {
             c.push_str(&format!(
                 "_Static_assert(offsetof(struct rust_{rust}, r_{f}) == offsetof({name}, {f}) && sizeof(((struct rust_{rust} *)0)->r_{f}) == sizeof((({name} *)0)->{f}), \"{name}.{f}\");\n"
             ));
@@ -488,12 +633,18 @@ fn check_rust_abi(arch: Arch, file: &Path, llvm_bin: &Path, sysroot_inc: &Path, 
         ]),
         &format!("{}: not what the C headers say", file.display()),
     );
-    eprintln!("[build-sysroot] {}: {constants} constants and {structs} structures are the C headers'", file.display());
+    eprintln!(
+        "[build-sysroot] {}: {constants} constants and {structs} structures are the C headers'",
+        file.display()
+    );
 }
 
-/// libc's Rust: the archives of `sysdeps/silica/rust` (the backend) and
-/// `sysdeps/silica/memory` (`memcpy` and its like).
-fn build_rust(arch: Arch, mlibc_root: &Path, ws_root: &Path, build_dir: &Path) -> (PathBuf, PathBuf) {
+fn build_rust(
+    arch: Arch,
+    mlibc_root: &Path,
+    ws_root: &Path,
+    build_dir: &Path,
+) -> (PathBuf, PathBuf) {
     let system_dir = ws_root.join("system");
     let idl_dir = ws_root.join("idl");
     let kernel_dir = ws_root.join("kernel");
@@ -507,15 +658,28 @@ fn build_rust(arch: Arch, mlibc_root: &Path, ws_root: &Path, build_dir: &Path) -
         .map(|s| s.trim_matches('"').to_string())
         .expect("system/rust-toolchain.toml names no channel");
 
-    let rustc = env::var_os("SILICA_RUSTC").map(PathBuf::from).unwrap_or_else(|| {
-        ws_root.join("target/rust-build/host/stage1/bin/rustc")
-    });
-    // core and alloc as libc.so needs them: position-independent, aborting,
-    // with their own memory routines (os/tools/lib/freestanding.sh).
-    let sysroot = rustc.parent().and_then(Path::parent).unwrap().join("freestanding-pic");
-    assert!(sysroot.is_dir(), "{} is missing: run os/tools/toolchain.sh", sysroot.display());
-    let targets = run_capture(Command::new(&rustc).args(["--print", "target-list"]), "Silica target list");
-    assert!(targets.lines().any(|t| t == arch.triple()), "missing built-in target {}", arch.triple());
+    let rustc = env::var_os("SILICA_RUSTC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ws_root.join("target/rust-build/host/stage1/bin/rustc"));
+    let sysroot = rustc
+        .parent()
+        .and_then(Path::parent)
+        .unwrap()
+        .join("freestanding-pic");
+    assert!(
+        sysroot.is_dir(),
+        "{} is missing: run os/tools/toolchain.sh",
+        sysroot.display()
+    );
+    let targets = run_capture(
+        Command::new(&rustc).args(["--print", "target-list"]),
+        "Silica target list",
+    );
+    assert!(
+        targets.lines().any(|t| t == arch.triple()),
+        "missing built-in target {}",
+        arch.triple()
+    );
 
     let patch_file = build_dir.join("cargo-patch.toml");
     let patch_toml = format!(
@@ -541,65 +705,93 @@ silica-net = {{ path = "{system}/net" }}
     );
     write_if_changed(&patch_file, &patch_toml);
 
-    eprintln!("[build-sysroot] compiling silica-sysdeps ({}, PIC, {})", arch.triple(), rustc.display());
+    eprintln!(
+        "[build-sysroot] compiling silica-sysdeps ({}, PIC, {})",
+        arch.triple(),
+        rustc.display()
+    );
 
-    let cargo_home = env::var_os("CARGO_HOME").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(env::var_os("HOME").expect("HOME")).join(".cargo")
-    });
+    let cargo_home = env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").expect("HOME")).join(".cargo"));
     let paths = [(cargo_home.as_path(), "/cargo"), (ws_root, WORKSHOP)]
         .map(|(dir, name)| format!("{}={name}\n", dir.display()))
         .concat();
-    let build = |dir: &str, config: &[&str]| run(
-        Command::new("cargo")
-            .arg(format!("+{channel}"))
-            .env_remove("RUSTUP_TOOLCHAIN")
-            .args([
-                "build",
-                "--release",
-                "--offline",
-                "--manifest-path",
-                mlibc_root.join("sysdeps/silica").join(dir).join("Cargo.toml").to_str().unwrap(),
-                "--target",
-                arch.triple(),
-                "--locked",
-            ])
-            .args(config)
-            .env("CARGO_TARGET_DIR", &cargo_target)
-            .env("RUSTC", &rustc)
-            .env("RUSTFLAGS", format!("--sysroot={} -C relocation-model=pic -C force-frame-pointers=yes", sysroot.display()))
-            // It names the directories in what the compiler writes, and in
-            // the names of symbols.
-            .env("RUSTC_WRAPPER", ws_root.join("os/tools/lib/rustc.sh"))
-            .env("SILICA_PATHS", &paths),
-        &format!("cargo build sysdeps/silica/{dir}"),
-    );
+    let build = |dir: &str, config: &[&str]| {
+        run(
+            Command::new("cargo")
+                .arg(format!("+{channel}"))
+                .env_remove("RUSTUP_TOOLCHAIN")
+                .args([
+                    "build",
+                    "--release",
+                    "--offline",
+                    "--manifest-path",
+                    mlibc_root
+                        .join("sysdeps/silica")
+                        .join(dir)
+                        .join("Cargo.toml")
+                        .to_str()
+                        .unwrap(),
+                    "--target",
+                    arch.triple(),
+                    "--locked",
+                ])
+                .args(config)
+                .env("CARGO_TARGET_DIR", &cargo_target)
+                .env("RUSTC", &rustc)
+                .env(
+                    "RUSTFLAGS",
+                    format!(
+                        "--sysroot={} -C relocation-model=pic -C force-frame-pointers=yes",
+                        sysroot.display()
+                    ),
+                )
+                .env("RUSTC_WRAPPER", ws_root.join("os/tools/lib/rustc.sh"))
+                .env("SILICA_PATHS", &paths),
+            &format!("cargo build sysdeps/silica/{dir}"),
+        )
+    };
     let made = cargo_target.join(arch.triple()).join("release");
     build("rust", &["--config", patch_file.to_str().unwrap()]);
     build("memory", &[]);
-    (made.join("libsilica_sysdeps.a"), made.join("libsilica_memory.a"))
+    (
+        made.join("libsilica_sysdeps.a"),
+        made.join("libsilica_memory.a"),
+    )
 }
 
-/// The functions of `sysdeps/silica/memory`.
-const MEMORY: [&str; 7] = ["memcpy", "memmove", "memset", "memcmp", "bcmp", "memchr", "strlen"];
+const MEMORY: [&str; 7] = [
+    "memcpy", "memmove", "memset", "memcmp", "bcmp", "memchr", "strlen",
+];
 
-/// The memory functions as one object for libc, and as one ld-silica.so keeps
-/// to itself. Weak: a program linked statically may have them from Rust.
 fn memory_objects(archive: &Path, build_dir: &Path, llvm_bin: &Path) -> (PathBuf, PathBuf) {
     let whole = build_dir.join("silica_memory_whole.o");
-    let (libc_o, rtld_o) = (build_dir.join("libsilica_memory.o"), build_dir.join("rtld_silica_memory.o"));
+    let (libc_o, rtld_o) = (
+        build_dir.join("libsilica_memory.o"),
+        build_dir.join("rtld_silica_memory.o"),
+    );
     let mut link = Command::new(llvm_bin.join("ld.lld"));
-    link.arg("-r").args(MEMORY.map(|f| format!("--undefined={f}"))).arg(archive).arg("-o").arg(&whole);
+    link.arg("-r")
+        .args(MEMORY.map(|f| format!("--undefined={f}")))
+        .arg(archive)
+        .arg("-o")
+        .arg(&whole);
     run(&mut link, "ld.lld -r silica-memory");
     let mut keep = Command::new(llvm_bin.join("llvm-objcopy"));
-    keep.args(MEMORY.map(|f| format!("--keep-global-symbol={f}"))).args(MEMORY.map(|f| format!("--weaken-symbol={f}"))).arg(&whole).arg(&libc_o);
+    keep.args(MEMORY.map(|f| format!("--keep-global-symbol={f}")))
+        .args(MEMORY.map(|f| format!("--weaken-symbol={f}")))
+        .arg(&whole)
+        .arg(&libc_o);
     run(&mut keep, "llvm-objcopy silica-memory");
     let mut hide = Command::new(llvm_bin.join("llvm-objcopy"));
-    hide.args(MEMORY.map(|f| format!("--set-symbol-visibility={f}=hidden"))).arg(&libc_o).arg(&rtld_o);
+    hide.args(MEMORY.map(|f| format!("--set-symbol-visibility={f}=hidden")))
+        .arg(&libc_o)
+        .arg(&rtld_o);
     run(&mut hide, "llvm-objcopy silica-memory for ld-silica.so");
     (libc_o, rtld_o)
 }
 
-/// The backend as one object that shows only what the C++ half calls.
 fn sysdeps_object(archive: &Path, build_dir: &Path, llvm_bin: &Path) -> PathBuf {
     let whole_o = build_dir.join("silica_sysdeps_whole.o");
     let localized_o = build_dir.join("libsilica_sysdeps.o");
@@ -678,10 +870,17 @@ fn collect_sources(arch: Arch, mlibc_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>
         PathBuf::from("sysdeps/silica/generic/cpu.cpp"),
     ];
     if arch == Arch::Amd64 {
-        libc_cpp_and_s.push(PathBuf::from(format!("options/internal/{a}/assembly-asserts.cpp")));
+        libc_cpp_and_s.push(PathBuf::from(format!(
+            "options/internal/{a}/assembly-asserts.cpp"
+        )));
         libc_cpp_and_s.push(PathBuf::from(format!("options/ansi/{a}/strcmp.cpp")));
-    } else if mlibc_root.join(format!("options/internal/{a}/assembly-asserts.cpp")).exists() {
-        libc_cpp_and_s.push(PathBuf::from(format!("options/internal/{a}/assembly-asserts.cpp")));
+    } else if mlibc_root
+        .join(format!("options/internal/{a}/assembly-asserts.cpp"))
+        .exists()
+    {
+        libc_cpp_and_s.push(PathBuf::from(format!(
+            "options/internal/{a}/assembly-asserts.cpp"
+        )));
     }
 
     let mut c_sources = Vec::new();
@@ -710,7 +909,9 @@ fn collect_sources(arch: Arch, mlibc_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>
     }
     for entry in fs::read_dir(mlibc_root.join("options/posix/generic")).unwrap() {
         let p = entry.unwrap().path();
-        if p.extension().is_some_and(|e| e == "cpp") && !ABSENT_SOURCES.iter().any(|a| p.ends_with(a)) {
+        if p.extension().is_some_and(|e| e == "cpp")
+            && !ABSENT_SOURCES.iter().any(|a| p.ends_with(a))
+        {
             libc_cpp_and_s.push(p.strip_prefix(mlibc_root).unwrap().to_path_buf());
         }
     }
@@ -757,7 +958,9 @@ fn compile_jobs(
     let incs_dynamic = Arc::new(include_dirs_dynamic.to_vec());
     let llvm_bin = Arc::new(llvm_bin.to_path_buf());
     let named = Arc::new(named(ws_root));
-    let nthreads = thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+    let nthreads = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8);
 
     let mut handles = Vec::new();
     for _ in 0..nthreads {
@@ -767,95 +970,110 @@ fn compile_jobs(
         let is_d = Arc::clone(&incs_dynamic);
         let lbin = Arc::clone(&llvm_bin);
         let named = Arc::clone(&named);
-        handles.push(thread::spawn(move || loop {
-            let job = {
-                let mut guard = q.lock().unwrap();
-                guard.pop()
-            };
-            let Some(job) = job else { break };
-            if !f.lock().unwrap().is_empty() {
-                break;
-            }
-            let compiler = if job.is_cpp { lbin.join("clang++") } else { lbin.join("clang") };
-            let mut cmd = Command::new(&compiler);
-            cmd.args([
-                &format!("--target={}", arch.triple()),
-                arch.march_flag(),
-                &named,
-                "-O2",
-                "-fPIC",
-                "-ffreestanding",
-                "-nostdinc",
-                "-fno-builtin",
-                "-fno-stack-protector",
-                "-fno-omit-frame-pointer",
-                "-D__MLIBC_BUILDING_MLIBC=1",
-                "-Wno-unused-function",
-                "-Wno-unknown-pragmas",
-                "-MD",
-                "-MF",
-                job.dep.to_str().unwrap(),
-            ]);
-            if arch == Arch::Amd64 {
-                cmd.arg("-DMLIBC_ARCH_HAS_STRCMP=1");
-            }
-            if job.static_mode {
-                cmd.arg("-DMLIBC_STATIC_BUILD=1");
-            }
-            if job.is_cpp {
-                cmd.args([
-                    "-std=gnu++23",
-                    "-nostdinc++",
-                    "-fno-rtti",
-                    "-fno-exceptions",
-                    "-fno-sanitize=function",
-                    "-Wno-vla-cxx-extension",
-                    "-Wno-extern-c-compat",
-                ]);
-            } else if job.src.extension().is_some_and(|e| e == "c") {
-                cmd.args(["-std=gnu11"]);
-                if job.extra_c_flags {
-                    cmd.args([
-                        "-Wno-unused-parameter",
-                        "-Wno-unused-but-set-variable",
-                        "-Wno-implicit",
-                        "-Wno-parentheses",
-                        "-Wno-sign-compare",
-                        "-Wno-attributes",
-                        "-Wno-implicit-fallthrough",
-                        "-Wno-unused-variable",
-                    ]);
+        handles.push(thread::spawn(move || {
+            loop {
+                let job = {
+                    let mut guard = q.lock().unwrap();
+                    guard.pop()
+                };
+                let Some(job) = job else { break };
+                if !f.lock().unwrap().is_empty() {
+                    break;
                 }
+                let compiler = if job.is_cpp {
+                    lbin.join("clang++")
+                } else {
+                    lbin.join("clang")
+                };
+                let mut cmd = Command::new(&compiler);
+                cmd.args([
+                    &format!("--target={}", arch.triple()),
+                    arch.march_flag(),
+                    &named,
+                    "-O2",
+                    "-fPIC",
+                    "-ffreestanding",
+                    "-nostdinc",
+                    "-fno-builtin",
+                    "-fno-stack-protector",
+                    "-fno-omit-frame-pointer",
+                    "-D__MLIBC_BUILDING_MLIBC=1",
+                    "-Wno-unused-function",
+                    "-Wno-unknown-pragmas",
+                    "-MD",
+                    "-MF",
+                    job.dep.to_str().unwrap(),
+                ]);
+                if arch == Arch::Amd64 {
+                    cmd.arg("-DMLIBC_ARCH_HAS_STRCMP=1");
+                }
+                if job.static_mode {
+                    cmd.arg("-DMLIBC_STATIC_BUILD=1");
+                }
+                if job.is_cpp {
+                    cmd.args([
+                        "-std=gnu++23",
+                        "-nostdinc++",
+                        "-fno-rtti",
+                        "-fno-exceptions",
+                        "-fno-sanitize=function",
+                        "-Wno-vla-cxx-extension",
+                        "-Wno-extern-c-compat",
+                    ]);
+                } else if job.src.extension().is_some_and(|e| e == "c") {
+                    cmd.args(["-std=gnu11"]);
+                    if job.extra_c_flags {
+                        cmd.args([
+                            "-Wno-unused-parameter",
+                            "-Wno-unused-but-set-variable",
+                            "-Wno-implicit",
+                            "-Wno-parentheses",
+                            "-Wno-sign-compare",
+                            "-Wno-attributes",
+                            "-Wno-implicit-fallthrough",
+                            "-Wno-unused-variable",
+                        ]);
+                    }
+                }
+                if job.is_rtld {
+                    cmd.args([
+                        "-DMLIBC_BUILDING_RTLD=1",
+                        "-fvisibility=hidden",
+                        "-fvisibility-inlines-hidden",
+                    ]);
+                } else {
+                    cmd.arg("-DFRG_HAVE_LIBC=1");
+                }
+                let incs = if job.static_mode { &is_s } else { &is_d };
+                for inc in incs.iter() {
+                    cmd.arg("-isystem");
+                    cmd.arg(inc);
+                }
+                cmd.args([
+                    "-c",
+                    job.src.to_str().unwrap(),
+                    "-o",
+                    job.obj.to_str().unwrap(),
+                ]);
+                let made_by = format!("{cmd:?}");
+                if depfile_is_fresh(&job.obj, &job.dep, &job.src, &compiler, &made_by) {
+                    continue;
+                }
+                let record = job.obj.with_extension("cmd");
+                let _ = fs::remove_file(&record);
+                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                let out = cmd.output().expect("spawn silica clang");
+                if !out.status.success() {
+                    let msg = format!(
+                        "FAILED {}:\n{}",
+                        job.src.display(),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    f.lock().unwrap().push(msg);
+                    break;
+                }
+                fs::write(&record, made_by).expect("record how the object was made");
             }
-            if job.is_rtld {
-                cmd.args(["-DMLIBC_BUILDING_RTLD=1", "-fvisibility=hidden", "-fvisibility-inlines-hidden"]);
-            } else {
-                cmd.arg("-DFRG_HAVE_LIBC=1");
-            }
-            let incs = if job.static_mode { &is_s } else { &is_d };
-            for inc in incs.iter() {
-                cmd.arg("-isystem");
-                cmd.arg(inc);
-            }
-            cmd.args(["-c", job.src.to_str().unwrap(), "-o", job.obj.to_str().unwrap()]);
-            let made_by = format!("{cmd:?}");
-            if depfile_is_fresh(&job.obj, &job.dep, &job.src, &compiler, &made_by) {
-                continue;
-            }
-            let record = job.obj.with_extension("cmd");
-            let _ = fs::remove_file(&record);
-            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-            let out = cmd.output().expect("spawn silica clang");
-            if !out.status.success() {
-                let msg = format!(
-                    "FAILED {}:\n{}",
-                    job.src.display(),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                f.lock().unwrap().push(msg);
-                break;
-            }
-            fs::write(&record, made_by).expect("record how the object was made");
         }));
     }
     for h in handles {
@@ -870,7 +1088,13 @@ fn compile_jobs(
     }
 }
 
-fn build_cxx_runtimes(arch: Arch, ws_root: &Path, llvm_bin: &Path, out_sysroot: &Path, build_dir: &Path) {
+fn build_cxx_runtimes(
+    arch: Arch,
+    ws_root: &Path,
+    llvm_bin: &Path,
+    out_sysroot: &Path,
+    build_dir: &Path,
+) {
     let llvm_src = ws_root.join("llvm-project");
     assert!(
         llvm_src.join("runtimes/CMakeLists.txt").exists(),
@@ -880,12 +1104,16 @@ fn build_cxx_runtimes(arch: Arch, ws_root: &Path, llvm_bin: &Path, out_sysroot: 
     let r_build = build_dir.join("runtimes-build");
     let cmake_mod = llvm_src.join("silica/cmake");
     let flags = format!("{} -O2 -fPIC {}", arch.march_flag(), named(ws_root));
-    let jobs = thread::available_parallelism().map(|n| n.get()).unwrap_or(8).to_string();
+    let jobs = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .to_string();
 
-    eprintln!("[build-sysroot] building libunwind, libc++abi, and libc++ natively for {}", arch.triple());
+    eprintln!(
+        "[build-sysroot] building libunwind, libc++abi, and libc++ natively for {}",
+        arch.triple()
+    );
     run(
-        // What an earlier build found the C library to have says nothing of
-        // this one.
         Command::new("cmake").args([
             "--fresh",
             "-G",
@@ -909,7 +1137,10 @@ fn build_cxx_runtimes(arch: Arch, ws_root: &Path, llvm_bin: &Path, out_sysroot: 
             &format!("-DCMAKE_SYSROOT={}", out_sysroot.display()),
             &format!("-DCMAKE_INSTALL_PREFIX={}", out_sysroot.display()),
             &format!("-DCMAKE_C_COMPILER={}", llvm_bin.join("clang").display()),
-            &format!("-DCMAKE_CXX_COMPILER={}", llvm_bin.join("clang++").display()),
+            &format!(
+                "-DCMAKE_CXX_COMPILER={}",
+                llvm_bin.join("clang++").display()
+            ),
             &format!("-DCMAKE_ASM_COMPILER={}", llvm_bin.join("clang").display()),
             &format!("-DCMAKE_C_COMPILER_TARGET={}", arch.triple()),
             &format!("-DCMAKE_CXX_COMPILER_TARGET={}", arch.triple()),
@@ -954,7 +1185,15 @@ fn build_cxx_runtimes(arch: Arch, ws_root: &Path, llvm_bin: &Path, out_sysroot: 
         "cmake configure llvm runtimes",
     );
     run(
-        Command::new("ninja").args(["-C", r_build.to_str().unwrap(), "-j", &jobs, "unwind", "cxxabi", "cxx"]),
+        Command::new("ninja").args([
+            "-C",
+            r_build.to_str().unwrap(),
+            "-j",
+            &jobs,
+            "unwind",
+            "cxxabi",
+            "cxx",
+        ]),
         "ninja build llvm runtimes",
     );
     run(
@@ -981,7 +1220,9 @@ fn main() {
             "--with-cxx" => with_cxx = true,
             "--no-cxx" => with_cxx = false,
             "--headers-only" => headers_only = true,
-            "--check-abi" => check_abi.push(PathBuf::from(it.next().expect("--check-abi requires a Rust file"))),
+            "--check-abi" => check_abi.push(PathBuf::from(
+                it.next().expect("--check-abi requires a Rust file"),
+            )),
             "--arch" => {
                 let v = it.next().expect("--arch requires amd64 or aarch64");
                 arch = Arch::from_str(&v);
@@ -1016,10 +1257,17 @@ fn main() {
     fs::create_dir_all(&sysroot_inc).unwrap();
     fs::create_dir_all(&sysroot_lib).unwrap();
 
-    // Offline vendored subprojects (zero network clones).
     let sub_dir = mlibc_root.join("third_party");
-    for req in ["frigg", "freestnd-c-hdrs", "freestnd-cxx-hdrs", "libsmarter"] {
-        assert!(sub_dir.join(req).is_dir(), "missing vendored mlibc/third_party/{req}");
+    for req in [
+        "frigg",
+        "freestnd-c-hdrs",
+        "freestnd-cxx-hdrs",
+        "libsmarter",
+    ] {
+        assert!(
+            sub_dir.join(req).is_dir(),
+            "missing vendored mlibc/third_party/{req}"
+        );
     }
 
     let gen_static = build_dir.join("gen-static");
@@ -1030,12 +1278,22 @@ fn main() {
 
     check_abi.push(mlibc_root.join("crates/libc/src/silica.rs"));
     for file in &check_abi {
-        check_rust_abi(arch, file, &llvm_bin, &sysroot_inc, &mlibc_root.join("sysdeps/silica/include"), &build_dir);
+        check_rust_abi(
+            arch,
+            file,
+            &llvm_bin,
+            &sysroot_inc,
+            &mlibc_root.join("sysdeps/silica/include"),
+            &build_dir,
+        );
     }
 
-    // The compiler's own runtime is built against these headers, and libc links that runtime.
     if headers_only {
-        eprintln!("[build-sysroot] {} headers ready at {}", arch.triple(), sysroot_inc.display());
+        eprintln!(
+            "[build-sysroot] {} headers ready at {}",
+            arch.triple(),
+            sysroot_inc.display()
+        );
         return;
     }
 
@@ -1043,7 +1301,10 @@ fn main() {
     let silica_sysdeps_o = sysdeps_object(&sysdeps_a, &build_dir, &llvm_bin);
     let (memory_o, rtld_memory_o) = memory_objects(&memory_a, &build_dir, &llvm_bin);
 
-    let clang_res = run_capture(Command::new(llvm_bin.join("clang")).arg("-print-resource-dir"), "clang -print-resource-dir");
+    let clang_res = run_capture(
+        Command::new(llvm_bin.join("clang")).arg("-print-resource-dir"),
+        "clang -print-resource-dir",
+    );
     let make_includes = |gen_dir: &Path| -> Vec<PathBuf> {
         let a = arch.upstream_dir();
         vec![
@@ -1074,7 +1335,10 @@ fn main() {
     let (rtld_only, libc_cpp_and_s, c_sources) = collect_sources(arch, &mlibc_root);
     let make_obj = |prefix: &str, rel: &Path| -> (PathBuf, PathBuf) {
         let flat = rel.to_str().unwrap().replace('/', "_");
-        (obj_dir.join(format!("{prefix}_{flat}.o")), obj_dir.join(format!("{prefix}_{flat}.d")))
+        (
+            obj_dir.join(format!("{prefix}_{flat}.o")),
+            obj_dir.join(format!("{prefix}_{flat}.d")),
+        )
     };
 
     let mut jobs = Vec::new();
@@ -1082,16 +1346,25 @@ fn main() {
     let mut dynamic_libc_objs = Vec::new();
     let mut dynamic_rtld_objs = Vec::new();
 
-    // Static rtld objects (for libc.a / Static PIE).
     for rel in &rtld_only {
         let is_cpp = rel.extension().is_some_and(|e| e == "cpp");
         let (obj, dep) = make_obj("rtld_s", rel);
         static_objs.push(obj.clone());
-        jobs.push(CompileJob { src: mlibc_root.join(rel), obj, dep, is_cpp, is_rtld: true, static_mode: true, extra_c_flags: false });
+        jobs.push(CompileJob {
+            src: mlibc_root.join(rel),
+            obj,
+            dep,
+            is_cpp,
+            is_rtld: true,
+            static_mode: true,
+            extra_c_flags: false,
+        });
     }
-    // Dynamic rtld objects (for ld-silica.so).
     let mut dyn_rtld_srcs = rtld_only.clone();
-    dyn_rtld_srcs.push(PathBuf::from(format!("sysdeps/silica/{}/rtld_entry.S", arch.name())));
+    dyn_rtld_srcs.push(PathBuf::from(format!(
+        "sysdeps/silica/{}/rtld_entry.S",
+        arch.name()
+    )));
     dyn_rtld_srcs.push(PathBuf::from("options/internal/gcc/stack_protector.cpp"));
     dyn_rtld_srcs.push(PathBuf::from("options/internal/gcc/guard-abi.cpp"));
     dyn_rtld_srcs.push(PathBuf::from("options/internal/generic/allocator.cpp"));
@@ -1106,47 +1379,86 @@ fn main() {
         let is_cpp = rel.extension().is_some_and(|e| e == "cpp");
         let (obj, dep) = make_obj("rtld_d", rel);
         dynamic_rtld_objs.push(obj.clone());
-        jobs.push(CompileJob { src: mlibc_root.join(rel), obj, dep, is_cpp, is_rtld: true, static_mode: false, extra_c_flags: false });
+        jobs.push(CompileJob {
+            src: mlibc_root.join(rel),
+            obj,
+            dep,
+            is_cpp,
+            is_rtld: true,
+            static_mode: false,
+            extra_c_flags: false,
+        });
     }
-    // Core libc C++/ASM objects (compiled once for static libc.a, once for dynamic libc.so).
     for rel in &libc_cpp_and_s {
         let is_cpp = rel.extension().is_some_and(|e| e == "cpp");
         let (obj_s, dep_s) = make_obj("libc_s", rel);
         static_objs.push(obj_s.clone());
-        jobs.push(CompileJob { src: mlibc_root.join(rel), obj: obj_s, dep: dep_s, is_cpp, is_rtld: false, static_mode: true, extra_c_flags: false });
+        jobs.push(CompileJob {
+            src: mlibc_root.join(rel),
+            obj: obj_s,
+            dep: dep_s,
+            is_cpp,
+            is_rtld: false,
+            static_mode: true,
+            extra_c_flags: false,
+        });
 
         let (obj_d, dep_d) = make_obj("libc_d", rel);
         dynamic_libc_objs.push(obj_d.clone());
-        jobs.push(CompileJob { src: mlibc_root.join(rel), obj: obj_d, dep: dep_d, is_cpp, is_rtld: false, static_mode: false, extra_c_flags: false });
+        jobs.push(CompileJob {
+            src: mlibc_root.join(rel),
+            obj: obj_d,
+            dep: dep_d,
+            is_cpp,
+            is_rtld: false,
+            static_mode: false,
+            extra_c_flags: false,
+        });
     }
-    // Core libc C objects (shared between static & dynamic since compiled -fPIC without static-only headers).
     for rel in &c_sources {
         let (obj, dep) = make_obj("c", rel);
         static_objs.push(obj.clone());
         dynamic_libc_objs.push(obj.clone());
-        jobs.push(CompileJob { src: mlibc_root.join(rel), obj, dep, is_cpp: false, is_rtld: false, static_mode: false, extra_c_flags: true });
+        jobs.push(CompileJob {
+            src: mlibc_root.join(rel),
+            obj,
+            dep,
+            is_cpp: false,
+            is_rtld: false,
+            static_mode: false,
+            extra_c_flags: true,
+        });
     }
 
-    eprintln!("[build-sysroot] compiling {} mlibc translation units ({})", jobs.len(), arch.triple());
+    eprintln!(
+        "[build-sysroot] compiling {} mlibc translation units ({})",
+        jobs.len(),
+        arch.triple()
+    );
     compile_jobs(arch, &ws_root, &llvm_bin, jobs, &incs_static, &incs_dynamic);
 
-    // Deterministic archive libc.a (static & Static PIE).
     let libc_a = sysroot_lib.join("libc.a");
     let _ = fs::remove_file(&libc_a);
     let mut ar = Command::new(llvm_bin.join("llvm-ar"));
-    ar.arg("rcsD").arg(&libc_a).arg(&silica_sysdeps_o).arg(&memory_o);
+    ar.arg("rcsD")
+        .arg(&libc_a)
+        .arg(&silica_sysdeps_o)
+        .arg(&memory_o);
     for o in &static_objs {
         ar.arg(o);
     }
     run(&mut ar, "llvm-ar rcsD libc.a");
 
-    // Link capability-scoped dynamic linker: ld-silica.so.
     let ld_so = sysroot_lib.join("ld-silica.so");
     let builtins = PathBuf::from(&clang_res)
         .join("lib")
         .join(arch.triple())
         .join("libclang_rt.builtins.a");
-    assert!(builtins.exists(), "missing compiler runtime {} (run os/tools/toolchain.sh)", builtins.display());
+    assert!(
+        builtins.exists(),
+        "missing compiler runtime {} (run os/tools/toolchain.sh)",
+        builtins.display()
+    );
     let mut ld_cmd = Command::new(llvm_bin.join("ld.lld"));
     ld_cmd.args([
         "-shared",
@@ -1171,7 +1483,6 @@ fn main() {
     ld_cmd.arg(&builtins);
     run(&mut ld_cmd, "ld.lld ld-silica.so");
 
-    // Link shared C library: libc.so (links against ld-silica.so so silica_rt has one instance).
     let libc_so = sysroot_lib.join("libc.so");
     let mut libc_so_cmd = Command::new(llvm_bin.join("ld.lld"));
     libc_so_cmd.args([
@@ -1200,9 +1511,14 @@ fn main() {
         let _ = fs::set_permissions(&ld_so, fs::Permissions::from_mode(0o755));
         let _ = fs::set_permissions(&libc_so, fs::Permissions::from_mode(0o755));
     }
-    check_declared(arch, &llvm_bin, &sysroot_inc, &[&libc_so, &ld_so], &build_dir);
+    check_declared(
+        arch,
+        &llvm_bin,
+        &sysroot_inc,
+        &[&libc_so, &ld_so],
+        &build_dir,
+    );
 
-    // Build CRT objects: crt1.o, Scrt1.o, rcrt1.o, crti.o, crtn.o.
     for crt in ["crt1", "Scrt1", "rcrt1", "crti", "crtn"] {
         let src = mlibc_root.join(format!("sysdeps/silica/{}/{crt}.S", arch.name()));
         let dst = sysroot_lib.join(format!("{crt}.o"));
@@ -1220,8 +1536,18 @@ fn main() {
         );
     }
 
-    // Remove any legacy dummy archives from stale sysroots (zero shims!).
-    for stale in ["libm.a", "libpthread.a", "librt.a", "libdl.a", "libutil.a", "libresolv.a", "libssp.a", "libssp_nonshared.a", "libstdc++.a", "crt0.o"] {
+    for stale in [
+        "libm.a",
+        "libpthread.a",
+        "librt.a",
+        "libdl.a",
+        "libutil.a",
+        "libresolv.a",
+        "libssp.a",
+        "libssp_nonshared.a",
+        "libstdc++.a",
+        "crt0.o",
+    ] {
         let p = sysroot_lib.join(stale);
         if p.exists() {
             let _ = fs::remove_file(p);
@@ -1233,9 +1559,14 @@ fn main() {
     }
 
     #[cfg(unix)]
-    install_sysroot_link(&llvm_bin, arch, &out_sysroot).expect("install Clang's default Silica sysroot");
+    install_sysroot_link(&llvm_bin, arch, &out_sysroot)
+        .expect("install Clang's default Silica sysroot");
 
-    eprintln!("[build-sysroot] SUCCESS: native {} sysroot ready at {}", arch.triple(), out_sysroot.display());
+    eprintln!(
+        "[build-sysroot] SUCCESS: native {} sysroot ready at {}",
+        arch.triple(),
+        out_sysroot.display()
+    );
 }
 
 #[cfg(unix)]
@@ -1243,14 +1574,19 @@ fn install_sysroot_link(llvm_bin: &Path, arch: Arch, out_sysroot: &Path) -> std:
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::symlink;
 
-    let dir = llvm_bin.canonicalize()?.parent().ok_or(ErrorKind::InvalidInput)?.join("sysroot");
+    let dir = llvm_bin
+        .canonicalize()?
+        .parent()
+        .ok_or(ErrorKind::InvalidInput)?
+        .join("sysroot");
     fs::create_dir_all(&dir)?;
     if !dir.symlink_metadata()?.is_dir() {
-        return Err(Error::other(format!("{} is not a real directory", dir.display())));
+        return Err(Error::other(format!(
+            "{} is not a real directory",
+            dir.display()
+        )));
     }
 
-    // Clang resolves the link relative to its own prefix. The caller may
-    // choose a nested prefix or a relative path to the runtime.
     let root = out_sysroot.canonicalize()?;
     let mut base = dir.as_path();
     let mut target = PathBuf::new();
@@ -1266,7 +1602,6 @@ fn install_sysroot_link(llvm_bin: &Path, arch: Arch, out_sysroot: &Path) -> std:
         Err(e) if e.kind() == ErrorKind::NotFound => return symlink(target, link),
         Err(e) => return Err(e),
     }
-    // Replace legacy absolute links without a missing-link window.
     let next = dir.join(format!(".{}.{}", arch.triple(), std::process::id()));
     symlink(target, &next)?;
     if let Err(e) = fs::rename(&next, &link) {
@@ -1281,8 +1616,6 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
-    /// An object is kept while the command, the compiler and the source are
-    /// those that made it, and made again when any of them is another.
     #[test]
     fn an_object_made_by_another_command_is_made_again() {
         use std::os::unix::fs::PermissionsExt;
@@ -1308,7 +1641,10 @@ mod tests {
                 extra_c_flags: false,
             };
             compile_jobs(Arch::Amd64, Path::new(ws), &tmp, vec![job], &[], &[]);
-            fs::read_to_string(tmp.join("runs")).unwrap().lines().count()
+            fs::read_to_string(tmp.join("runs"))
+                .unwrap()
+                .lines()
+                .count()
         };
         assert_eq!(runs("/one"), 1);
         assert_eq!(runs("/one"), 1, "nothing changed");
@@ -1342,7 +1678,10 @@ mod tests {
         for arch in [Arch::Amd64, Arch::Aarch64] {
             let link = root.join("compiler/prefix/sysroot").join(arch.triple());
             assert!(fs::read_link(&link).unwrap().is_relative());
-            assert_eq!(fs::read_to_string(link.join("identity")).unwrap(), arch.triple());
+            assert_eq!(
+                fs::read_to_string(link.join("identity")).unwrap(),
+                arch.triple()
+            );
         }
         fs::remove_dir_all(tmp).unwrap();
     }

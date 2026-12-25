@@ -9,4 +9,4 @@
 #define NZERO 20
 #endif
 
-#endif /* _ABIBITS_SIG_LIMITS_H */
+#endif

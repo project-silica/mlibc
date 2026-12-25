@@ -3,4 +3,4 @@
 
 typedef unsigned int nlink_t;
 
-#endif /* _ABIBITS_NLINK_T_H */
+#endif

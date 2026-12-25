@@ -287,6 +287,8 @@ cross_env = []
 if cross_test_locpath != ''
 	cross_env += ['LOCPATH=' + cross_test_locpath]
 endif
+wrap = executable('wrap', 'wrap.c', native: true)
+launch = find_program('env', native: true)
 
 # Our ubsan implementation can't be used by the tests themselves,
 # since it is internal to libc.so and ld.so.
@@ -361,8 +363,6 @@ else
 	endif
 endif
 
-py = import('python').find_installation('python3')
-
 foreach test_name : all_test_cases
 	test_subdir = test_name.split('/')[0]
 	test_short_name = test_name.split('/')[1]
@@ -399,11 +399,12 @@ foreach test_name : all_test_cases
 
 	if wrapped_test_cases.contains(test_name)
 		test(test_short_name,
-			py,
+			launch,
 			suite: test_subdir,
 			should_fail: should_fail,
 			args: [
-				meson.global_source_root() + '/tests/' + test_name + '.py',
+				wrap,
+				test_short_name,
 				exec
 			],
 			timeout: timeout_sec,
@@ -430,11 +431,12 @@ foreach test_name : all_test_cases
 
 		if wrapped_test_cases.contains(test_name)
 			test(test_short_name,
-				py,
+				launch,
 				suite: ['host-libc', test_subdir],
 				should_fail: should_fail,
 				args: [
-					meson.project_source_root() + '/tests/' + test_name + '.py',
+					wrap,
+					test_short_name,
 					exec
 				],
 				timeout: timeout_sec,

@@ -1,7 +1,3 @@
-/* Static PIE startup (rcrt1.o) for aarch64-projectsilica-silica.
- * Self-relocates R_AARCH64_RELATIVE (1027) entries from _DYNAMIC before
- * entering __silica_rt_start(ProcessInfo *info).
- */
 .section .text
 .weak _DYNAMIC
 .hidden _DYNAMIC
@@ -15,16 +11,16 @@ _start:
 	mov x9, sp
 	and x9, x9, #-16
 	mov sp, x9
-	mov x19, x0 /* preserve ProcessInfo* */
+	mov x19, x0
 
 	adrp x20, __ehdr_start
-	add x20, x20, :lo12:__ehdr_start /* load_bias */
+	add x20, x20, :lo12:__ehdr_start
 	adrp x9, _DYNAMIC
 	add x9, x9, :lo12:_DYNAMIC
 	cbz x9, .Lreloc_done
 
-	mov x10, #0 /* DT_RELA (7) */
-	mov x11, #0 /* DT_RELASZ (8) */
+	mov x10, #0
+	mov x11, #0
 .Ldyn_loop:
 	ldr x12, [x9]
 	cbz x12, .Ldyn_done
@@ -43,9 +39,9 @@ _start:
 .Ldyn_done:
 	cbz x10, .Lreloc_done
 	cbz x11, .Lreloc_done
-	add x10, x10, x20 /* rela_ptr */
-	add x11, x10, x11 /* rela_end */
-	mov w15, #1027    /* R_AARCH64_RELATIVE */
+	add x10, x10, x20
+	add x11, x10, x11
+	mov w15, #1027
 .Lrela_loop:
 	cmp x10, x11
 	b.hs .Lreloc_done
