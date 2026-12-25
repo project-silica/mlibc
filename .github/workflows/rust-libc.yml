@@ -13,9 +13,9 @@ jobs:
                 apt-get update
                 apt-get install -y meson ninja-build \
                                 python3-setuptools python3-jsonschema \
-                                python3-pexpect python3-pip python3-clang \
-                                netbase clang lld rustfmt git rsync
-                pip install --break-system-packages -U xbstrap pyexpect
+                                python3-pip rustup llvm libclang-dev make \
+                                netbase clang lld git rsync
+                pip install --break-system-packages -U xbstrap
           - name: Prepare directories
             run: |
                 mkdir src/
@@ -25,6 +25,14 @@ jobs:
             uses: actions/checkout@v2
             with:
               path: src/mlibc/
+          - name: Build and test the header tools
+            shell: bash
+            run: |
+                rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+                rustup default 1.100.1
+                cargo test --locked --manifest-path tools/headers/Cargo.toml
+                cargo build --locked --manifest-path tools/headers/Cargo.toml
+            working-directory: src/mlibc/
           - name: Prepare src/
             run: |
                 cp mlibc/ci/bootstrap.yml .
@@ -43,7 +51,9 @@ jobs:
             run: 'xbstrap install mlibc-headers-only'
             working-directory: build/
           - name: Run generator
+            shell: bash
             run: |
-                python3 ./scripts/rust-libc.py ../../build/packages/mlibc-headers-only/usr/include gcc | rustfmt
+                set -o pipefail
+                ./tools/headers/target/debug/headers bindings scripts ../../build/packages/mlibc-headers-only/usr/include gcc | rustfmt
             working-directory: src/mlibc/
 

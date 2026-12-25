@@ -4,9 +4,11 @@ on: [merge_group, pull_request]
 
 jobs:
   pre-commit:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
 
     - uses: actions/checkout@v4
       with:
@@ -15,5 +17,13 @@ jobs:
     - run: 'cmp .clang-format common-config/.clang-format'
       name: 'Check .clang-format is up to date'
 
-    - uses: actions/setup-python@v3
-    - uses: pre-commit/action@v3.0.1
+    - name: Check the formatting of what changed
+      env:
+        BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y clang-format-19
+        git diff -z --name-only --diff-filter=d "$BASE...HEAD" -- \
+          'sysdeps/managarm/*.'{cpp,hpp,h} 'sysdeps/demo/*.'{cpp,hpp,h} |
+          xargs -0r clang-format-19 --dry-run --Werror
