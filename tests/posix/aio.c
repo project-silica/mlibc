@@ -219,6 +219,55 @@ static void test_suspend() {
 	free(ptr);
 }
 
+static void test_cancel_fd_then_reuse() {
+	const size_t size = 1 << 20;
+	char *data = calloc(1, size);
+	assert(data);
+
+	int fds[2];
+	assert(pipe(fds) == 0);
+	int fd = open(TEST_FILE, O_RDWR | O_CREAT | O_TRUNC, 0666);
+	assert(fd >= 0);
+
+	struct aiocb cb;
+	const struct aiocb *list[1] = {&cb};
+
+	for (int i = 0; i < 50; i++) {
+		assert(pwrite(fd, data, size, 0) == (ssize_t)size);
+
+		memset(&cb, 0, sizeof(cb));
+		cb.aio_fildes = fd;
+		assert(aio_fsync(O_SYNC, &cb) == 0);
+		if (aio_cancel(fd, NULL) == AIO_CANCELED)
+			assert(aio_error(&cb) == ECANCELED);
+		wait_for_aio(&cb);
+		aio_return(&cb);
+
+		char byte = 0;
+		memset(&cb, 0, sizeof(cb));
+		cb.aio_fildes = fds[0];
+		cb.aio_buf = &byte;
+		cb.aio_nbytes = 1;
+		assert(aio_read(&cb) == 0);
+
+		struct timespec timeout = {.tv_sec = 0, .tv_nsec = 5000000};
+		assert(aio_suspend(list, 1, &timeout) == -1);
+		assert(errno == EAGAIN);
+
+		assert(write(fds[1], "x", 1) == 1);
+		wait_for_aio(&cb);
+		assert(aio_error(&cb) == 0);
+		assert(aio_return(&cb) == 1);
+		assert(byte == 'x');
+	}
+
+	close(fds[0]);
+	close(fds[1]);
+	close(fd);
+	unlink(TEST_FILE);
+	free(data);
+}
+
 static void test_errors() {
 	struct aiocb cb;
 	memset(&cb, 0, sizeof(cb));
@@ -264,6 +313,7 @@ int main() {
 	test_lio();
 	test_cancel();
 	test_suspend();
+	test_cancel_fd_then_reuse();
 	test_errors();
 #if !defined(__x86_64__)
 	}
