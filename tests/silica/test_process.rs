@@ -2,7 +2,7 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::silica::process::{CommandExt, DirAccess, Image};
+use std::os::silica::process::{ChildExt, CommandExt, DirAccess, Image};
 use std::process::{Command, Stdio};
 
 const PROGRAM: &str = "/work/probe";
@@ -1166,6 +1166,21 @@ fn main() {
     killed.kill().unwrap();
     assert!(!killed.wait().unwrap().success());
     assert_eq!(killed.stdout.take().unwrap().read(&mut [0; 1]).unwrap(), 0);
+    // Stopped while another thread waits for it, and stopped again after.
+    let mut waited = command().arg("park").stdout(Stdio::piped()).spawn().unwrap();
+    let stopper = waited.stopper().unwrap();
+    let mut stream = waited.stdout.take().unwrap();
+    let waiter = std::thread::spawn(move || waited.wait().unwrap());
+    stopper.stop().unwrap();
+    assert!(!waiter.join().unwrap().success());
+    assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+    stopper.stop().unwrap();
+    let mut ended = command().arg("ok").stdout(Stdio::piped()).spawn().unwrap();
+    let stopper = ended.stopper().unwrap();
+    assert!(ended.wait().unwrap().success());
+    stopper.stop().unwrap();
+    assert!(ended.wait().unwrap().success());
+    assert_eq!(kind(ended.stopper()), Some(ErrorKind::Unsupported));
     let mut fault = command()
         .arg("fault")
         .stdout(Stdio::piped())
