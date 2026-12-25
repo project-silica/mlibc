@@ -288,6 +288,7 @@ if cross_test_locpath != ''
 	cross_env += ['LOCPATH=' + cross_test_locpath]
 endif
 wrap = executable('wrap', 'wrap.c', native: true)
+launch = find_program('env', native: true)
 
 # Our ubsan implementation can't be used by the tests themselves,
 # since it is internal to libc.so and ld.so.
@@ -398,10 +399,11 @@ foreach test_name : all_test_cases
 
 	if wrapped_test_cases.contains(test_name)
 		test(test_short_name,
-			wrap,
+			launch,
 			suite: test_subdir,
 			should_fail: should_fail,
 			args: [
+				wrap,
 				test_short_name,
 				exec
 			],
@@ -429,10 +431,11 @@ foreach test_name : all_test_cases
 
 		if wrapped_test_cases.contains(test_name)
 			test(test_short_name,
-				wrap,
+				launch,
 				suite: ['host-libc', test_subdir],
 				should_fail: should_fail,
 				args: [
+					wrap,
 					test_short_name,
 					exec
 				],
