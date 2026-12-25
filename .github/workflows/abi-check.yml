@@ -62,7 +62,7 @@ jobs:
           RUSTUP_TOOLCHAIN: 1.100.1
         run: |
           rustup toolchain install 1.100.1 --profile minimal
-          cargo build --locked --manifest-path src/mlibc/tools/headers/Cargo.toml
+          cargo build --locked --manifest-path src/mlibc/scripts/headers/Cargo.toml
       - name: Get libgcc-binaries
         run: |
             set -e
@@ -115,7 +115,7 @@ jobs:
           extra_args="--ld-library-path /usr/$triple/"
           echo "Comparing ABI of mlibc against glibc for ${{matrix.arch}}" >> $GITHUB_STEP_SUMMARY
           echo '```diff' >> $GITHUB_STEP_SUMMARY
-          ../src/mlibc/tools/headers/target/debug/headers compare \
+          ../src/mlibc/scripts/headers/target/debug/headers compare \
             --config ../src/mlibc/scripts/header-abi-compare-config.yml \
             --arch "$arch" \
             $extra_args \

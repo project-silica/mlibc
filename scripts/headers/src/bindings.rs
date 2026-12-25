@@ -233,7 +233,6 @@ impl Generator {
             kind::CONSTANT_ARRAY => return format!("[{}; {}]", self.ty(c, ty.element(), false), ty.elements()),
             kind::INCOMPLETE_ARRAY => return format!("*mut {}", self.ty(c, ty.element(), false)),
             kind::POINTER => return self.pointer(c, ty.pointee()),
-            kind::TYPEDEF => return ty.spelling(),
             kind::ELABORATED if is_va_list(ty) => "*mut c_char",
             kind::ELABORATED if c.is_anonymous() => return format!("crate::{}", name_of(c)),
             kind::ELABORATED => {

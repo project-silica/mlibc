@@ -1,7 +1,7 @@
 /subprojects/*
 !/subprojects/*.wrap
 !/subprojects/packagefiles
-/tools/*/target
+/scripts/headers/target
 *.xbstrap
 # editor configs:
 .vscode
