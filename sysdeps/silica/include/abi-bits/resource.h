@@ -23,7 +23,6 @@ extern "C" {
 #define RLIMIT_STACK  6
 #define RLIMIT_AS     7
 
-/* What the kernel accounts to a program: its processor's time. */
 struct rusage {
 	struct timeval ru_utime;
 	struct timeval ru_stime;
@@ -33,4 +32,4 @@ struct rusage {
 }
 #endif
 
-#endif /* _ABIBITS_RESOURCE_H */
+#endif

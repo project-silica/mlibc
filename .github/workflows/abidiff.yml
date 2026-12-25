@@ -125,9 +125,8 @@ jobs:
           )
       - name: Compare
         run: |
-          # TODO(arsen): does this require handling for version suffixes?
           set -e +x
-          exec 2>&1 # work around GHA foolishly decoupling stdout and stderr
+          exec 2>&1
 
           exitcode=0
           git -C mlibc-branch show -s --format=%s | grep -q abi-break || \

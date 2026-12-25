@@ -1,5 +1,3 @@
-//! Exercise std::process::Command against the live capability runtime.
-
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::silica::process::{ChildExt, CommandExt, DirAccess, Image};
@@ -38,26 +36,18 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-// The parent can cancel using bit 0. The child gets only a fixed data
-// badge with write-only authority and must never be able to create
-// cancellation or read authority from it.
 fn check_signal() {
     const EIO: i32 = 40;
     let first = __silica_sys_native_first_grant();
     let scratch = __silica_sys_native_cap_free_slot();
     assert_ne!(scratch, 0);
-    // Re-badging an already-badged notification cap must fail.
     assert_ne!(__silica_sys_native_cap_derive(scratch, first, 2, 1), 0);
-    // Grant 0 has no READ right, so polling/waiting on it must fail with EIO.
     let mut badge = 0u64;
-    // SAFETY: `badge` is a valid aligned output slot for the poll syscall.
     assert_eq!(
         unsafe { __silica_sys_native_notify_wait(first, 0, 0, &mut badge) },
         EIO
     );
-    // Narrowing a write-only cap to READ yields empty rights (neither wait nor signal).
     if __silica_sys_native_cap_derive(scratch, first, 1, 0) == 0 {
-        // SAFETY: `badge` is a valid aligned output slot for the poll syscall.
         assert_eq!(
             unsafe { __silica_sys_native_notify_wait(scratch, 0, 0, &mut badge) },
             EIO
@@ -73,15 +63,10 @@ fn corrupt_output() {
     let first = __silica_sys_native_first_grant();
     let scratch = __silica_sys_native_cap_free_slot();
     assert_ne!(scratch, 0);
-    // Grant 3 is already mapped by startup; derive a second cap to the same
-    // stdout frame so we can map it and corrupt the shared producer position.
     assert_eq!(__silica_sys_native_cap_derive(scratch, first + 3, 3, 0), 0);
     let mut address = 0;
-    // SAFETY: `scratch` is a fresh RW cap to our own stdout frame (grant 3).
     let handle = unsafe { __silica_sys_native_peer_map(scratch, 14, 1, &mut address) };
     assert_ne!(handle, 0);
-    // SAFETY: the first word of the page-aligned header is the atomic
-    // producer position. Store a value outside both laps of the ring.
     unsafe { &*(address as *const AtomicU32) }.store(u32::MAX, Ordering::Release);
     assert_eq!(__silica_sys_native_notify_signal(first), 0);
     assert_eq!(__silica_sys_native_peer_unmap(handle), 0);
@@ -102,8 +87,6 @@ fn names(path: &str) -> Vec<String> {
     names
 }
 
-/// A child with /src to read, /out to change, and its place in /src/deep. It
-/// tries what a hostile one would.
 fn in_directories() {
     use std::fs;
     assert_eq!(std::env::current_dir().unwrap().to_str(), Some("/src/deep"));
@@ -113,7 +96,6 @@ fn in_directories() {
 
     assert_eq!(kind(fs::write("/src/top", b"changed")), Some(ErrorKind::PermissionDenied));
     assert_eq!(kind(fs::write("/src/new", b"")), Some(ErrorKind::PermissionDenied));
-    // Refused when it is opened, not at the first write.
     for path in ["/src/top", "/src/deep/here"] {
         for append in [false, true] {
             let mut how = fs::File::options();
@@ -133,7 +115,6 @@ fn in_directories() {
     fs::create_dir("/out/dir").unwrap();
     fs::rename("/out/made", "/out/dir/made").unwrap();
 
-    // Beside and above what it was given, by the parent's names and its own.
     for path in [
         "/work", "/work/secret", "/secret", "/src/../secret", "/src/../../work/secret",
         "../../secret", "../../../work/secret", "/out/../secret", "/..", "..//../out/dir",
@@ -142,7 +123,6 @@ fn in_directories() {
         assert!(fs::read(path).is_err(), "{path}");
     }
 
-    // A program of its own gets no more than it has.
     let image = Image::new(&fs::read("/src/probe").unwrap()).unwrap();
     let own = || {
         let mut cmd = Command::new("own");
@@ -155,7 +135,6 @@ fn in_directories() {
     assert!(same.unwrap().success());
 }
 
-/// A child with /work to read and, inside it, /work/deep to change.
 fn in_nested_directories() {
     use std::fs;
     assert_eq!(names("/"), ["work"]);
@@ -175,8 +154,6 @@ fn in_nested_directories() {
     assert!(fs::rename("/work/deep", "/work/other").is_err());
 }
 
-/// A child with /work/tree/deep to read and /work/out to change, and nothing
-/// of /work or /work/tree but the way there.
 fn at_their_paths() {
     use std::fs;
     assert_eq!(std::env::current_dir().unwrap().to_str(), Some("/work/tree/deep"));
@@ -201,8 +178,6 @@ fn at_their_paths() {
     assert_eq!(fs::canonicalize("tree/deep/here").unwrap().to_str(), Some("/work/tree/deep/here"));
 }
 
-/// A child with /tree to run, /tree/deep and /out to change, and both /tree
-/// and /out in its PATH.
 fn runs_by_name() {
     use std::fs;
     let same = Command::new("probe").arg("started").status().unwrap();
@@ -218,7 +193,6 @@ fn runs_by_name() {
         .status();
     assert!(fewer.unwrap().success());
 
-    // Not from where a program could have been put, whatever PATH says.
     for path in ["/out/own", "/tree/deep/own"] {
         fs::copy("/tree/probe", path).unwrap();
         assert_eq!(kind(Command::new(path).spawn()), Some(ErrorKind::PermissionDenied));
@@ -229,16 +203,14 @@ fn runs_by_name() {
     assert_eq!(kind(Command::new("probe").env("PATH", "/out").spawn()), Some(ErrorKind::NotFound));
     assert_eq!(kind(Command::new("/none/probe").spawn()), Some(ErrorKind::NotFound));
     let text = Command::new("/tree/top").spawn().unwrap_err();
-    assert_eq!(text.raw_os_error(), Some(110)); // Silica ENOEXEC
+    assert_eq!(text.raw_os_error(), Some(110));
     for path in ["/tree/new", "/tree/probe"] {
         assert_eq!(kind(fs::write(path, b"changed")), Some(ErrorKind::PermissionDenied));
     }
-    // But by its file it can start what it likes, with what it has.
     let own = Image::open("/out/own").unwrap();
     let mut cmd = Command::new("own");
     cmd.image(&own, 23).arg("started").grant_dir("x", "/out", DirAccess::Read).grant_all_dirs();
     assert!(cmd.status().unwrap().success());
-    // And lend all it has to a program that is to change none of it.
     let mut cmd = Command::new("own");
     let reads = cmd.image(&own, 23).arg("only reads").grant_all_dirs_to_read().status().unwrap();
     assert!(reads.success(), "{reads}");
@@ -246,7 +218,6 @@ fn runs_by_name() {
     assert_eq!(Image::open("/out/own").unwrap_err().raw_os_error(), Some(110));
     assert_eq!(kind(Image::open("/out/none")), Some(ErrorKind::NotFound));
 
-    // A child it only lets read has the program and starts nothing by name.
     let reader = Command::new("probe")
         .arg("runs nothing")
         .grant_dir("tree", "/tree", DirAccess::Read)
@@ -254,7 +225,6 @@ fn runs_by_name() {
     assert!(reader.unwrap().success());
 }
 
-/// A child with the directories of [`runs_by_name`], all of them to read.
 fn only_reads() {
     use std::fs;
     assert_eq!(fs::read("/tree/top").unwrap(), b"top");
@@ -266,8 +236,6 @@ fn only_reads() {
     assert!(Command::new("/tree/probe").arg("ok").spawn().is_err());
 }
 
-/// Its input, output and errors are pipes of its parent's, and those of the
-/// programs it starts are its own.
 fn passes_on() {
     use std::fs::{self, File};
     let probe = |mode: &str| {
@@ -275,15 +243,12 @@ fn passes_on() {
         cmd.arg(mode);
         cmd
     };
-    // One that takes no input leaves it all, however long it runs.
     assert!(probe("ok").status().unwrap().success());
     assert!(probe("says").status().unwrap().success());
-    // Unbuffered: what this takes is all it takes.
     let mut input = File::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
     let mut first = [0; 6];
     input.read_exact(&mut first).unwrap();
     assert_eq!(&first, b"first\n");
-    // The rest goes through it and comes out before it is said to have ended.
     let mut left = vec![0; BYTES / 2];
     input.read_exact(&mut left).unwrap();
     io::stdout().write_all(&left).unwrap();
@@ -291,7 +256,6 @@ fn passes_on() {
     assert!(probe("echo").status().unwrap().success());
     println!("end");
 
-    // Files, and one command's output as the input of another.
     let data = pattern();
     fs::write("/out/data", &data).unwrap();
     let mut from = probe("echo");
@@ -302,11 +266,9 @@ fn passes_on() {
     assert!(to.status().unwrap().success());
     assert!(from.wait().unwrap().success());
     assert!(fs::read("/out/copy").unwrap() == data);
-    // Errors where the output goes.
     let mut says = probe("says");
     says.stdout(Stdio::null()).stderr(io::stdout());
     assert!(says.status().unwrap().success());
-    // It gets no end of the parent's: this one is closed to it.
     let closed = File::open("/out/data").unwrap();
     let broken = probe("broken").stdout(closed).status().unwrap();
     assert!(broken.success(), "{broken}");
@@ -317,12 +279,10 @@ fn passes_on() {
 
 const BYTES: usize = 100_000;
 
-/// What C has to start programs with, and to wait for them.
 mod c {
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::io;
 
-    /// `posix_spawn_file_actions_t` and `posix_spawnattr_t`.
     #[repr(C)]
     pub struct Opaque(*mut c_void);
 
@@ -379,7 +339,6 @@ mod c {
         if error == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(error)) }
     }
 
-    /// Start `args[0]`, through `PATH` if it is a name alone.
     pub fn start(args: &[&str], actions: &[Action], flags: i16) -> io::Result<c_int> {
         let strings: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap()).collect();
         let mut list: Vec<_> = strings.iter().map(|a| a.as_ptr()).collect();
@@ -387,7 +346,6 @@ mod c {
         let (mut made, mut attributes) = (Opaque(std::ptr::null_mut()), Opaque(std::ptr::null_mut()));
         let mut pid = -1;
         let run = if args[0].contains('/') { posix_spawn } else { posix_spawnp };
-        // SAFETY: every string and record is there until the program runs.
         unsafe {
             result(posix_spawn_file_actions_init(&mut made))?;
             result(posix_spawnattr_init(&mut attributes))?;
@@ -409,10 +367,8 @@ mod c {
         }
     }
 
-    /// Whose end this is, what it left with and the signal it ended by.
     pub fn wait(pid: c_int, flags: c_int) -> io::Result<(c_int, c_int, c_int)> {
         let mut status = -1;
-        // SAFETY: a place for the status.
         match unsafe { waitpid(pid, &mut status, flags) } {
             -1 => Err(io::Error::last_os_error()),
             pid => Ok((pid, status & 0xff, status >> 8)),
@@ -420,12 +376,10 @@ mod c {
     }
 
     pub fn can_run(path: &CStr) -> bool {
-        // SAFETY: a string.
         unsafe { access(path.as_ptr(), RUN) == 0 }
     }
 }
 
-/// As a program in C does it, with the grants of `runs_by_name`.
 fn starts_as_c() {
     use c::Action::{Close, Dup, Go, Open};
     use std::fs::{self, File};
@@ -440,14 +394,12 @@ fn starts_as_c() {
     assert_eq!(ran(&["/tree/probe", "leave", "7"], &[]), (7, 0));
     assert_eq!(ran(&["probe", "reads nothing"], &[]), (0, c::SEGV));
 
-    // Its output and its errors to one pipe, from where it is told to be.
     let said = |args: &[&str], more: &[c::Action]| {
         let (mut from, to) = io::pipe().unwrap();
         let (own, to) = (from.as_raw_fd(), to.into_raw_fd());
         let mut actions = vec![Dup(to, 1), Dup(1, 2), Close(own), Close(to)];
         actions.extend(more.iter().map(|a| if let Go(path) = a { Go(path) } else { unreachable!() }));
         let pid = c::start(args, &actions, 0).unwrap();
-        // SAFETY: the end this program keeps no longer.
         drop(unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(to) });
         let mut text = String::new();
         from.read_to_string(&mut text).unwrap();
@@ -455,13 +407,10 @@ fn starts_as_c() {
         text
     };
     assert_eq!(said(&["probe", "says"], &[]), "said\nsaid too\n");
-    // In the order they were written, from a child of its child's as well.
     assert_eq!(said(&["probe", "has said"], &[]), "said\nsaid too\n");
     assert_eq!(said(&["probe", "where"], &[Go(c"/tree"), Go(c"deep")]), "/tree/deep");
     assert_eq!(said(&["deep/../probe", "where"], &[Go(c"/tree")]), "/tree");
 
-    // From a file through two of them into another, more than all the pipes
-    // hold, and neither waited for until both have run.
     let data = pattern();
     fs::write("/out/data", &data).unwrap();
     let (from, to) = io::pipe().unwrap();
@@ -478,7 +427,6 @@ fn starts_as_c() {
 
     assert!(c::wait(-1, c::NOHANG).is_err() && c::wait(first, 0).is_err());
 
-    // What it may not run, and what no child can be given.
     let refused = |args: &[&str], actions: &[c::Action]| kind(c::start(args, actions, 0));
     assert_eq!(refused(&["none"], &[]), Some(ErrorKind::NotFound));
     assert_eq!(refused(&["/tree/none"], &[]), Some(ErrorKind::NotFound));
@@ -500,7 +448,6 @@ fn starts_as_c() {
         fs::remove_file(file).unwrap();
     }
 
-    // One that goes on until this program ends, and others beside it.
     c::start(&["probe", "park"], &[], 0).unwrap();
     assert_eq!(c::wait(-1, c::NOHANG).unwrap().0, 0);
     assert_eq!(ran(&["probe", "leave", "7"], &[]), (7, 0));
@@ -511,7 +458,6 @@ fn pattern() -> Vec<u8> {
     (0..BYTES as u32).map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8).collect()
 }
 
-/// Started by name by [`runs_by_name`], with all it has.
 fn started() {
     use std::fs;
     assert_eq!(names("/"), ["out", "tree"]);
@@ -546,8 +492,6 @@ fn directories(image: &Image, program: &[u8]) {
     assert_eq!(fs::read("/work/tree/top").unwrap(), b"top");
     assert_eq!(fs::read("/work/out/dir/made").unwrap(), b"made");
 
-    // Without a directory of its own a child is where its parent is, if it
-    // was given that, and among the names of its directories if not.
     assert_eq!(std::env::current_dir().unwrap().to_str(), Some("/work"));
     let place = |cmd: &mut Command| {
         let output = cmd.output().unwrap();
@@ -564,7 +508,6 @@ fn directories(image: &Image, program: &[u8]) {
     assert_eq!(nested(command("where").current_dir("tree")), "/w/tree");
     assert_eq!(nested(command("where").current_dir("tree/deep")), "/d");
 
-    // A directory inside another: the same one, and it alone can be changed.
     let status = command("nested")
         .grant_dir("work", "/work/tree", DirAccess::Read)
         .grant_dir("work/deep", "/work/tree/deep", DirAccess::ReadWrite)
@@ -603,7 +546,6 @@ fn directories(image: &Image, program: &[u8]) {
     assert_eq!(give("a", "/"), Some(ErrorKind::PermissionDenied));
     assert_eq!(give("a/../b", "/work"), Some(ErrorKind::InvalidInput));
 
-    // At the paths they have here, and nothing of what is around them.
     let status = command("paths")
         .grant_dir("work/tree/deep", "/work/tree/deep", DirAccess::Read)
         .grant_dir("work/out", "/work/out", DirAccess::ReadWrite)
@@ -669,7 +611,6 @@ fn directories(image: &Image, program: &[u8]) {
     assert_eq!(kind(many(33)), Some(ErrorKind::ArgumentListTooLong));
 }
 
-/// A file copied by the service that has it, in pieces and from its middle.
 fn copies() {
     use std::fs::{self, File, OpenOptions};
     use std::io::{Seek, SeekFrom};
@@ -698,7 +639,6 @@ fn copies() {
     assert_eq!(fs::read("/work/to").unwrap(), b"ab6789c");
     assert_eq!(copy(&to, &to), None);
     assert_eq!(copy(&File::open("/work/to").unwrap(), &from), None);
-    // To its own end: what it had when that began.
     let end = OpenOptions::new().append(true).open("/work/from").unwrap();
     assert_eq!(copy(&File::open("/work/from").unwrap(), &end), Some(10));
     assert_eq!(fs::read("/work/from").unwrap(), b"01234567890123456789");
@@ -707,9 +647,6 @@ fn copies() {
     }
 }
 
-/// Files are mapped from the file service's own memory, which it takes back
-/// when they change. The library brings it in again whichever thread uses it,
-/// and nobody ever sees anything but what is in the file.
 mod mapped {
     use std::ffi::{c_int, c_void};
     use std::fs::{self, File};
@@ -725,7 +662,6 @@ mod mapped {
     const PRIVATE: c_int = 1;
     const PATH: &str = "/work/mapped";
     const PAGE: usize = 4096;
-    /// Two pieces of 2 MiB and some smaller ones, the last ending in a page.
     const SIZE: usize = (5 << 20) + 300_001;
 
     #[repr(C)]
@@ -761,21 +697,17 @@ mod mapped {
     }
 
     struct Map(*mut u8, usize);
-    // SAFETY: memory anybody may read.
     unsafe impl Sync for Map {}
 
     impl Map {
         fn new(file: &File, len: usize, how: c_int) -> Map {
-            // SAFETY: new memory, where the library finds room.
             let at = unsafe { mmap(std::ptr::null_mut(), len, READ, how, file.as_raw_fd(), 0) };
             assert_ne!(at as isize, -1);
             Map(at.cast(), len)
         }
 
-        /// Read a byte at a time: as another program's writes let it be read.
         fn at(&self, at: usize) -> u8 {
             assert!(at < self.1.next_multiple_of(PAGE));
-            // SAFETY: mapped, and readable where the test asks.
             unsafe { self.0.add(at).read_volatile() }
         }
 
@@ -790,12 +722,10 @@ mod mapped {
         }
 
         fn protect(&self, range: Range<usize>, prot: c_int) {
-            // SAFETY: a part of the mapping, whose use the test says.
             assert_eq!(unsafe { mprotect(self.0.add(range.start).cast(), range.len(), prot) }, 0);
         }
 
         fn unmap(&self, range: Range<usize>) {
-            // SAFETY: a part of the mapping nobody uses any more.
             assert_eq!(unsafe { munmap(self.0.add(range.start).cast(), range.len()) }, 0);
         }
     }
@@ -808,7 +738,6 @@ mod mapped {
     static ASKED: AtomicUsize = AtomicUsize::new(0);
     static LANDED: AtomicBool = AtomicBool::new(false);
 
-    /// Where a thread goes on whose fault its handler expects.
     extern "C" fn land() -> ! {
         LANDED.store(true, Ordering::Release);
         loop {
@@ -818,11 +747,8 @@ mod mapped {
 
     extern "C" fn expected(fault: *const Fault, action: *mut Action) -> c_int {
         ASKED.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: the library's, for this call.
         let (fault, action) = unsafe { (&*fault, &mut *action) };
         action.ip = land as *const () as usize;
-        // As if it had been called: where a call pushes its return address,
-        // that is what the stack is off by.
         action.sp = (fault.sp - 1024 & !15) - if cfg!(target_arch = "x86_64") { 8 } else { 0 };
         1
     }
@@ -834,12 +760,10 @@ mod mapped {
         assert!(map.is(1, 0..SIZE));
         assert!((SIZE..SIZE.next_multiple_of(PAGE)).all(|at| map.at(at) == 0));
 
-        // What others write is there to be read, and what is around it.
         write(&file, 2, 3 << 20..(3 << 20) + 100);
         assert!(map.is(2, 3 << 20..(3 << 20) + 100));
         assert!(map.is(1, (3 << 20) + 100..SIZE) && map.is(1, 0..3 << 20));
 
-        // The same while it is written, from several threads at once.
         let done = AtomicBool::new(false);
         std::thread::scope(|s| {
             for n in 0..3 {
@@ -863,8 +787,6 @@ mod mapped {
         write(&file, 1, 0..SIZE);
         assert!(map.is(1, 0..SIZE));
 
-        // A part of it closed, and opened; one written, which is this
-        // program's own; one gone. The file and the rest stay as they are.
         let private = Map::new(&file, SIZE, PRIVATE);
         private.protect(PAGE..3 * PAGE, NONE);
         write(&file, 5, 0..4 * PAGE);
@@ -874,7 +796,6 @@ mod mapped {
         write(&file, 1, 0..4 * PAGE);
         let own = (2 << 20) + PAGE..(2 << 20) + 3 * PAGE;
         private.protect(own.clone(), READ | WRITE);
-        // SAFETY: writable since.
         unsafe { private.0.add(own.start).write_volatile(0xEE) };
         assert!(private.at(own.start) == 0xEE && private.is(1, own.start + 1..SIZE) && private.is(1, 0..own.start));
         assert!(map.is(1, own.clone()));
@@ -884,18 +805,14 @@ mod mapped {
         private.unmap(0..gone.start);
         private.unmap(gone.end..SIZE);
 
-        // A thread with a handler is asked about its own faults only, also
-        // after others were answered.
         std::thread::scope(|s| {
             s.spawn(|| {
-                // SAFETY: the handler expects what this thread does last.
                 assert_eq!(unsafe { silica_fault_handle_ex(Some(expected)) }, 0);
                 for seed in [2, 1] {
                     write(&file, seed, PAGE..2 * PAGE);
                     assert!(map.is(seed, PAGE..2 * PAGE));
                 }
                 assert_eq!(ASKED.load(Ordering::Relaxed), 0);
-                // SAFETY: no handler from here on.
                 assert_eq!(unsafe { silica_fault_handle_ex(None) }, 0);
                 write(&file, 2, PAGE..2 * PAGE);
                 assert!(map.is(2, PAGE..2 * PAGE));
@@ -905,8 +822,6 @@ mod mapped {
         hole.protect(0..PAGE, NONE);
         let hole = hole.0 as usize;
         std::thread::spawn(move || {
-            // SAFETY: the handler expects this, and has the thread go on
-            // where it stays.
             unsafe {
                 assert_eq!(silica_fault_handle_ex(Some(expected)), 0);
                 (hole as *const u8).read_volatile();
@@ -918,8 +833,6 @@ mod mapped {
         }
         assert_eq!(ASKED.load(Ordering::Relaxed), 1);
 
-        // Removed, it stays for who has it mapped, as far as the smallest
-        // service has room.
         drop(map);
         const SMALL: usize = (2 << 20) + 5000;
         write(&file, 1, 0..SIZE);
@@ -947,8 +860,6 @@ fn main() {
             }
             "streams" => {
                 check_signal();
-                // Each stream exceeds the ring capacity. Sequentially
-                // draining either one to EOF before the other deadlocks.
                 assert!(std::fs::read(PROGRAM).is_err());
                 assert_eq!(io::stdin().read(&mut [0; 1]).unwrap(), 0);
                 for n in 0..48u8 {
@@ -987,7 +898,6 @@ fn main() {
             "passes on" => passes_on(),
             "starts as C" => starts_as_c(),
             "leave" => std::process::exit(std::env::args().nth(2).unwrap().parse().unwrap()),
-            // SAFETY: none, which is the point.
             "reads nothing" => drop(unsafe { std::hint::black_box(8 as *const u8).read_volatile() }),
             "says" => {
                 println!("said");
@@ -1024,7 +934,6 @@ fn main() {
                     revents: 0,
                 };
                 let mut ready = -1;
-                // SAFETY: the ABI receives exactly one live poll record.
                 assert_eq!(unsafe { __silica_sys_poll(&mut fd, 1, 0, &mut ready) }, 0);
                 assert_eq!(ready, 1);
                 assert_eq!(fd.revents & 1, 1);
@@ -1043,8 +952,6 @@ fn main() {
     );
     let program = std::fs::read(PROGRAM).unwrap();
     let image = Image::new(&program).unwrap();
-    // Keep a readable sentinel for the isolation test and ensure that
-    // starting the captured image never reopens the replaced program.
     std::fs::write(PROGRAM, b"replacement").unwrap();
     assert_eq!(std::fs::read(PROGRAM).unwrap(), b"replacement");
     let command = || {
@@ -1080,14 +987,10 @@ fn main() {
     directories(&image, &program);
     copies();
     mapped::all();
-    // A file of the caller's as a stream is bytes to the child, and not the
-    // file. An ordinary path still cannot select a program.
     let from = std::fs::File::open(PROGRAM).unwrap();
     let output = command().arg("echo").stdin(from).output().unwrap();
     assert!(output.status.success() && output.stdout == b"replacement");
     assert!(Command::new(PROGRAM).arg("ok").output().is_err());
-    // The failure occurs after all three descriptors have been allocated.
-    // Observe slot reuse through the actual descriptor table on each path.
     let next_fd = || std::fs::File::open(PROGRAM).unwrap().as_raw_fd();
     let first_free = next_fd();
     for _ in 0..8 {
@@ -1141,7 +1044,6 @@ fn main() {
         .spawn()
         .unwrap();
     assert!(buffered.wait().unwrap().success());
-    // The stream is a descriptor like any other, and outlives the handle.
     let stream = buffered.stdout.take().unwrap();
     assert_eq!(stream.as_fd().as_raw_fd(), stream.as_raw_fd());
     let mut stream = std::fs::File::from(OwnedFd::from(stream));
@@ -1166,7 +1068,6 @@ fn main() {
     killed.kill().unwrap();
     assert!(!killed.wait().unwrap().success());
     assert_eq!(killed.stdout.take().unwrap().read(&mut [0; 1]).unwrap(), 0);
-    // Stopped while another thread waits for it, and stopped again after.
     let mut waited = command().arg("park").stdout(Stdio::piped()).spawn().unwrap();
     let stopper = waited.stopper().unwrap();
     let mut stream = waited.stdout.take().unwrap();
@@ -1219,7 +1120,7 @@ fn main() {
             corrupt.stderr(Stdio::null());
         }
         let err = corrupt.output().expect_err("invalid stream position");
-        assert_eq!(err.raw_os_error(), Some(40)); // Silica EIO
+        assert_eq!(err.raw_os_error(), Some(40));
     }
     let empty = command().arg("null").output().unwrap();
     assert!(
@@ -1229,7 +1130,7 @@ fn main() {
     );
     assert!(Command::new("/ungranted/probe").spawn().is_err());
     for bad in [&b""[..], b"bad executable", &program[..100]] {
-        assert_eq!(Image::new(bad).unwrap_err().raw_os_error(), Some(110)); // Silica ENOEXEC
+        assert_eq!(Image::new(bad).unwrap_err().raw_os_error(), Some(110));
     }
     assert!(
         Command::new("bad-budget")

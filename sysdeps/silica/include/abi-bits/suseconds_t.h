@@ -3,4 +3,4 @@
 
 typedef long suseconds_t;
 
-#endif /* _ABIBITS_SUSECONDS_T_H */
+#endif

@@ -1,6 +1,3 @@
-// Capability-native C++ orchestrator for `./tools/test.sh --guest toolchain`.
-// Compiled with Silica's own `clang++ -static-pie` and run directly by
-// unmodified Silica `init` against unmodified `fsd`, `netd`, and kernel.
 #if !defined(__silica__) || !defined(__ELF__)
 #error "Silica target identity macros missing"
 #endif
@@ -23,18 +20,15 @@
 
 namespace {
 
-// Rights bitmask matching `silica_abi::Rights`.
 constexpr uint32_t R_READ  = 1;
 constexpr uint32_t R_WRITE = 2;
 constexpr uint32_t R_EXEC  = 4;
 constexpr uint32_t R_GRANT = 8;
 constexpr uint32_t R_CALL  = R_READ | R_WRITE | R_GRANT;
 
-// Kernel object types matching `mlibc/sysdeps/silica/rust/src/native.rs`.
 constexpr uint32_t OBJ_ENDPOINT     = 6;
 constexpr uint32_t OBJ_NOTIFICATION = 7;
 
-// Wait modes matching `native.rs`.
 constexpr uint32_t WAIT_FOREVER = 1;
 constexpr uint32_t WAIT_TIMED   = 2;
 
@@ -150,8 +144,6 @@ int32_t __silica_sys_native_proc_answer_peer_fault(
 );
 }
 
-// ---- Little-endian wire helpers (spec/IDL.md §3) ----------------------------
-
 void put_u16(std::vector<uint8_t> &b, uint16_t v) {
 	b.push_back(static_cast<uint8_t>(v & 0xff));
 	b.push_back(static_cast<uint8_t>((v >> 8) & 0xff));
@@ -184,9 +176,9 @@ std::vector<uint8_t> idl_req(uint32_t ord, const std::vector<uint8_t> &body) {
 	std::vector<uint8_t> msg;
 	msg.reserve(20 + body.size());
 	put_u32(msg, ord);
-	put_u16(msg, 0); // flags: request
-	put_u16(msg, 0); // status
-	put_u32(msg, 1); // version
+	put_u16(msg, 0);
+	put_u16(msg, 0);
+	put_u32(msg, 1);
 	put_u32(msg, static_cast<uint32_t>(4 + body.size()));
 	put_u32(msg, static_cast<uint32_t>(body.size()));
 	msg.insert(msg.end(), body.begin(), body.end());
@@ -232,8 +224,6 @@ uint64_t derive_cap(uint64_t src, uint32_t rights, uint64_t badge = 0) {
 	return slot;
 }
 
-// ---- Minimal Directory / File / Tcp IDL clients -----------------------------
-
 uint64_t dir_create_dir(uint64_t dir_ep, const std::string &name) {
 	std::vector<uint8_t> body;
 	put_u32(body, static_cast<uint32_t>(name.size()));
@@ -258,7 +248,7 @@ bool dir_has_file(uint64_t dir_ep, const std::string &name) {
 	std::vector<uint8_t> body;
 	put_u32(body, static_cast<uint32_t>(name.size()));
 	body.insert(body.end(), name.begin(), name.end());
-	put_u32(body, 1); // READ
+	put_u32(body, 1);
 	std::vector<uint64_t> caps;
 	if (!idl_call(dir_ep, 3, body, {}, caps) || caps.empty())
 		return false;
@@ -271,7 +261,7 @@ bool dir_has_file(uint64_t dir_ep, const std::string &name) {
 
 uint64_t dir_restrict_ro(uint64_t dir_ep) {
 	std::vector<uint8_t> body;
-	put_u32(body, 1); // READ only
+	put_u32(body, 1);
 	std::vector<uint64_t> caps;
 	if (!idl_call(dir_ep, 13, body, {}, caps) || caps.empty())
 		return 0;
@@ -282,7 +272,7 @@ bool dir_watch(uint64_t dir_ep, uint64_t note_cap) {
 	uint64_t lent = derive_cap(note_cap, R_WRITE);
 	if (!lent)
 		return false;
-	std::vector<uint8_t> body = { 0 }; // cap index 0
+	std::vector<uint8_t> body = { 0 };
 	std::vector<uint64_t> caps;
 	return idl_call(dir_ep, 14, body, { lent }, caps);
 }
@@ -323,8 +313,6 @@ uint64_t tcp_open_dns(uint64_t tcp_ep) {
 	return caps[0];
 }
 
-// ---- Minimal `silica.pkg.Loader` server for dynamic PIE tests ---------------
-
 struct LoadedLib {
 	uint64_t mem_handle = 0;
 	uint64_t frame_cap = 0;
@@ -337,7 +325,7 @@ struct LoaderState {
 
 size_t loader_serve_cb(
 	void *ctx,
-	uint64_t /*badge*/,
+	uint64_t ,
 	const uint8_t *req_ptr,
 	size_t req_len,
 	const uint64_t *req_caps,
@@ -356,9 +344,9 @@ size_t loader_serve_cb(
 	auto write_err = [&](uint32_t ord, uint16_t status, uint32_t err_code) -> size_t {
 		std::vector<uint8_t> out;
 		put_u32(out, ord);
-		put_u16(out, 1); // reply
+		put_u16(out, 1);
 		put_u16(out, status);
-		put_u32(out, 1); // version
+		put_u32(out, 1);
 		if (status == 1) {
 			put_u32(out, 8);
 			put_u32(out, 4);
@@ -388,21 +376,21 @@ size_t loader_serve_cb(
 	auto *state = static_cast<LoaderState *>(ctx);
 	auto it = state->libs.find(soname);
 	if (it == state->libs.end())
-		return write_err(ord, 1, 1); // Error::NotFound
+		return write_err(ord, 1, 1);
 
 	uint64_t derived = derive_cap(it->second.frame_cap, R_READ | R_EXEC);
 	if (!derived)
-		return write_err(ord, 1, 3); // Error::Io
+		return write_err(ord, 1, 3);
 
 	std::vector<uint8_t> out;
 	put_u32(out, ord);
-	put_u16(out, 1); // reply
-	put_u16(out, 0); // ok
-	put_u32(out, 1); // version
-	put_u32(out, 13); // payload: 4 + 8 + 1
-	put_u32(out, 9);  // field list body: u64 len + u8 cap_idx
+	put_u16(out, 1);
+	put_u16(out, 0);
+	put_u32(out, 1);
+	put_u32(out, 13);
+	put_u32(out, 9);
 	put_u64(out, it->second.byte_len);
-	out.push_back(0); // cap index 0
+	out.push_back(0);
 	if (out.size() > rep_cap) {
 		__silica_sys_native_cap_delete(derived);
 		__silica_sys_native_cap_release_slot(derived);
@@ -413,8 +401,6 @@ size_t loader_serve_cb(
 	*rep_cap_count_out = 1;
 	return out.size();
 }
-
-// ---- Bundle unpacker --------------------------------------------------------
 
 std::map<std::string, std::vector<uint8_t>> unpack_bundle(uint64_t frame_slot) {
 	std::map<std::string, std::vector<uint8_t>> out;
@@ -472,12 +458,11 @@ bool add_loader_lib(LoaderState &st, const std::string &name, const std::vector<
 	return true;
 }
 
-// Synthesize a minimal hostile ELF64 DSO with a PF_W | PF_X PT_LOAD segment.
 std::vector<uint8_t> make_hostile_wx_dso() {
 	std::vector<uint8_t> elf(4096, 0);
 	const uint8_t ident[16] = { 0x7f, 'E', 'L', 'F', 2, 1, 1, 0 };
 	std::memcpy(elf.data(), ident, 16);
-	uint16_t e_type = 3; // ET_DYN
+	uint16_t e_type = 3;
 #if defined(__amd64__)
 	uint16_t e_machine = 62;
 #elif defined(__aarch64__)
@@ -496,7 +481,6 @@ std::vector<uint8_t> make_hostile_wx_dso() {
 	std::memcpy(elf.data() + 54, &e_phentsize, 2);
 	std::memcpy(elf.data() + 56, &e_phnum, 2);
 
-	// PT_LOAD with PF_R | PF_W | PF_X (7) — forbidden by W^X!
 	uint32_t p_type = 1;
 	uint32_t p_flags = 7;
 	uint64_t p_offset = 0, p_vaddr = 0, p_paddr = 0, p_filesz = 4096, p_memsz = 4096, p_align = 4096;
@@ -512,9 +496,6 @@ std::vector<uint8_t> make_hostile_wx_dso() {
 	return elf;
 }
 
-// Commands that must be refused before anything is launched. Use a real
-// executable so that none is refused merely because image loading failed.
-/// `ok`, saying which check it was if not.
 bool checked(bool ok, int line) {
 	if (!ok)
 		std::cout << "toolchaincheck.cpp:" << line << ": check failed\n" << std::flush;
@@ -555,7 +536,7 @@ bool rejected_commands(const std::vector<uint8_t> &image) {
 	};
 	bool ok = rejects(64, slot) && rejects(UINT64_MAX, slot) && rejects(1, 0);
 	for (unsigned i = 0; i < 3; ++i)
-		ok = ok && rejects(9u << i, slot); // both pipe and null
+		ok = ok && rejects(9u << i, slot);
 	uint64_t args[8]{};
 	spec.args_ptr = args;
 	ok = ok && rejects(2, slot);
@@ -573,7 +554,6 @@ bool rejected_commands(const std::vector<uint8_t> &image) {
 	spec.opts_ptr = nullptr;
 	spec.opts_len = 0;
 
-	// Strings no program can be given, and an array that is not there.
 	auto with = [&](const NativeBytes *args, size_t count, const NativeBytes *env, size_t entries, int line = __builtin_LINE()) {
 		command.args = args;
 		command.arg_count = count;
@@ -587,7 +567,6 @@ bool rejected_commands(const std::vector<uint8_t> &image) {
 		with(words, 2, &nul, 1) && with(words, 2, nullptr, 1);
 	command.env = nullptr;
 	command.env_count = 0;
-	// The names are refused although the caller has the directory.
 	for (const NativeBytes name : {NativeBytes{"", 0}, {".", 1}, {"..", 2}, {"a//b", 4}, {"a/../b", 6}, {"/a", 2}, {"a\0", 2}, {"\xff", 1}}) {
 		const NativeDir dir{name, {"/work", 5}, 0};
 		command.dirs = &dir;
@@ -605,7 +584,6 @@ bool rejected_commands(const std::vector<uint8_t> &image) {
 	command.dirs = twice;
 	command.dir_count = 2;
 	ok = ok && rejects(0, 0);
-	// What the caller does not have, it cannot give.
 	const NativeDir ungranted{{"a", 1}, {"/other", 6}, 0};
 	command.dirs = &ungranted;
 	command.dir_count = 1;
@@ -720,9 +698,6 @@ int run_child(
 	return exit_code;
 }
 
-// Start `image` as a command with a record this parent wrote by hand, and say
-// how it ended. The program under test exits 0 for the argument "ok" and has
-// to exit 1 before main for a record that is not exactly right.
 int run_record(
 	const std::vector<uint8_t> &image,
 	const std::string &record,
@@ -734,7 +709,7 @@ int run_record(
 	uint32_t rights = R_READ,
 	uint64_t runs = 0
 ) {
-	constexpr uint64_t marker = 0x32646e616d6d6f63; // "command2"
+	constexpr uint64_t marker = 0x32646e616d6d6f63;
 	uint64_t cap = 0;
 	size_t at = 0;
 	const auto memory = __silica_sys_native_mem_alloc(12, &cap, &at);
@@ -760,7 +735,6 @@ bool check_records(const std::vector<uint8_t> &image, uint64_t dir) {
 	return accepted(run_record(image, good, n, 2, 1, 0)) &&
 		accepted(run_record(image, named, named.size(), 2, 0, 1, {work})) &&
 		accepted(run_record(image, named, named.size(), 2, 0, 1, {work}, R_READ, 1)) &&
-		// Counts the strings do not bear out, and a length outside the frame.
 		refused(run_record(image, good, n, 0, 3, 0)) &&
 		refused(run_record(image, good, n, 1, 1, 0)) &&
 		refused(run_record(image, good, n, 3, 1, 0)) &&
@@ -772,19 +746,14 @@ bool check_records(const std::vector<uint8_t> &image, uint64_t dir) {
 		refused(run_record(image, good, UINT64_MAX, 2, 1, 0)) &&
 		refused(run_record(image, "x\0ok\0=1\0/\0"s, 10, 2, 1, 0)) &&
 		refused(run_record(image, "x\0ok\0A=1\0d\0"s, 11, 2, 1, 0)) &&
-		// Directories named and not given, or given and not named.
 		refused(run_record(image, named, named.size(), 2, 0, 1)) &&
 		refused(run_record(image, good, n, 2, 1, 0, {work})) &&
 		refused(run_record(image, good, n, 2, 1, UINT64_MAX - 5)) &&
-		// Programs to run in a directory that was not given.
 		refused(run_record(image, named, named.size(), 2, 0, 1, {work}, R_READ, 2)) &&
 		refused(run_record(image, good, n, 2, 1, 0, {}, R_READ, 1)) &&
-		// A record its parent also lets the child change is not one.
 		refused(run_record(image, good, n, 2, 1, 0, {}, R_READ | R_WRITE));
 }
 
-// The bootstrap outputs stay in the parent's bundle. Only the source and
-// output directories are granted to the compiler, never the parent's root.
 struct Directory {
 	uint64_t cap;
 	explicit Directory(uint64_t c) : cap(c) {}
@@ -864,13 +833,9 @@ bool check_idlc(uint64_t root, const Directory &out, const std::map<std::string,
 	if (modules != sources)
 		return false;
 	std::cout << "toolchaincheck: " << modules << " IDL modules matched byte for byte\n" << std::flush;
-	// The same invocation with its destination inside the read-only tree
-	// must report a write failure, never a fault or a successful exit.
 	return run_child("idlc_readonly", image, nullptr, 25, 105, grants, opts + "/silica" + args) == 1;
 }
 
-// Sign the actual compiler output. The public all-zero test seed is never
-// a machine credential. Only the signing invocation gets its directory.
 bool check_package(uint64_t root, const Directory &generated, const std::map<std::string, std::vector<uint8_t>> &files) {
 	Directory signing(dir_create_dir(root, "tc-sign")), output(dir_create_dir(root, "tc-package"));
 	Directory trust(dir_create_dir(root, "tc-trust"));
@@ -907,8 +872,6 @@ bool check_package(uint64_t root, const Directory &generated, const std::map<std
 		run_child("pkg_changed", image, nullptr, 25, 112, readonly, verify) == 1;
 }
 
-// Package the same compiler that generated the bindings. The verifier
-// receives only the finished bundle and an independent trust directory.
 bool check_sdk(uint64_t root, const std::map<std::string, std::vector<uint8_t>> &files) {
 	const auto &sdk = files.at("silica-sdk");
 	Directory work(dir_create_dir(root, "tc-workspace"));
@@ -951,7 +914,7 @@ bool check_sdk(uint64_t root, const std::map<std::string, std::vector<uint8_t>> 
 		"name=silica-sdk dirs=bundle:0,trust:1 arg=verify arg=/bundle arg=/trust/keys") == 0;
 }
 
-} // namespace
+}
 
 int main() {
 	uint64_t first = __silica_sys_native_first_grant();
@@ -971,7 +934,6 @@ int main() {
 		return 1;
 	}
 
-	// Start in-process `silica.pkg.Loader` server for dynamic PIE children.
 	LoaderState loader_state;
 	for (const char *so : { "libc.so", "libunwind.so.1", "libc++abi.so.1", "libc++.so.1", "libplugin.so" }) {
 		if (!add_loader_lib(loader_state, so, files[so])) {
@@ -987,7 +949,6 @@ int main() {
 		__silica_sys_native_ipc_serve_until(loader_ep, stop_note, &loader_state, loader_serve_cb);
 	});
 
-	// Prepare `tc-work` and `tc-ro` sandbox directories.
 	uint64_t work_dir = dir_create_dir(root_dir, "tc-work");
 	uint64_t ro_full  = dir_create_dir(root_dir, "tc-ro");
 	uint64_t ro_dir   = ro_full ? dir_restrict_ro(ro_full) : 0;
@@ -1002,7 +963,6 @@ int main() {
 
 	uint64_t dns_cap = tcp_open_dns(tcp_cap);
 
-	// 1. Dynamic PIE C++20 program (`test-cxx-dyn`) with Loader, FS grants + live revoke, TCP/UDP/DNS.
 	int rc_cxx = -1;
 	if (fs_ok && dns_cap) {
 		uint64_t work_gate = derive_cap(work_dir, R_CALL);
@@ -1033,7 +993,6 @@ int main() {
 	else
 		std::cout << "TEST toolchain.cxx_dyn FAIL rc=" << rc_cxx << "\n" << std::flush;
 
-	// 2. Static PIE C11 program (`test-c-static-pie`) with fresh `tc-work-c` + `tc-ro`.
 	uint64_t work_c = dir_create_dir(root_dir, "tc-work-c");
 	int rc_c = -1;
 	if (work_c && ro_dir &&
@@ -1057,7 +1016,6 @@ int main() {
 	else
 		std::cout << "TEST toolchain.c_static_pie FAIL rc=" << rc_c << "\n" << std::flush;
 
-	// 3. Zero-capability C++ program (`test-zero-cap`) with ZERO grants.
 	int rc_zero = run_child(
 		"zero_cap",
 		files["test-zero-cap"],
@@ -1090,7 +1048,6 @@ int main() {
 		check_records(probe, process_dir.cap);
 	std::cout << "TEST toolchain.process " << (process ? "PASS" : "FAIL") << "\n" << std::flush;
 
-	// Clean up loader server thread.
 	__silica_sys_native_notify_signal(stop_note);
 	if (loader_thread.joinable())
 		loader_thread.join();

@@ -5,7 +5,6 @@
 extern "C" {
 #endif
 
-/* A connection's reads and writes return at once (int *: whether to). */
 #define FIONBIO 1
 
 int ioctl(int __fd, unsigned long __request, ...);
@@ -14,4 +13,4 @@ int ioctl(int __fd, unsigned long __request, ...);
 }
 #endif
 
-#endif /* _SILICA_SYS_IOCTL_H */
+#endif

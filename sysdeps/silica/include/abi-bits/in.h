@@ -58,7 +58,6 @@ struct sockaddr_in6 {
 
 #define IPPORT_RESERVED 1024
 
-/* The numbers the protocols have on the wire. */
 #define IPPROTO_IP     0
 #define IPPROTO_ICMP   1
 #define IPPROTO_TCP    6
@@ -72,4 +71,4 @@ struct sockaddr_in6 {
 #define IPV6_UNICAST_HOPS 1
 #define IPV6_V6ONLY       2
 
-#endif /* _ABIBITS_IN_H */
+#endif

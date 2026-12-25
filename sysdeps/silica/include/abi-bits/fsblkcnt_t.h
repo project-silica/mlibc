@@ -5,4 +5,4 @@
 
 typedef __mlibc_uint64 fsblkcnt_t;
 
-#endif /* _ABIBITS_FSBLKCNT_T_H */
+#endif

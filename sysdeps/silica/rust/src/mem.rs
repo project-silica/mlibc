@@ -1,30 +1,3 @@
-//! Real Frame-backed virtual memory manager (`mmap`, `munmap`, `mprotect`, `madvise`)
-//! and unified Untyped heap allocator.
-//!
-//! Design guarantees:
-//! - **Free-list VA allocator** over `[VA_BASE, VA_END)` (48 TiB): recycles unmapped
-//!   virtual address space with adjacent coalescing so long-running processes never
-//!   exhaust VA.
-//! - **True `PROT_NONE`:** reserves VA with 0 physical `Frame`s and 0 CapSpace slots
-//!   (real hardware page fault on access; supports 4 GiB+ Wasm guard cages).
-//! - **Power-of-two chunked `Frame`s (`4 KiB..=2 MiB`):** minimizes CapSpace slots and
-//!   uses 2 MiB hugepages automatically, splitting cleanly on partial `munmap`,
-//!   `MAP_FIXED`, `mprotect`, or `madvise(MADV_DONTNEED)`.
-//! - **Strict W^X enforcement:** `PROT_WRITE | PROT_EXEC` always fails closed with
-//!   `EACCES`; `RW <-> RX` transitions unmap and remap cleanly (`Hal::sync_icache`
-//!   runs in the kernel on `Map(EXEC)`).
-//! - **Honest `MAP_SHARED`:** file-backed writable `MAP_SHARED` returns `ENOTSUP`
-//!   instead of silently behaving like `MAP_PRIVATE`.
-//! - **Files are mapped, not copied:** what is only read is mapped from the file
-//!   service's own memory, which every program that maps the file shares. The
-//!   service may take it back at any time (the file changed, or it needs the
-//!   memory): whoever uses it next has it brought in again ([`bring_in`]), so
-//!   that a shared mapping says what the file says. Memory that is to be
-//!   written or run is the program's own from the start, or becomes so when
-//!   `mprotect` says it is.
-//! - **Zero lock recursion:** `anon_alloc`/`anon_free` (used by `mlibc`'s internal
-//!   allocator) stay on `silica_rt::HEAP`, completely decoupled from `VMA_STATE`.
-
 use crate::fs::Mapped;
 use crate::sync::Lock;
 use alloc::collections::BTreeMap;
@@ -39,33 +12,23 @@ use silica_rt::sys::{self, Cap, ObjectType, Rights};
 
 const PAGE_BITS: u8 = 12;
 const PAGE_SIZE: usize = 1 << PAGE_BITS;
-const LARGE_BITS: u8 = sys::LARGE_BITS; // 21 (2 MiB)
+const LARGE_BITS: u8 = sys::LARGE_BITS;
 
-/// Dedicated 48 TiB VA arena for `mmap` (disjoint from `silica_rt::mem` 64..512 GiB,
-/// `PEER` 512 GiB..1 TiB, PIE `0x5500..0x5600`, and `rtld` `0x7E00..0x7EE0`).
 const VA_BASE: usize = 0x0000_2000_0000_0000;
 const VA_END: usize = 0x0000_5000_0000_0000;
 
-/// A file mapping of at least this many bytes is worth a thread that brings
-/// in what the service took back; a smaller one is copied.
 const WINDOWS_FROM: usize = 256 << 10;
 
-/// Whose memory a chunk is.
 enum Backing {
     Own(Object),
     Window(Window),
 }
 
-/// The file service's memory with what is in `file` at `offset`: always
-/// mapped, to be read, until the service takes it back.
 struct Window {
     frame: Handle,
     file: Arc<Mapped>,
     offset: u64,
-    /// The next time it is taken back, the program has a copy instead: a
-    /// private mapping that is used more than the service has room for.
     then_own: bool,
-    /// Of a shared mapping, which goes on saying what the file says.
     shared: bool,
 }
 
@@ -77,7 +40,11 @@ struct FrameChunk {
 
 impl FrameChunk {
     fn own(obj: Object, bits: u8) -> FrameChunk {
-        FrameChunk { backing: Backing::Own(obj), bits, mapped: false }
+        FrameChunk {
+            backing: Backing::Own(obj),
+            bits,
+            mapped: false,
+        }
     }
 
     fn cap(&self) -> Cap {
@@ -87,7 +54,6 @@ impl FrameChunk {
         }
     }
 
-    /// The service's memory, whether or not it is still there.
     fn is_window(&self) -> bool {
         matches!(self.backing, Backing::Window(..))
     }
@@ -98,7 +64,6 @@ impl FrameChunk {
 
     fn unmap_if_mapped(&mut self) {
         if self.mapped {
-            // SAFETY: unmapping a Frame owned exclusively by this VMA chunk.
             let _ = unsafe { sys::unmap(self.cap()) };
             self.mapped = false;
         }
@@ -118,11 +83,11 @@ impl FrameChunk {
     fn destroy(mut self) {
         match self.backing {
             Backing::Own(_) => self.unmap_if_mapped(),
-            // It goes with the capability.
             Backing::Window(..) => return,
         }
-        let Backing::Own(obj) = self.backing else { return };
-        // SAFETY: unmapped above; nothing references this Frame anymore.
+        let Backing::Own(obj) = self.backing else {
+            return;
+        };
         unsafe { obj.destroy() };
     }
 }
@@ -135,9 +100,9 @@ struct Vma {
 struct VaSpace {
     initialized: bool,
     aslr_base: usize,
-    free: BTreeMap<usize, usize>,        // start -> len
-    vmas: BTreeMap<usize, Vma>,          // start -> Vma
-    chunks: BTreeMap<usize, FrameChunk>, // chunk_va -> FrameChunk
+    free: BTreeMap<usize, usize>,
+    vmas: BTreeMap<usize, Vma>,
+    chunks: BTreeMap<usize, FrameChunk>,
 }
 
 impl VaSpace {
@@ -154,8 +119,6 @@ impl VaSpace {
     fn ensure_init(&mut self) {
         if !self.initialized {
             self.free.insert(VA_BASE, VA_END - VA_BASE);
-            // Randomize initial VA cursor across the lower half of the 48 TiB arena
-            // (2 MiB aligned) so both `mmap` and `ld-silica.so` DSOs have real ASLR.
             let mut rnd = [0u8; 8];
             silica_rt::random::fill(&mut rnd);
             let span_2m = (VA_END - VA_BASE) / (2 * (1usize << LARGE_BITS));
@@ -177,7 +140,6 @@ impl VaSpace {
     fn alloc_va(&mut self, len: usize, align: usize, hint: usize) -> Option<usize> {
         self.ensure_init();
         let align = align.max(PAGE_SIZE);
-        // Try hint if page-aligned and free within [VA_BASE, VA_END).
         if hint >= VA_BASE && (hint & (align - 1)) == 0 {
             if let Some(end) = hint.checked_add(len) {
                 if end <= VA_END {
@@ -190,8 +152,6 @@ impl VaSpace {
                 }
             }
         }
-        // First-fit aligned search starting at `aslr_base` (wrapping to `VA_BASE`),
-        // recycling freed VA space immediately at the randomized process base.
         let find_from = |min_addr: usize| -> Option<(usize, usize, usize, usize)> {
             for (&f_start, &f_len) in &self.free {
                 let f_end = f_start + f_len;
@@ -259,7 +219,6 @@ impl VaSpace {
         }
         let mut s = start.max(VA_BASE);
         let mut e = end.min(VA_END);
-        // Coalesce with preceding interval.
         if let Some((&prev_s, &prev_len)) = self.free.range(..=s).next_back() {
             if prev_s + prev_len >= s {
                 s = prev_s;
@@ -267,7 +226,6 @@ impl VaSpace {
                 self.free.remove(&prev_s);
             }
         }
-        // Coalesce with any following overlapping/adjacent intervals.
         loop {
             let next = self.free.range(s..=e).next().map(|(&ns, &nl)| (ns, nl));
             match next {
@@ -281,14 +239,6 @@ impl VaSpace {
         self.free.insert(s, e - s);
     }
 
-    /// Split any `FrameChunk` straddling `va` so no chunk crosses `va`.
-    ///
-    /// The pieces are new frames that are given the old frame's contents
-    /// through a scratch range of addresses; the old frame goes only once
-    /// every piece is where it was. Running out of memory (for a frame, or
-    /// for a page table) on the way leaves the old chunk where it was, with
-    /// what it holds, mapped as it was or, if even that cannot be had back,
-    /// kept unmapped: never refilled.
     fn split_chunk_at(&mut self, va: usize, prot: i32) -> Result<(), i32> {
         if let Some((&at, c)) = self.chunks.range(..va).next_back()
             && c.is_window()
@@ -309,7 +259,6 @@ impl VaSpace {
             return Ok(());
         }
 
-        // The pieces: naturally aligned frames covering `[c_start, va)` and `[va, c_end)`.
         let mut pieces: Vec<(usize, FrameChunk)> = Vec::new();
         for (seg_start, seg_end) in [(c_start, va), (va, c_end)] {
             let mut cur = seg_start;
@@ -324,9 +273,6 @@ impl VaSpace {
             }
         }
 
-        // Scratch addresses aligned as the old frame is: the pieces at the
-        // same offsets in the first half, the old frame in the second when it
-        // is not mapped where it is.
         let Some(scratch) = self.alloc_va(2 * c_len, c_len, 0) else {
             destroy_pieces(pieces);
             return Err(ENOMEM);
@@ -338,7 +284,6 @@ impl VaSpace {
             return Err(e);
         }
 
-        // The old frame makes way for the pieces.
         let rights = prot_to_rights(prot);
         let mut old = self.chunks.remove(&c_start).unwrap();
         let was_mapped = old.mapped;
@@ -349,7 +294,6 @@ impl VaSpace {
                 if let Err(e) = piece.map_with(at, r) {
                     destroy_pieces(pieces);
                     if was_mapped {
-                        // The page tables the pieces had are free again.
                         let _ = old.map_with(c_start, r);
                     }
                     self.chunks.insert(c_start, old);
@@ -364,10 +308,6 @@ impl VaSpace {
         Ok(())
     }
 
-    /// Copy what the chunk at `c_start` holds into `pieces` (its split, not
-    /// mapped), mapping them at the same offsets from `scratch` and, if the
-    /// chunk is not mapped, the chunk itself at `scratch` plus its size.
-    /// Leaves everything unmapped again but the chunk, as it was.
     fn copy_into_pieces(
         &mut self,
         c_start: usize,
@@ -378,21 +318,14 @@ impl VaSpace {
         let chunk = &self.chunks[&c_start];
         let c_len = chunk.size();
         let src = if chunk.mapped {
-            // If any sub-page of this mapped chunk was downgraded to `PROT_NONE`
-            // via atomic `Syscall::Protect`, restore `READ` temporarily while
-            // copying bytes into the split pieces.
             let _ = unsafe { silica_rt::mem::protect_growing(c_start, c_len, Rights::READ) };
             c_start
         } else {
             let at = scratch + c_len;
-            // SAFETY: the chunk is not mapped anywhere; this maps it at
-            // scratch addresses only this function uses.
-            silica_rt::mem::map_growing(chunk.cap(), at, Rights::READ).map_err(
-                |e| match e {
-                    sys::Error::NoMemory => ENOMEM,
-                    _ => EINVAL,
-                },
-            )?;
+            silica_rt::mem::map_growing(chunk.cap(), at, Rights::READ).map_err(|e| match e {
+                sys::Error::NoMemory => ENOMEM,
+                _ => EINVAL,
+            })?;
             at
         };
         let mut result = Ok(());
@@ -402,9 +335,6 @@ impl VaSpace {
                 result = Err(e);
                 break;
             }
-            // SAFETY: the chunk is mapped readable at `src` for `c_len`
-            // bytes and the piece writable at `scratch + off` for its size,
-            // which ends within `c_len`; the two ranges do not overlap.
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     (src + off) as *const u8,
@@ -415,19 +345,18 @@ impl VaSpace {
             piece.unmap_if_mapped();
         }
         if src != c_start {
-            // SAFETY: only this function used the scratch mapping.
             let _ = unsafe { sys::unmap(self.chunks[&c_start].cap()) };
         }
         result
     }
 
-    /// Have memory of the program's own in place of the window at `at`, with
-    /// what is in the file now. It is read into frames that are nowhere yet,
-    /// and other threads that use it meanwhile fault and wait for this one's
-    /// lock: nobody sees it half read. On an error the window is as it was, or
-    /// like one that was taken back.
     fn own_window(&mut self, at: usize) -> Result<(), i32> {
-        let Some(FrameChunk { backing: Backing::Window(Window { file, offset, .. }), bits, .. }) = self.chunks.get(&at) else {
+        let Some(FrameChunk {
+            backing: Backing::Window(Window { file, offset, .. }),
+            bits,
+            ..
+        }) = self.chunks.get(&at)
+        else {
             return Ok(());
         };
         let (file, offset, end) = (file.clone(), *offset, at + (1 << bits));
@@ -454,8 +383,11 @@ impl VaSpace {
             }
             cur += 1 << bits;
         }
-        // Without its capability the window is no longer mapped.
-        if let Some(FrameChunk { backing: Backing::Window(window), .. }) = self.chunks.get_mut(&at) {
+        if let Some(FrameChunk {
+            backing: Backing::Window(window),
+            ..
+        }) = self.chunks.get_mut(&at)
+        {
             window.frame = Handle::mint(Cap(0), Rights::NONE, 0);
         }
         for i in 0..pieces.len() {
@@ -470,8 +402,6 @@ impl VaSpace {
         self.close_again(at, end)
     }
 
-    /// `[at, end)` was mapped anew, all of it to be read: close the parts that
-    /// were closed.
     fn close_again(&mut self, at: usize, end: usize) -> Result<(), i32> {
         let closed: Vec<(usize, usize)> = self
             .vmas
@@ -482,19 +412,23 @@ impl VaSpace {
             .map(|(&start, v)| (start.max(at), v.end.min(end)))
             .collect();
         for (start, end) in closed {
-            // SAFETY: frames of this address space, which nobody uses there.
-            unsafe { silica_rt::mem::protect_growing(start, end - start, Rights::NONE) }.map_err(|_| ENOMEM)?;
+            unsafe { silica_rt::mem::protect_growing(start, end - start, Rights::NONE) }
+                .map_err(|_| ENOMEM)?;
         }
         Ok(())
     }
 
-    /// Have the window at `at`, which was taken back, once more, unless it is
-    /// taken back at once.
     fn window_again(&mut self, at: usize) -> Result<(), i32> {
-        let Some(FrameChunk { backing: Backing::Window(window), bits, .. }) = self.chunks.get_mut(&at) else { return Err(EINVAL) };
+        let Some(FrameChunk {
+            backing: Backing::Window(window),
+            bits,
+            ..
+        }) = self.chunks.get_mut(&at)
+        else {
+            return Err(EINVAL);
+        };
         if let Some((frame, size)) = window.file.window(window.offset, at, 1 << *bits)? {
             if size != *bits {
-                // The file has another length now, and is cut differently.
                 return Err(EINVAL);
             }
             window.frame = frame;
@@ -505,24 +439,33 @@ impl VaSpace {
         Ok(())
     }
 
-    /// The windows that overlap `[start, end)`.
     fn windows(&self, start: usize, end: usize) -> Vec<usize> {
-        let first = self.chunks.range(..start).next_back().filter(|(at, c)| *at + c.size() > start);
-        first.into_iter().chain(self.chunks.range(start..end)).filter(|(_, c)| c.is_window()).map(|(&at, _)| at).collect()
+        let first = self
+            .chunks
+            .range(..start)
+            .next_back()
+            .filter(|(at, c)| *at + c.size() > start);
+        first
+            .into_iter()
+            .chain(self.chunks.range(start..end))
+            .filter(|(_, c)| c.is_window())
+            .map(|(&at, _)| at)
+            .collect()
     }
 
-    /// Whether the service took back the window at `at`.
     fn window_gone(&self, at: usize) -> bool {
-        !matches!(sys::inspect_slot(slots::SPACE, self.chunks[&at].cap().0), Ok(Some(_)))
+        !matches!(
+            sys::inspect_slot(slots::SPACE, self.chunks[&at].cap().0),
+            Ok(Some(_))
+        )
     }
 
-    /// The chunk that has `at`, if it is a window that may be read there.
     fn window_at(&self, at: usize) -> Option<usize> {
         let (&start, c) = self.chunks.range(..=at).next_back()?;
-        (c.is_window() && start + c.size() > at && self.vma_prot_at(at) & PROT_READ != 0).then_some(start)
+        (c.is_window() && start + c.size() > at && self.vma_prot_at(at) & PROT_READ != 0)
+            .then_some(start)
     }
 
-    /// Ensure no VMA straddles `va` (splitting cleanly if needed).
     fn split_vma_at(&mut self, va: usize) {
         if let Some((&v_start, v)) = self.vmas.range(..va).next_back() {
             if v.end > va {
@@ -543,7 +486,6 @@ impl VaSpace {
         0
     }
 
-    /// Unmap and destroy all chunks in `[start, end)` and remove/split overlapping VMAs.
     fn unmap_and_remove(&mut self, start: usize, end: usize, release_va: bool) -> Result<(), i32> {
         let p_start = self.vma_prot_at(start);
         let p_end = self.vma_prot_at(end.saturating_sub(1));
@@ -568,7 +510,6 @@ impl VaSpace {
         Ok(())
     }
 
-    /// Allocate and map fresh zeroed Frames covering `[start, end)` with `rights`.
     fn map_fresh_frames(&mut self, start: usize, end: usize, rights: Rights) -> Result<(), i32> {
         let there: usize = self.chunks.range(start..end).map(|(_, c)| c.size()).sum();
         if (end - start).saturating_sub(there) as u64 > silica_rt::mem::available() {
@@ -576,8 +517,6 @@ impl VaSpace {
         }
         let mut cur = start;
         let mut created: Vec<usize> = Vec::new();
-        // The largest frame there is memory for, unbroken: smaller ones serve
-        // where the program's free memory is in pieces.
         let mut most = LARGE_BITS;
         while cur < end {
             if self.chunks.contains_key(&cur) {
@@ -622,27 +561,20 @@ impl VaSpace {
 
 static VM: Lock<VaSpace> = Lock::new(VaSpace::new());
 
-/// Whether `address` is in a window the program may read.
 pub fn is_window(address: usize) -> bool {
     VM.lock().window_at(address).is_some()
 }
 
-/// A thread's `access` to `address` faulted. If a file service took back what
-/// was mapped there, have it again, or else a copy: whether the thread can go
-/// on.
-///
-/// Nothing in this library uses memory of the program's while it holds a lock
-/// this takes: not that of address space, nor a [`Mapped`]'s, nor the heap's.
 pub fn bring_in(address: usize, access: u64) -> bool {
     if access & (sys::FAULT_PRESENT | sys::FAULT_WRITE | sys::FAULT_FETCH) != 0 {
         return false;
     }
     let mut vm = VM.lock();
     let Some(at) = vm.window_at(address) else {
-        // Another thread's fault may have brought it in, or one that is
-        // making it the program's own.
         let there = vm.chunks.range(..=address).next_back();
-        return there.is_some_and(|(start, c)| start + c.size() > address && c.mapped && vm.vma_prot_at(address) & PROT_READ != 0);
+        return there.is_some_and(|(start, c)| {
+            start + c.size() > address && c.mapped && vm.vma_prot_at(address) & PROT_READ != 0
+        });
     };
     if !vm.window_gone(at) {
         return true;
@@ -651,14 +583,9 @@ pub fn bring_in(address: usize, access: u64) -> bool {
     if own && vm.own_window(at).is_ok() {
         return true;
     }
-    // Taken back again already: the thread faults again, and those that wait
-    // for the lock have their turn.
     vm.window_again(at).is_ok() || (!own && vm.own_window(at).is_ok())
 }
 
-/// Map what is in `file` from `offset` on at `start` to `end`, addresses that
-/// are the caller's: from the service's memory where a whole piece of it fits,
-/// up to where the first does not. Returns that place.
 fn map_windows(file: &Arc<Mapped>, shared: bool, offset: u64, start: usize, end: usize) -> usize {
     let mut at = start;
     while at < end {
@@ -668,14 +595,26 @@ fn map_windows(file: &Arc<Mapped>, shared: bool, offset: u64, start: usize, end:
             Ok(None) => continue,
             Err(_) => break,
         };
-        let window = Window { frame, file: file.clone(), offset: from, then_own: false, shared };
-        VM.lock().chunks.insert(at, FrameChunk { backing: Backing::Window(window), bits, mapped: true });
+        let window = Window {
+            frame,
+            file: file.clone(),
+            offset: from,
+            then_own: false,
+            shared,
+        };
+        VM.lock().chunks.insert(
+            at,
+            FrameChunk {
+                backing: Backing::Window(window),
+                bits,
+                mapped: true,
+            },
+        );
         at += 1 << bits;
     }
     at
 }
 
-/// Give back the frames of a split that did not happen.
 fn destroy_pieces(pieces: Vec<(usize, FrameChunk)>) {
     for (_, piece) in pieces {
         piece.destroy();
@@ -703,7 +642,7 @@ fn validate_prot(prot: i32) -> Result<(), i32> {
 
 fn prot_to_rights(prot: i32) -> Option<Rights> {
     if prot == 0 {
-        return None; // True PROT_NONE: unmapped!
+        return None;
     }
     if (prot & PROT_EXEC) != 0 {
         Some(Rights(Rights::READ.0 | Rights::EXEC.0))
@@ -714,9 +653,6 @@ fn prot_to_rights(prot: i32) -> Option<Rights> {
     }
 }
 
-// ---- Unified Heap Allocator (decoupled from VMA lock) -----------------------
-
-/// What a request of C's for `size` bytes is.
 fn c_layout(size: usize) -> Option<Layout> {
     Layout::from_size_align(size.max(1), 16).ok()
 }
@@ -749,7 +685,6 @@ pub unsafe fn heap_free(ptr: *mut u8) {
     if ptr.is_null() {
         return;
     }
-    // SAFETY: `ptr` came from `heap_malloc`, and is the caller's to free.
     crate::threads::with_cache(|cache| unsafe { heap::free(cache, ptr) });
 }
 
@@ -765,12 +700,10 @@ pub unsafe fn heap_realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
         return heap_malloc(new_size);
     }
     if new_size == 0 {
-        // SAFETY: `ptr` came from `heap_malloc`.
         unsafe { heap_free(ptr) };
         return core::ptr::null_mut();
     }
     c_layout(new_size).map_or(core::ptr::null_mut(), |layout| {
-        // SAFETY: `ptr` came from `heap_malloc`, and is the caller's to give up.
         crate::threads::with_cache(|cache| unsafe { heap::realloc(cache, ptr, layout) })
     })
 }
@@ -781,7 +714,6 @@ pub fn anon_alloc(size: usize) -> Result<*mut u8, i32> {
     }
     let aligned = size.checked_add(PAGE_SIZE - 1).ok_or(ENOMEM)? & !(PAGE_SIZE - 1);
     let layout = Layout::from_size_align(aligned, PAGE_SIZE).map_err(|_| ENOMEM)?;
-    // SAFETY: `aligned >= 4096` and `align == 4096`.
     let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
     if ptr.is_null() {
         return Err(ENOMEM);
@@ -793,12 +725,9 @@ pub fn anon_free(ptr: *mut u8, size: usize) -> Result<(), i32> {
     if ptr.is_null() || size == 0 {
         return Ok(());
     }
-    // SAFETY: `ptr` came from `anon_alloc`, which is the same heap.
     unsafe { heap_free(ptr) };
     Ok(())
 }
-
-// ---- Frame-backed VMA syscalls ----------------------------------------------
 
 pub fn vm_map(
     hint: *mut u8,
@@ -818,7 +747,6 @@ pub fn vm_map(
     }
     let is_anon = (flags & MAP_ANONYMOUS) != 0;
     if !is_anon && (flags & MAP_SHARED) != 0 && (prot & PROT_WRITE) != 0 {
-        // Honest MAP_SHARED: never silently masquerade writable shared file mappings as private.
         return Err(ENOTSUP);
     }
     if !is_anon && (fd < 0 || offset < 0 || (offset as usize & (PAGE_SIZE - 1)) != 0) {
@@ -839,7 +767,6 @@ pub fn vm_map(
         }
     }
 
-    // What is only read is mapped from where the file service has it.
     let file = (!is_anon && prot == PROT_READ && aligned_len >= WINDOWS_FROM)
         .then(|| crate::fs::mapped(fd))
         .flatten()
@@ -862,7 +789,6 @@ pub fn vm_map(
             let align = if aligned_len >= (1 << LARGE_BITS) {
                 1 << LARGE_BITS
             } else if file.is_some() {
-                // As its largest piece is.
                 1 << aligned_len.ilog2()
             } else {
                 PAGE_SIZE
@@ -871,8 +797,6 @@ pub fn vm_map(
         };
         let end = s + aligned_len;
 
-        // For file-backed mappings, map RW first so we can populate bytes outside VMA lock
-        // (or fill inside before applying final W^X rights).
         let initial_rights = if !is_anon {
             Some(Rights(Rights::READ.0 | Rights::WRITE.0))
         } else {
@@ -899,7 +823,6 @@ pub fn vm_map(
     };
 
     if !is_anon {
-        // Populate file bytes outside VM lock so fs IPC never holds VM lock.
         let end = start + aligned_len;
         let mut done = 0usize;
         if let Some(file) = &file {
@@ -912,7 +835,6 @@ pub fn vm_map(
                 return Err(e);
             }
         }
-        // SAFETY: `start..start+size` is mapped, and from `done` on RW.
         let dst = unsafe { core::slice::from_raw_parts_mut(start as *mut u8, size) };
         while done < size {
             match crate::fs::pread(fd, &mut dst[done..], offset as u64 + done as u64) {
@@ -924,7 +846,6 @@ pub fn vm_map(
                 }
             }
         }
-        // Transition to final requested W^X rights (`RO`, `RX`, or `PROT_NONE`).
         if prot != (PROT_READ | PROT_WRITE) {
             if let Err(e) = vm_protect(start as *mut u8, aligned_len, prot) {
                 let _ = VM.lock().unmap_and_remove(start, end, true);
@@ -974,8 +895,6 @@ pub fn vm_protect(ptr: *mut u8, size: usize, prot: i32) -> Result<(), i32> {
 
     let target_rights = prot_to_rights(prot).unwrap_or(Rights::NONE);
 
-    // A window can be read or closed; for anything else the memory must be the
-    // program's own.
     let windows: Vec<usize> = vm.windows(start, end);
     if target_rights.0 & !Rights::READ.0 != 0 {
         for &at in &windows {
@@ -983,9 +902,6 @@ pub fn vm_protect(ptr: *mut u8, size: usize, prot: i32) -> Result<(), i32> {
         }
     }
 
-    // Collect every existing chunk overlapping `[start, end)` without splitting
-    // or copying any frames: `Syscall::Protect` updates PTEs atomically in place
-    // (and splits 2 MiB leaf PTEs inside the kernel with zero unmapped window).
     let mut covered: Vec<(usize, usize, bool)> = Vec::new();
     if let Some((&prev_k, prev_c)) = vm.chunks.range(..start).next_back() {
         let prev_end = prev_k + prev_c.size();
@@ -998,20 +914,19 @@ pub fn vm_protect(ptr: *mut u8, size: usize, prot: i32) -> Result<(), i32> {
         covered.push((k, seg_e, c.mapped));
     }
 
-    // Apply atomic `Syscall::Protect` to every mapped sub-range and materialize
-    // fresh frames only for unbacked lazy `PROT_NONE` holes becoming accessible.
     let mut cursor = start;
     for (seg_s, seg_e, mapped) in covered {
         if cursor < seg_s && target_rights != Rights::NONE {
             vm.map_fresh_frames(cursor, seg_s, target_rights)?;
         }
         if mapped {
-            // SAFETY: `[seg_s, seg_e)` is backed by mapped user frames in this
-            // process's `VaSpace`; `protect_growing` enforces W^X atomically.
-            let done = unsafe { silica_rt::mem::protect_growing(seg_s, seg_e - seg_s, target_rights) };
-            // Whoever reads next in a window that was taken back finds what
-            // the records below say.
-            let gone = || vm.windows(seg_s, seg_e).first().is_some_and(|at| vm.window_gone(*at));
+            let done =
+                unsafe { silica_rt::mem::protect_growing(seg_s, seg_e - seg_s, target_rights) };
+            let gone = || {
+                vm.windows(seg_s, seg_e)
+                    .first()
+                    .is_some_and(|at| vm.window_gone(*at))
+            };
             if let Err(e) = done
                 && !gone()
             {
@@ -1022,8 +937,6 @@ pub fn vm_protect(ptr: *mut u8, size: usize, prot: i32) -> Result<(), i32> {
                 });
             }
         } else if target_rights != Rights::NONE {
-            // Legacy unmapped chunk: split boundaries only if partially covered,
-            // then map with `target_rights`.
             let p_s = vm.vma_prot_at(seg_s);
             let p_e = vm.vma_prot_at(seg_e.saturating_sub(1));
             vm.split_chunk_at(seg_s, p_s)?;
@@ -1041,7 +954,6 @@ pub fn vm_protect(ptr: *mut u8, size: usize, prot: i32) -> Result<(), i32> {
         vm.map_fresh_frames(cursor, end, target_rights)?;
     }
 
-    // Update VMA protection records across `[start, end)`.
     for (_, v) in vm.vmas.range_mut(start..end) {
         v.prot = prot;
     }
@@ -1067,8 +979,6 @@ pub fn vm_madvise(ptr: *mut u8, size: usize, advice: i32) -> Result<(), i32> {
 
     let mut vm = VM.lock();
     if !vm.windows(start, end).is_empty() {
-        // Memory of the file service's: there is nothing of the program's
-        // to give back, and what is read there next is in the file.
         return Ok(());
     }
     let p_start = vm.vma_prot_at(start);
@@ -1076,8 +986,6 @@ pub fn vm_madvise(ptr: *mut u8, size: usize, advice: i32) -> Result<(), i32> {
     vm.split_chunk_at(start, p_start)?;
     vm.split_chunk_at(end, p_end)?;
 
-    // The frames go back to the program's memory at once. What may be read
-    // gets new ones in their place, which are zeros; `PROT_NONE` gets none.
     let keys: Vec<usize> = vm.chunks.range(start..end).map(|(&k, _)| k).collect();
     for k in keys {
         let prot = vm.vma_prot_at(k);

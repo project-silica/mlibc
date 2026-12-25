@@ -3,7 +3,6 @@
 
 #include <mlibc-config.h>
 
-/* What a program left with, and the signal it ended itself with, if one. */
 #define WNOHANG    1
 #define WUNTRACED  2
 #define WSTOPPED   WUNTRACED
@@ -26,4 +25,4 @@
 #define W_EXITCODE(ret, sig) (((sig) << 8) | (ret))
 #endif
 
-#endif /* _ABIBITS_WAIT_H */
+#endif

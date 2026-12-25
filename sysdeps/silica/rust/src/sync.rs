@@ -1,23 +1,13 @@
-//! Synchronization primitives for `silica-sysdeps`:
-//! - [`SpinLock`]: minimal low-level spinlock used strictly by `threads.rs`
-//!   futex wait-queue buckets (cannot sleep on futex without recursion).
-//! - [`Lock`]: 3-state futex-backed mutex (0 = unlocked, 1 = locked uncontended,
-//!   2 = locked with waiters) used everywhere else so contended threads park
-//!   with 0% CPU burn.
-
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-/// Low-level non-sleeping spinlock for futex wait-queue buckets only.
 pub struct SpinLock<T> {
     busy: AtomicBool,
     val: UnsafeCell<T>,
 }
 
-// SAFETY: `val` is only accessed while `busy` is held exclusively.
 unsafe impl<T: Send> Sync for SpinLock<T> {}
-// SAFETY: `SpinLock<T>` transfers ownership of `T`.
 unsafe impl<T: Send> Send for SpinLock<T> {}
 
 impl<T> SpinLock<T> {
@@ -51,14 +41,12 @@ pub struct SpinGuard<'a, T>(&'a SpinLock<T>);
 impl<T> Deref for SpinGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
-        // SAFETY: `busy` is held exclusively by this guard.
         unsafe { &*self.0.val.get() }
     }
 }
 
 impl<T> DerefMut for SpinGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: `busy` is held exclusively by this guard.
         unsafe { &mut *self.0.val.get() }
     }
 }
@@ -79,23 +67,12 @@ fn my_owner_tag() -> u32 {
     if tid == 0 { 1 } else { tid }
 }
 
-/// Priority-inheritance futex-backed mutual exclusion lock.
-///
-/// State word encoding:
-/// - `0`: unlocked
-/// - `owner_tid`: locked uncontended (zero-syscall acquire/release fast path)
-/// - `owner_tid | CONTENDED_BIT`: locked with one or more waiters; waiters
-///   donate their scheduling urgency to `owner_tid` via `ThreadControl(3)`
-///   before parking so deadline/high-weight threads never suffer priority
-///   inversion behind lower-priority lock holders.
 pub struct Lock<T> {
     state: AtomicU32,
     val: UnsafeCell<T>,
 }
 
-// SAFETY: `val` is only accessed while `state` is held exclusively.
 unsafe impl<T: Send> Sync for Lock<T> {}
-// SAFETY: `Lock<T>` transfers ownership of `T`.
 unsafe impl<T: Send> Send for Lock<T> {}
 
 impl<T> Lock<T> {
@@ -118,7 +95,6 @@ impl<T> Lock<T> {
         Guard(self)
     }
 
-    /// The lock if nobody has it.
     pub fn try_lock(&self) -> Option<Guard<'_, T>> {
         let me = my_owner_tag();
         self.state
@@ -184,14 +160,12 @@ pub struct Guard<'a, T>(&'a Lock<T>);
 impl<T> Deref for Guard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
-        // SAFETY: `state` is held exclusively by this guard.
         unsafe { &*self.0.val.get() }
     }
 }
 
 impl<T> DerefMut for Guard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: `state` is held exclusively by this guard.
         unsafe { &mut *self.0.val.get() }
     }
 }

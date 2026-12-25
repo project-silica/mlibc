@@ -1,8 +1,6 @@
 #ifndef _ABIBITS_MODE_BITS_H
 #define _ABIBITS_MODE_BITS_H
 
-/* The values POSIX gives the permission bits. A volume keeps none: what a
- * file's mode says is whether the capability to it can write. */
 #define S_IRWXU 0700
 #define S_IRUSR 0400
 #define S_IWUSR 0200
@@ -19,4 +17,4 @@
 #define S_ISGID 02000
 #define S_ISVTX 01000
 
-#endif /* _ABIBITS_MODE_BITS_H */
+#endif

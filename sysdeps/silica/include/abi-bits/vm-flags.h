@@ -3,7 +3,6 @@
 
 #include <mlibc-config.h>
 
-/* The rights a frame is mapped with (silica_abi::Rights). */
 #define PROT_NONE  0
 #define PROT_READ  1
 #define PROT_WRITE 2
@@ -15,7 +14,6 @@
 #define MAP_FIXED     0x04
 #define MAP_ANONYMOUS 0x08
 #define MAP_ANON      MAP_ANONYMOUS
-/* MAP_FIXED that fails rather than replaces what is mapped there. */
 #define MAP_FIXED_NOREPLACE 0x10
 
 #define MS_SYNC       1
@@ -32,9 +30,8 @@
 #define POSIX_MADV_DONTNEED   4
 
 #if defined(_DEFAULT_SOURCE)
-/* Give the memory back: it reads as zeros afterwards. */
 #define MADV_DONTNEED 5
 #define MADV_FREE     MADV_DONTNEED
 #endif
 
-#endif /* _ABIBITS_VM_FLAGS_H */
+#endif

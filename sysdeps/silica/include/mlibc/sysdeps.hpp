@@ -99,4 +99,4 @@ struct SysdepTraits {
 	static constexpr bool usesRtNetlink = false;
 };
 
-} // namespace mlibc
+}

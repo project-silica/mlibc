@@ -1,10 +1,17 @@
 extern crate alloc;
 #[path = "../src/command_record.rs"]
 mod command_record;
-use command_record::{Access, Counts, Error, Granted, MAX_BITS, MAX_DIRS, Record, nested, outermost, translate};
+use command_record::{
+    Access, Counts, Error, Granted, MAX_BITS, MAX_DIRS, Record, nested, outermost, translate,
+};
 
 fn record<'a>(args: &[&'a [u8]], env: &[&'a [u8]], dirs: &[&'a str], cwd: &'a str) -> Record<'a> {
-    Record { args: args.to_vec(), env: env.to_vec(), dirs: dirs.to_vec(), cwd }
+    Record {
+        args: args.to_vec(),
+        env: env.to_vec(),
+        dirs: dirs.to_vec(),
+        cwd,
+    }
 }
 
 #[test]
@@ -54,7 +61,6 @@ fn nothing_a_program_cannot_be_given_is_written() {
 
 #[test]
 fn the_limits_are_exact() {
-    // The argument, its NUL and "/\0" for the working directory.
     let most = vec![b'x'; (1 << MAX_BITS) - 3];
     let (bytes, counts) = record(&[&most], &[], &[], "/").encode().unwrap();
     assert_eq!(bytes.len(), 1 << MAX_BITS);
@@ -64,12 +70,17 @@ fn the_limits_are_exact() {
 
     let names: Vec<String> = (0..=MAX_DIRS).map(|n| format!("d{n}")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    assert!(record(&[b"a"], &[], &names[..MAX_DIRS], "/").encode().is_ok());
-    assert_eq!(record(&[b"a"], &[], &names, "/").encode(), Err(Error::TooBig));
+    assert!(
+        record(&[b"a"], &[], &names[..MAX_DIRS], "/")
+            .encode()
+            .is_ok()
+    );
+    assert_eq!(
+        record(&[b"a"], &[], &names, "/").encode(),
+        Err(Error::TooBig)
+    );
 }
 
-/// Every record that is accepted is one `encode` would have written, for
-/// every small change of its bytes and its counts.
 #[test]
 fn no_other_record_is_read() {
     let good = record(&[b"p", b""], &[b"A=1"], &["d", "e"], "/d");
@@ -88,25 +99,59 @@ fn no_other_record_is_read() {
             changed[at] = value;
             check(&changed, counts);
         }
-        let short = Counts { bytes: at as u64, ..counts };
+        let short = Counts {
+            bytes: at as u64,
+            ..counts
+        };
         assert!(!check(&bytes[..at], short));
         assert!(!check(&bytes[..at], counts));
     }
-    let some = [0, 1, 2, 3, 4, 5, 6, 7, u64::MAX, u64::MAX - 1, u64::MAX / 2, 1 << 32];
+    let some = [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        u64::MAX,
+        u64::MAX - 1,
+        u64::MAX / 2,
+        1 << 32,
+    ];
     for args in some {
         for env in some {
             for dirs in some {
-                check(&bytes, Counts { args, env, dirs, ..counts });
+                check(
+                    &bytes,
+                    Counts {
+                        args,
+                        env,
+                        dirs,
+                        ..counts
+                    },
+                );
             }
         }
     }
     let mut longer = bytes.clone();
     longer.push(0);
-    assert!(!check(&longer, Counts { bytes: longer.len() as u64, ..counts }));
+    assert!(!check(
+        &longer,
+        Counts {
+            bytes: longer.len() as u64,
+            ..counts
+        }
+    ));
 }
 
 fn granted<'a>(name: &'a str, path: &'a str, writes: bool) -> Granted<'a> {
-    Granted { name, path, access: if writes { Access::Write } else { Access::Read } }
+    Granted {
+        name,
+        path,
+        access: if writes { Access::Write } else { Access::Read },
+    }
 }
 
 #[test]
@@ -136,27 +181,46 @@ fn a_directory_inside_another_is_the_one_there_with_more_rights() {
     assert!(ok(&[work, granted("o", "/work/out", false)]));
     assert!(ok(&[work, granted("w/out", "/work/out", true)]));
     assert!(ok(&[granted("w/out", "/work/out", true), work]));
-    assert!(ok(&[work, granted("w/a/b", "/work/a/b", true), granted("wa", "/x", true)]));
-    // Another directory in its place, by any way of being another.
-    for path in ["/work", "/work/other", "/other/out", "/work/out/x", "/works/out", "/"] {
+    assert!(ok(&[
+        work,
+        granted("w/a/b", "/work/a/b", true),
+        granted("wa", "/x", true)
+    ]));
+    for path in [
+        "/work",
+        "/work/other",
+        "/other/out",
+        "/work/out/x",
+        "/works/out",
+        "/",
+    ] {
         assert!(!ok(&[work, granted("w/out", path, true)]), "{path}");
     }
-    // One the child could change through the directory around it, and one
-    // that adds nothing.
     let all = granted("w", "/work", true);
     assert!(!ok(&[all, granted("w/out", "/work/out", false)]));
     assert!(!ok(&[all, granted("w/out", "/work/out", true)]));
     assert!(!ok(&[work, granted("w/out", "/work/out", false)]));
-    // Programs to run are read, never written, wherever they are.
-    let tools = |name, path| Granted { name, path, access: Access::Run };
+    let tools = |name, path| Granted {
+        name,
+        path,
+        access: Access::Run,
+    };
     assert!(ok(&[work, tools("w/bin", "/work/bin")]));
-    assert!(ok(&[tools("w", "/work"), granted("w/out", "/work/out", true)]));
+    assert!(ok(&[
+        tools("w", "/work"),
+        granted("w/out", "/work/out", true)
+    ]));
     assert!(!ok(&[all, tools("w/bin", "/work/bin")]));
     assert!(!ok(&[tools("w", "/work"), tools("w/bin", "/work/bin")]));
-    assert!(!ok(&[tools("w", "/work"), granted("w/bin", "/work/bin", false)]));
-    assert_eq!([0, 1, 2].map(Access::from_word), [Access::Read, Access::Write, Access::Run].map(Some));
+    assert!(!ok(&[
+        tools("w", "/work"),
+        granted("w/bin", "/work/bin", false)
+    ]));
+    assert_eq!(
+        [0, 1, 2].map(Access::from_word),
+        [Access::Read, Access::Write, Access::Run].map(Some)
+    );
     assert_eq!([3, u64::MAX].map(Access::from_word), [None, None]);
-    // The nearest one around it is what counts.
     let out = granted("w/out", "/work/out", true);
     assert!(!ok(&[work, out, granted("w/out/x", "/work/out/x", true)]));
 }

@@ -8,22 +8,6 @@
 extern "C" {
 #endif
 
-/*
- * Read the kernel-sanitized, lowest-common-denominator CPU ISA feature block
- * across all online processors directly from ProcessInfo (zero syscalls).
- *
- * AArch64 layout:
- *   out[0] = sanitized ID_AA64ISAR0_EL1
- *   out[1] = sanitized ID_AA64ISAR1_EL1
- *   out[2] = sanitized ID_AA64PFR0_EL1
- *   out[3] = sanitized ID_AA64PFR1_EL1
- *
- * amd64 layout (OS-gated by XCR0 / CR4):
- *   out[0] = (CPUID 1:ECX) | ((uint64_t)CPUID 1:EDX << 32)
- *   out[1] = (CPUID 7.0:EBX) | ((uint64_t)CPUID 7.0:ECX << 32)
- *   out[2] = (CPUID 7.0:EDX) | ((uint64_t)CPUID 7.1:EAX << 32)
- *   out[3] = (CPUID 0x80000001:ECX) | ((uint64_t)CPUID 0x80000001:EDX << 32)
- */
 void __silica_cpu_features(uint64_t out[4]);
 
 #if defined(__aarch64__)
@@ -185,4 +169,4 @@ static inline bool silica_amd64_has_cet_ibt(void) {
 }
 #endif
 
-#endif /* _SILICA_CPU_H */
+#endif

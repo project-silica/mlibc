@@ -13,12 +13,8 @@
 extern "C" {
 #endif
 
-/* Silica sends no signals: a program is told what happens to it by messages
- * and notifications, and one that faults is its parent's to answer. These are
- * the names C and POSIX have for raise() and abort(), in the program itself. */
 typedef void (*__sighandler) (int);
 
-/* And so no handler is given the registers of what it interrupted. */
 #define __MLIBC_NO_UCONTEXT 1
 
 #define SIG_ERR ((__sighandler)(void *)(-1))
@@ -119,4 +115,4 @@ struct sigaction {
 }
 #endif
 
-#endif /* _ABIBITS_SIGNAL_H */
+#endif

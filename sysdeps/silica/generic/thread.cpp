@@ -26,15 +26,11 @@ extern "C" void __mlibc_enter_thread(void *entry, void *user_arg, void *tcb_ptr)
 namespace mlibc {
 
 namespace {
-/* The stack of a thread that names no size. All of it is the program's
- * memory from the start, so it is what threads use with room to spare: in
- * Servo under WebGL, video and software rendering the deepest went 140 KiB.
- * A thread that needs more (a script engine, a compiler) asks for it. */
 size_t default_stack_size() {
 	uint64_t avail = __silica_sys_mem_available();
 	if (avail >= (16ULL << 20))
-		return 0x80000; /* 512 KiB */
-	return 0x10000;     /* 64 KiB for compact sandboxes */
+		return 0x80000;
+	return 0x10000;
 }
 
 struct SilicaThreadStartArgs {
@@ -44,7 +40,7 @@ struct SilicaThreadStartArgs {
 	void *alloc_base;
 	size_t alloc_len;
 };
-} // namespace
+}
 
 int Sysdeps<PrepareStack>::operator()(
 	void **stack,
@@ -169,7 +165,7 @@ int Sysdeps<ThreadGetname>::operator()(void *tcb, char *name, size_t size) {
 	return __silica_sys_thread_getname(tid, name, size);
 }
 
-} // namespace mlibc
+}
 
 extern "C" size_t malloc_usable_size(void *p) {
 	if (!p)

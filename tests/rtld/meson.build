@@ -35,8 +35,6 @@ host_libc_rtld_nosan_test_cases = [
 	'preinit',
 ]
 
-py = import('python').find_installation('python3')
-
 foreach test_name : rtld_test_cases
 	test_rpath = meson.global_build_root() / 'tests' / 'rtld' / test_name / ''
 	test_rpath += ':$ORIGIN/' # Workaround old and buggy qemu-user on CI
@@ -76,12 +74,12 @@ foreach test_name : rtld_test_cases
 		link_args: mlibc_link_args + test_link_args + test_additional_link_args,
 	)
 	args = [
-		meson.global_source_root() + '/tests/rtld/env.py',
+		'env',
 		test_env,
 		exec,
 	]
 	# wrap the test so we can control the environment variables without meson interfering
-	test(test_name, py, args: args, suite: 'rtld', depends: test_depends)
+	test(test_name, wrap, args: args, suite: 'rtld', depends: test_depends)
 
 	if build_tests_host_libc and not host_libc_excluded_test_cases.contains('rtld' / test_name)
 		if test_name in host_libc_rtld_nosan_test_cases
@@ -102,10 +100,10 @@ foreach test_name : rtld_test_cases
 			native: true,
 		)
 		args = [
-			meson.global_source_root() + '/tests/rtld/env.py',
+			'env',
 			test_native_env,
 			exec,
 		]
-		test(test_name, py, args: args, suite: ['host-libc', 'rtld'], depends: test_native_depends)
+		test(test_name, wrap, args: args, suite: ['host-libc', 'rtld'], depends: test_native_depends)
 	endif
 endforeach

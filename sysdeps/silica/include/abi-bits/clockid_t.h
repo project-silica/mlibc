@@ -3,4 +3,4 @@
 
 typedef int clockid_t;
 
-#endif /* _ABIBITS_CLOCKID_T_H */
+#endif

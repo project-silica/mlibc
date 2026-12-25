@@ -14,4 +14,4 @@ union sigval {
 }
 #endif
 
-#endif /* _ABIBITS_SIGVAL_H */
+#endif

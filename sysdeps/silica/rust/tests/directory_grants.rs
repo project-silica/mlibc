@@ -3,7 +3,9 @@ extern crate alloc;
 #[path = "../src/dir_grants.rs"]
 mod dir_grants;
 use dir_grants::{directories, names_in, nearest};
-use silica_pkg::app::{SLOT_BUNDLE, SLOT_CERTS, SLOT_FIRST_DIR, SLOT_FONTS, SLOT_HOME, SLOT_VOLUMES};
+use silica_pkg::app::{
+    SLOT_BUNDLE, SLOT_CERTS, SLOT_FIRST_DIR, SLOT_FONTS, SLOT_HOME, SLOT_VOLUMES,
+};
 
 #[test]
 fn service_endpoints_cannot_substitute_for_an_app_directory() {
@@ -31,7 +33,8 @@ fn service_endpoints_cannot_substitute_for_an_app_directory() {
 
 #[test]
 fn explicit_grants_stay_explicit() {
-    let dirs = directories("docs:0,bundle:2,invalid:64,profile", false, |_| true).collect::<Vec<_>>();
+    let dirs =
+        directories("docs:0,bundle:2,invalid:64,profile", false, |_| true).collect::<Vec<_>>();
     assert_eq!(
         dirs,
         [("docs", 0), ("bundle", 2), ("profile", SLOT_FIRST_DIR)]
@@ -66,7 +69,13 @@ fn a_path_is_in_the_nearest_root() {
 
 #[test]
 fn the_way_to_a_root_is_a_directory_of_names() {
-    let roots = ["home/me/work", "home/me/work/target", "home/me/cache", "tools", "home/you"];
+    let roots = [
+        "home/me/work",
+        "home/me/work/target",
+        "home/me/cache",
+        "tools",
+        "home/you",
+    ];
     let names = |path: &str| {
         let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
         names_in(&parts, roots.into_iter())

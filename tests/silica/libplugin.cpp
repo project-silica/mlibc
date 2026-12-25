@@ -23,7 +23,7 @@ struct DsoTlsGuard {
 
 thread_local DsoTlsGuard g_dso_tls;
 
-} // namespace
+}
 
 extern "C" int plugin_add(int a, int b) {
 	return a + b;

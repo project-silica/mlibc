@@ -57,7 +57,7 @@ jobs:
                   *) \
                     apt-get install -y gcc-${{matrix.arch}}-linux-gnu g++-${{matrix.arch}}-linux-gnu;; \
                 esac
-                pip install --break-system-packages -U xbstrap pyexpect
+                pip install --break-system-packages -U xbstrap
           - name: Prepare directories
             run: |
                 mkdir src/
@@ -101,7 +101,6 @@ jobs:
                        -I packages/linux-headers/usr/include -nostdlib -Werror -Wpedantic -Wsystem-headers)
                 c=("$GCC_ARCH-linux-gnu-gcc" -x c "${flags[@]}")
                 cxx=("$GCC_ARCH-linux-gnu-g++" -x c++ "${flags[@]}")
-                # C89 lacks complex numbers and long long.
                 c89=()
                 for header in "${headers[@]}"; do
                   if [[ $header != */complex.h ]]; then c89+=("$header"); fi
@@ -114,8 +113,6 @@ jobs:
                 for std in c++11 c++14 c++17; do
                   printf -- '-include\0%s\0' "${headers[@]}" | xargs -0 "${cxx[@]}" -std="$std"
                 done
-          # The AI_CANONNAME case requires this local name on all three
-          # libcs. Docker's generated hosts file may omit the alias.
           - name: Configure the loopback name for resolver tests
             run: |
                 printf '127.0.0.1 localhost.localdomain\n' >> /etc/hosts
@@ -160,8 +157,6 @@ jobs:
             uses: actions/checkout@v4
             with:
               repository: 'managarm/managarm'
-              # Protocol revision at our mlibc fork point (7c2a1781). Later
-              # FdSlot headers require a different file table ABI.
               ref: c6ebdc134be030121e4a8d7187635a7b1049a5f2
               path: 'src/mlibc/subprojects/managarm'
           - if: ${{ matrix.sysdeps == 'managarm' }}

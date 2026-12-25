@@ -12,4 +12,4 @@ struct itimerval {
 #define ITIMER_VIRTUAL 2
 #define ITIMER_PROF    3
 
-#endif /* _ABIBITS_TIME_H */
+#endif

@@ -1,12 +1,10 @@
-//! In-process capability-scoped byte pipe with heap ring buffer, atomic PIPE_BUF, and futex/poll wakeups.
-
-use libc::*;
 use crate::sync::Lock;
 use crate::threads;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use libc::*;
 
 const CAP: usize = 16 * 1024;
 const PIPE_BUF: usize = 4096;
@@ -122,7 +120,11 @@ impl Pipe {
         if data.is_empty() {
             return Ok(0);
         }
-        let atomic_need = if data.len() <= PIPE_BUF { data.len() } else { 1 };
+        let atomic_need = if data.len() <= PIPE_BUF {
+            data.len()
+        } else {
+            1
+        };
         loop {
             let epoch = self.epoch.load(Ordering::Acquire);
             {

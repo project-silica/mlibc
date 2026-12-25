@@ -14,7 +14,6 @@
 #include <bits/ansi/timespec.h>
 #include <bits/off_t.h>
 
-/* The types of <dirent.h>, where DTTOIF puts them. */
 #define S_IFMT   0xF000
 #define S_IFIFO  0x1000
 #define S_IFCHR  0x2000
@@ -29,7 +28,7 @@ extern "C" {
 #endif
 
 struct stat {
-	dev_t st_dev;  /* the volume, as this program was given it */
+	dev_t st_dev;
 	ino_t st_ino;
 	off_t st_size;
 	mode_t st_mode;
@@ -48,4 +47,4 @@ struct stat {
 }
 #endif
 
-#endif /* _ABIBITS_STAT_H */
+#endif

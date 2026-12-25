@@ -94,9 +94,6 @@ int Sysdeps<ClockGet>::operator()(int clock, time_t *secs, long *nanos) {
 	return 0;
 }
 
-// What the kernel accounts to a program is its processor time. Its memory is
-// all there from the start, so it has no faults to count, and a child is the
-// business of the program that holds it.
 int Sysdeps<GetRusage>::operator()(int scope, struct rusage *usage) {
 	if (scope != RUSAGE_SELF && scope != RUSAGE_CHILDREN)
 		return EINVAL;
@@ -223,8 +220,6 @@ int Sysdeps<Madvise>::operator()(void *addr, size_t length, int advice) {
 	return __silica_sys_vm_madvise(addr, length, advice);
 }
 
-// How memory will be used, never a wish to lose what is in it: all of it is
-// there already, so there is nothing to prepare.
 int Sysdeps<PosixMadvise>::operator()(void *addr, size_t length, int advice) {
 	(void)addr;
 	(void)length;
@@ -369,7 +364,6 @@ int Sysdeps<Faccessat>::operator()(int dirfd, const char *pathname, int mode, in
 		return err;
 	if ((mode & W_OK) && s.readonly)
 		return EACCES;
-	/* A program to be run is where its parent said this one finds some. */
 	if ((mode & X_OK) && S_ISREG(s.kind)) {
 		if (dirfd != AT_FDCWD && pathname[0] != '/')
 			return ENOTSUP;
@@ -484,8 +478,6 @@ int Sysdeps<Sendto>::operator()(int fd, const void *buffer, size_t size, int fla
 
 namespace {
 
-// The buffers of a message as one, because one message is one call: a
-// datagram sent or received in pieces would be several.
 struct Gathered {
 	char *data = nullptr;
 	size_t size = 0;
@@ -515,7 +507,7 @@ struct Gathered {
 	}
 };
 
-} // namespace
+}
 
 int Sysdeps<MsgSend>::operator()(int fd, const struct msghdr *hdr, int flags, ssize_t *length) {
 	if (!hdr)
@@ -753,9 +745,6 @@ int Sysdeps<PosixSpawn>::operator()(
     pid_t *child, const char *path, bool search, const posix_spawn_file_actions_t *actions,
     const posix_spawnattr_t *attributes, char *const argv[], char *const envp[]
 ) {
-	/* A program starts with no signal caught or blocked. It can be asked for
-	 * no more than that, and there is nothing here to put it into: no
-	 * session, no group, no priority and no other user. */
 	if (attributes) {
 		auto attr = __mlibc_spawnattr::from(attributes);
 		if (attr->__flags & ~(POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
@@ -767,7 +756,6 @@ int Sysdeps<PosixSpawn>::operator()(
 	frg::vector<silica_spawn_action, MemoryAllocator> list{getAllocator()};
 	if (actions) {
 		for (auto &op : __mlibc_spawn_file_actions::from(actions)->ops) {
-			/* The path of an open directory is not known. */
 			if (op.cmd == FDOP_FCHDIR)
 				return ENOTSUP;
 			list.push_back({op.cmd, op.fd, op.srcfd, op.oflag, op.path.data()});
@@ -788,17 +776,14 @@ int Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusag
 		return err;
 	if (status)
 		*status = how;
-	/* Fields nothing is kept for are 0. */
 	if (ru)
 		memset(ru, 0, sizeof(*ru));
 	return 0;
 }
 #endif
 
-} // namespace mlibc
+}
 
-/* Threads of the C library's own, which move bytes and need little stack.
- * The loader is before all threads and starts none. */
 extern "C" int __silica_helper_start(uintptr_t *thread, void *(*run)(void *), void *argument) {
 #ifdef MLIBC_BUILDING_RTLD
 	(void)thread;
