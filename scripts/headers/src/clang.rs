@@ -39,6 +39,7 @@ pub mod kind {
     pub const LONGDOUBLE: i32 = 23;
     pub const POINTER: i32 = 101;
     pub const RECORD: i32 = 105;
+    pub const ENUM: i32 = 106;
     pub const TYPEDEF: i32 = 107;
     pub const FUNCTION_PROTO: i32 = 111;
     pub const CONSTANT_ARRAY: i32 = 112;
@@ -202,7 +203,10 @@ pub struct Token {
 pub struct Cursor(RawCursor);
 
 #[derive(Clone, Copy)]
-pub struct Type(RawType);
+pub struct Type {
+    raw: RawType,
+    written: bool,
+}
 
 pub struct Unit(*mut c_void);
 
@@ -321,15 +325,16 @@ impl Cursor {
     }
 
     pub fn ty(self) -> Type {
-        Type(unsafe { clang_getCursorType(self.0) })
+        let written = !matches!(self.kind(), cursor::STRUCT_DECL | cursor::UNION_DECL | cursor::ENUM_DECL);
+        Type { raw: unsafe { clang_getCursorType(self.0) }, written }
     }
 
     pub fn result(self) -> Type {
-        Type(unsafe { clang_getCursorResultType(self.0) })
+        Type { raw: unsafe { clang_getCursorResultType(self.0) }, written: true }
     }
 
     pub fn underlying(self) -> Type {
-        Type(unsafe { clang_getTypedefDeclUnderlyingType(self.0) })
+        Type { raw: unsafe { clang_getTypedefDeclUnderlyingType(self.0) }, written: true }
     }
 
     pub fn arguments(self) -> Vec<Cursor> {
@@ -369,7 +374,10 @@ impl Cursor {
 
 impl Type {
     pub fn kind(self) -> i32 {
-        self.0.kind
+        match self.raw.kind {
+            kind::RECORD | kind::ENUM | kind::TYPEDEF if self.written => kind::ELABORATED,
+            kind => kind,
+        }
     }
 
     pub fn kind_name(kind: i32) -> String {
@@ -377,48 +385,50 @@ impl Type {
     }
 
     pub fn spelling(self) -> String {
-        text(unsafe { clang_getTypeSpelling(self.0) })
+        text(unsafe { clang_getTypeSpelling(self.raw) })
     }
 
     pub fn canonical(self) -> Type {
-        Type(unsafe { clang_getCanonicalType(self.0) })
+        Type { raw: unsafe { clang_getCanonicalType(self.raw) }, written: false }
     }
 
     pub fn pointee(self) -> Type {
-        Type(unsafe { clang_getPointeeType(self.0) })
+        Type { raw: unsafe { clang_getPointeeType(self.raw) }, ..self }
     }
 
     pub fn element(self) -> Type {
-        Type(unsafe { clang_getArrayElementType(self.0) })
+        Type { raw: unsafe { clang_getArrayElementType(self.raw) }, ..self }
     }
 
     pub fn elements(self) -> i64 {
-        unsafe { clang_getNumElements(self.0) }
+        unsafe { clang_getNumElements(self.raw) }
     }
 
     pub fn declaration(self) -> Cursor {
-        Cursor(unsafe { clang_getTypeDeclaration(self.0) })
+        Cursor(unsafe { clang_getTypeDeclaration(self.raw) })
     }
 
     pub fn size(self) -> i64 {
-        unsafe { clang_Type_getSizeOf(self.0) }
+        unsafe { clang_Type_getSizeOf(self.raw) }
     }
 
     pub fn align(self) -> i64 {
-        unsafe { clang_Type_getAlignOf(self.0) }
+        unsafe { clang_Type_getAlignOf(self.raw) }
     }
 
     pub fn result(self) -> Type {
-        Type(unsafe { clang_getResultType(self.0) })
+        Type { raw: unsafe { clang_getResultType(self.raw) }, ..self }
     }
 
     pub fn arguments(self) -> Vec<Type> {
         unsafe {
-            (0..clang_getNumArgTypes(self.0).max(0)).map(|i| Type(clang_getArgType(self.0, i as c_uint))).collect()
+            (0..clang_getNumArgTypes(self.raw).max(0))
+                .map(|i| Type { raw: clang_getArgType(self.raw, i as c_uint), ..self })
+                .collect()
         }
     }
 
     pub fn is_variadic(self) -> bool {
-        unsafe { clang_isFunctionTypeVariadic(self.0) != 0 }
+        unsafe { clang_isFunctionTypeVariadic(self.raw) != 0 }
     }
 }
