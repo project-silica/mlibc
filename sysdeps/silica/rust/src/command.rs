@@ -7,15 +7,22 @@
 //! | 0..5 | the standard streams ([`crate::process_pipe`]), empty without pipes |
 //! | 5 | its [`Record`], read-only |
 //! | 6.. | the directories the record names, in its order |
+//! | then | the network and its names, each empty if the parent has none |
 //!
 //! Every directory is a capability the filesystem narrowed to what was asked
 //! for, so a child given one to read cannot write there whatever it does, and
 //! can reach nothing beside or above it. All of it is the parent's: it pays
 //! for the record and holds the directories until the child is destroyed,
 //! which takes the child's away.
+//!
+//! The network is there only for a child that is to have it, which may then do
+//! what the parent may, as a client of its own ([`crate::net::Delegated`]): it
+//! cannot touch the parent's connections, and has nothing once the parent has
+//! let go of it or lost its own.
 
 use crate::command_record::{Access, Counts, Error, Granted, MAX_DIRS, Record, nested, translate};
 use crate::fs::{self, LentDir};
+use crate::net;
 use crate::process_pipe::{self, Launch, STREAM_GRANTS};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -45,6 +52,8 @@ pub struct Command<'a> {
     pub dirs: Vec<DirGrant<'a>>,
     /// `None`: where the parent is, if the command is given that.
     pub cwd: Option<&'a [u8]>,
+    /// Whether it may use the network, as far as the parent may.
+    pub network: bool,
 }
 
 /// What a command was given, kept until it is destroyed.
@@ -52,6 +61,7 @@ pub struct Given {
     _record: ReadLentMemory,
     _reader: Handle,
     _dirs: Vec<LentDir>,
+    _network: Option<net::Delegated>,
 }
 
 /// A command ready to be spawned.
@@ -120,13 +130,17 @@ impl Start {
         }
         let reader = memory.lend().map_err(|_| EMFILE)?;
 
-        let mut grants = Vec::with_capacity(DIRS + dirs.len());
+        let network = if command.network { net::Delegated::new()? } else { None };
+        let mut grants = Vec::with_capacity(DIRS + dirs.len() + 2);
         grants.extend_from_slice(&streams.grants);
         grants.push(Grant::lend(reader.cap(), Rights::READ));
         grants.extend(dirs.iter().map(|d| Grant::lend(d.cap.cap(), fs::DIR_CAP)));
+        if command.network {
+            grants.extend(network.as_ref().map_or([Grant::none(); 2], net::Delegated::grants));
+        }
         let runs = command.dirs.iter().rev().fold(0, |runs, d| runs << 1 | u64::from(d.access == Access::Run));
-        let args = [MARKER, streams.modes, counts.bytes, counts.args, counts.env, counts.dirs, runs, 0];
-        Ok(Start { streams, grants, args, given: Given { _record: memory, _reader: reader, _dirs: dirs } })
+        let args = [MARKER, streams.modes, counts.bytes, counts.args, counts.env, counts.dirs, runs, u64::from(command.network)];
+        Ok(Start { streams, grants, args, given: Given { _record: memory, _reader: reader, _dirs: dirs, _network: network } })
     }
 }
 
@@ -136,6 +150,15 @@ pub struct Started {
     pub modes: u64,
     /// A bit for each directory whose programs it may start by name.
     runs: u64,
+}
+
+/// The network of a program started as a command, as [`net`] uses it: its
+/// connections and its names, if it was given them. `None` for a program that
+/// was not started as one.
+pub fn network(info: &ProcessInfo) -> Option<[Option<Cap>; 2]> {
+    let [MARKER, _, _, _, _, dirs, _, network] = info.args else { return None };
+    let first = slots::FIRST_GRANT + DIRS as u64 + dirs;
+    Some([0, 1].map(|n| (network == 1).then_some(Cap(first + n))))
 }
 
 impl Started {
@@ -150,10 +173,10 @@ impl Started {
 /// Take the record this program was started with. An error is a parent that
 /// did not write one correctly: nothing of the program may run on a guess.
 pub fn started(info: &ProcessInfo) -> Result<Option<Started>, i32> {
-    let [MARKER, modes, bytes, args, env, dirs, runs, _] = info.args else {
+    let [MARKER, modes, bytes, args, env, dirs, runs, network] = info.args else {
         return Ok(None);
     };
-    if dirs.checked_add(DIRS as u64) != Some(info.grants) || dirs > MAX_DIRS as u64 || runs >> dirs != 0 {
+    if network > 1 || dirs > MAX_DIRS as u64 || runs >> dirs != 0 || DIRS as u64 + dirs + 2 * network != info.grants {
         return Err(EINVAL);
     }
     let (cap, bits) = process_pipe::granted(RECORD as u64, ObjectType::Frame, Rights::READ, 0)?;

@@ -2,6 +2,7 @@
 //! 0%-CPU `poll()` over `silica.net.{Tcp,Udp,Dns}`.
 
 use crate::fs::{self, Obj};
+use crate::native::process_info;
 use crate::sync::Lock;
 use crate::threads;
 use alloc::vec::Vec;
@@ -13,10 +14,13 @@ use silica_net::udp::{
     self, DEFAULT_RING_BITS, Failure as UdpFailure, SockAddr as UdpSockAddr, UdpSocket,
 };
 use silica_protocols::net::dns::{self as dns_proto, Error as DnsError, QueryKind};
-use silica_protocols::net::tcp::{Error as TcpError, SockAddr as TcpSockAddr, TcpOptions, TcpOptionsV2};
+use silica_protocols::net::tcp::{self as tcp_proto, Error as TcpError, SockAddr as TcpSockAddr, TcpOptions, TcpOptionsV2};
 use silica_protocols::net::udp::{Error as UdpError, UdpOptions};
+use silica_pkg::app::{SLOT_DNS, SLOT_TCP};
+use silica_proc::Grant;
 use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
-use silica_rt::mem::Object;
+use silica_protocols::scope;
+use silica_rt::mem::{Object, OwnedObject};
 use silica_rt::slots;
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 
@@ -343,56 +347,70 @@ pub fn wake_pollers() {
     }
 }
 
+/// This program's endpoint for the network, or for its names: the grant the
+/// option names, or the one the session gives every application at `slot`. A
+/// command has what its parent gave it and nothing else.
+fn granted(command: usize, option: &str, slot: u64) -> Result<Cap, i32> {
+    let cap = match process_info().and_then(crate::command::network) {
+        Some(network) => network[command].ok_or(EACCES)?,
+        None => {
+            let named = silica_rt::option(option).and_then(|v| v.parse().ok());
+            let app = || silica_rt::option("app_id").map(|_| slot);
+            Cap(slots::FIRST_GRANT + named.or_else(app).ok_or(EACCES)?)
+        }
+    };
+    let endpoint = sys::inspect_slot(slots::SPACE, cap.0).ok().flatten().is_some_and(|i| i.ty == ObjectType::Endpoint);
+    endpoint.then_some(cap).ok_or(EACCES)
+}
+
 fn tcp_cap() -> Result<Cap, i32> {
-    if let Some(g) = silica_rt::option("tcp").and_then(|v| v.parse::<u64>().ok()) {
-        let slot = slots::FIRST_GRANT + g;
-        if sys::inspect_slot(slots::SPACE, slot)
-            .ok()
-            .flatten()
-            .is_some_and(|i| i.ty == ObjectType::Endpoint)
-        {
-            return Ok(Cap(slot));
-        }
-        return Err(EACCES);
-    }
-    // AppManifest (`silica-pkg` / `sessiond`) passes `net:*` at grant slot 4.
-    if silica_rt::option("app_id").is_some() {
-        let slot = slots::FIRST_GRANT + 4;
-        if sys::inspect_slot(slots::SPACE, slot)
-            .ok()
-            .flatten()
-            .is_some_and(|i| i.ty == ObjectType::Endpoint)
-        {
-            return Ok(Cap(slot));
-        }
-    }
-    Err(EACCES)
+    granted(0, "tcp", SLOT_TCP)
 }
 
 fn dns_cap() -> Result<Cap, i32> {
-    if let Some(g) = silica_rt::option("dns").and_then(|v| v.parse::<u64>().ok()) {
-        let slot = slots::FIRST_GRANT + g;
-        if sys::inspect_slot(slots::SPACE, slot)
-            .ok()
-            .flatten()
-            .is_some_and(|i| i.ty == ObjectType::Endpoint)
-        {
-            return Ok(Cap(slot));
+    granted(1, "dns", SLOT_DNS)
+}
+
+/// The network of a child: it may do what this program may, as a client of the
+/// stack's of its own. With this program's own capability it could end this
+/// program's connections, and see what it looks up.
+pub struct Delegated {
+    net: Handle,
+    dns: Option<Handle>,
+    /// The stack lets go of all that the child had when this goes.
+    _watch: OwnedObject,
+}
+
+impl Delegated {
+    /// `None` if this program has no network.
+    pub fn new() -> Result<Option<Delegated>, i32> {
+        let Ok(own) = tcp_cap() else { return Ok(None) };
+        let refused = |e: CallError<TcpError>| match e {
+            CallError::Error(e) => failure(Failure::Refused(e)),
+            CallError::Transport(_) => EACCES,
+        };
+        let badge = sys::inspect_slot(slots::SPACE, own.0).ok().flatten().ok_or(EACCES)?.badge;
+        let watch = OwnedObject::new(ObjectType::Notification, 0).map_err(|_| ENOMEM)?;
+        let slot = free_slot().ok_or(EMFILE)?;
+        if sys::cap_derive(slots::SPACE, slot, watch.cap(), Rights::READ, 0).is_err() {
+            release_slot(slot);
+            return Err(ENOMEM);
         }
-        return Err(EACCES);
+        let mut stack = tcp_proto::Client::<Channel, Handle>::from(Channel::new(own));
+        let net = stack.delegate(scope::of(badge), Handle::new(Cap(slot))).map_err(refused)?.net;
+        let dns = if scope::has(badge, scope::TCP_DNS) {
+            let mut stack = tcp_proto::Client::<Channel, Handle>::from(Channel::new(net.cap()));
+            Some(stack.open_dns().map_err(refused)?.resolver)
+        } else {
+            None
+        };
+        Ok(Some(Delegated { net, dns, _watch: watch }))
     }
-    // AppManifest (`silica-pkg` / `sessiond`) passes `net:dns` at grant slot 3.
-    if silica_rt::option("app_id").is_some() {
-        let slot = slots::FIRST_GRANT + 3;
-        if sys::inspect_slot(slots::SPACE, slot)
-            .ok()
-            .flatten()
-            .is_some_and(|i| i.ty == ObjectType::Endpoint)
-        {
-            return Ok(Cap(slot));
-        }
+
+    pub fn grants(&self) -> [Grant; 2] {
+        let lend = |cap: &Handle| Grant::lend(cap.cap(), Rights(Rights::WRITE.0 | Rights::GRANT.0));
+        [lend(&self.net), self.dns.as_ref().map_or(Grant::none(), lend)]
     }
-    Err(EACCES)
 }
 
 pub fn inet_configured() -> (bool, bool) {

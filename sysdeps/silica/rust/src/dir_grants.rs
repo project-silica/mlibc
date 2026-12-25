@@ -39,65 +39,44 @@ pub fn names_in<'a>(parts: &[impl AsRef<str>], roots: impl Iterator<Item = &'a s
     names
 }
 
+/// What the session gives an application at a slot of its own, by the name it
+/// has here: `list` does not name these, and may use the name for another.
+const FIXED: [(&str, u64); 3] = [("bundle", SLOT_BUNDLE), ("fonts", SLOT_FONTS), ("certs", SLOT_CERTS)];
+
 pub fn directories(
     list: &str,
     app_manifest: bool,
     mut endpoint: impl FnMut(u64) -> bool,
 ) -> impl Iterator<Item = (&str, u64)> {
     let mut next = SLOT_FIRST_DIR;
-    let mut has_bundle = false;
-    let mut has_fonts = false;
-    let mut has_certs = false;
-    let auto = if app_manifest {
-        [
-            Some("__auto_bundle__"),
-            Some("__auto_fonts__"),
-            Some("__auto_certs__"),
-        ]
-    } else {
-        [None, None, None]
-    };
-    list.split(',')
-        .map(Some)
-        .chain(auto)
-        .filter_map(move |item| {
-            let item = item?;
-            match item {
-                "__auto_bundle__" => {
-                    return (!has_bundle && endpoint(SLOT_BUNDLE)).then_some(("bundle", SLOT_BUNDLE));
-                }
-                "__auto_fonts__" => {
-                    return (!has_fonts && endpoint(SLOT_FONTS)).then_some(("fonts", SLOT_FONTS));
-                }
-                "__auto_certs__" => {
-                    return (!has_certs && endpoint(SLOT_CERTS)).then_some(("certs", SLOT_CERTS));
-                }
-                _ => {}
-            }
-            let (name, slot) = if let Some((name, n)) = item.split_once(':') {
-                let n = n.parse::<u64>().ok()?;
-                if n >= 64 {
-                    return None;
-                }
-                (name, n)
-            } else {
-                if item.is_empty() || next >= SLOT_FIRST_DIR + 64 {
-                    return None;
-                }
+    let mut dirs: Vec<(&str, u64)> = Vec::new();
+    for item in list.split(',') {
+        let (name, slot) = match item.split_once(':') {
+            Some((name, n)) => match n.parse() {
+                Ok(n @ 0..64) => (name, n),
+                _ => continue,
+            },
+            None if item.is_empty() || next >= SLOT_FIRST_DIR + 64 => continue,
+            None => {
                 // A missing grant must not shift the names of subsequent grants.
                 let slot = next;
                 next += 1;
                 if !endpoint(slot) {
-                    return None;
+                    continue;
                 }
                 (item, slot)
-            };
-            if name.is_empty() || name.contains('/') {
-                return None;
             }
-            has_bundle |= name == "bundle";
-            has_fonts |= name == "fonts";
-            has_certs |= name == "certs";
-            Some((name, slot))
-        })
+        };
+        if !name.is_empty() && !name.contains('/') {
+            dirs.push((name, slot));
+        }
+    }
+    if app_manifest {
+        for (name, slot) in FIXED {
+            if dirs.iter().all(|(n, _)| *n != name) && endpoint(slot) {
+                dirs.push((name, slot));
+            }
+        }
+    }
+    dirs.into_iter()
 }

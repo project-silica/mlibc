@@ -149,7 +149,7 @@ pub fn main_stack_info() -> Option<(usize, usize)> {
     }
 }
 
-fn process_info() -> Option<&'static ProcessInfo> {
+pub fn process_info() -> Option<&'static ProcessInfo> {
     let p = PROCESS_INFO.load(Ordering::Acquire);
     if p.is_null() {
         None
@@ -1195,7 +1195,8 @@ pub struct NativeCommand {
     /// 1: with the same rights. 2: to read only. `dirs` is empty then.
     pub all_dirs: u64,
     /// The caller's descriptor for each stream that `modes` names no pipe
-    /// and no null device for: its own is `{0, 1, 2}`. The last is 0.
+    /// and no null device for: its own is `{0, 1, 2}`. The last is 1 if the
+    /// command may use the network as the caller may, and 0 if not at all.
     pub fds: [i32; 4],
 }
 
@@ -1246,7 +1247,7 @@ pub unsafe extern "C" fn __silica_sys_native_proc_spawn_command(
     }
     // SAFETY: the caller's records, borrowed for this call.
     let (spec, command) = unsafe { (&*spec_ptr, &*command) };
-    let [stdin, stdout, stderr, 0] = command.fds else { return EINVAL };
+    let [stdin, stdout, stderr, network @ (0 | 1)] = command.fds else { return EINVAL };
     if spec.grant_count != 0 || !spec.args_ptr.is_null() || spec.opts_len != 0 {
         return EINVAL;
     }
@@ -1272,6 +1273,7 @@ pub unsafe extern "C" fn __silica_sys_native_proc_spawn_command(
                 .chain(given.iter().map(|d| Ok(d.grant())))
                 .collect::<Result<_, i32>>()?,
             cwd: command.cwd.get(),
+            network: network == 1,
         })
     };
     let event = Cap(command.event);
@@ -1335,8 +1337,8 @@ unsafe fn spawn_command(
     Ok(Spawned { handle: CHILDREN.lock().insert(entry), fds: streams.commit() })
 }
 
-/// Start `program` as a command with every directory of this program's, its
-/// descriptors `fds` as streams and half the memory that is free.
+/// Start `program` as a command with every directory and the network of this
+/// program's, its descriptors `fds` as streams and half the memory that is free.
 pub fn spawn_program(
     program: Arc<Prepared>,
     id: u64,
@@ -1348,7 +1350,7 @@ pub fn spawn_program(
     fds: [i32; 3],
 ) -> Result<Spawned, i32> {
     let given = all_dirs();
-    let command = Command { args, env, dirs: given.iter().map(GivenDir::grant).collect(), cwd };
+    let command = Command { args, env, dirs: given.iter().map(GivenDir::grant).collect(), cwd, network: true };
     let prepared_handle = PREPARED.lock().insert(program);
     let spec =
         NativeSpawnEx { prepared_handle, id, exit_ep: endpoint.0, fault_ep: endpoint.0, ..NativeSpawnEx::default() };
