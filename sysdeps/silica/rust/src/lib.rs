@@ -51,6 +51,9 @@ fn build_entry_stack(info: &'static ProcessInfo) -> *const usize {
     let pid = i32::try_from(info.pid.max(1)).unwrap_or(1);
     PID.store(pid, Ordering::Relaxed);
     native::init(info);
+    if let Some(session) = native::granted("pressure", silica_pkg::app::SLOT_PRESSURE) {
+        let _ = silica_lease::grow_heap_from(session);
+    }
     threads::start_main();
     let command = command::started(info).unwrap_or_else(|_| silica_rt::exit(1));
     fs::start(command.as_ref());

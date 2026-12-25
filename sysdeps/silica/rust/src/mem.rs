@@ -8,7 +8,7 @@ use libc::*;
 use silica_rt::ipc::Handle;
 use silica_rt::mem::{Object, heap};
 use silica_rt::slots;
-use silica_rt::sys::{self, Cap, ObjectType, Rights};
+use silica_rt::sys::{self, Cap, Rights};
 
 const PAGE_BITS: u8 = 12;
 const PAGE_SIZE: usize = 1 << PAGE_BITS;
@@ -95,6 +95,7 @@ impl FrameChunk {
 struct Vma {
     end: usize,
     prot: i32,
+    only_reads: bool,
 }
 
 struct VaSpace {
@@ -264,7 +265,7 @@ impl VaSpace {
             let mut cur = seg_start;
             while cur < seg_end {
                 let bits = best_chunk_bits(cur, seg_end - cur);
-                let Ok(obj) = Object::new(ObjectType::Frame, bits) else {
+                let Ok(obj) = Object::frame(bits) else {
                     destroy_pieces(pieces);
                     return Err(ENOMEM);
                 };
@@ -364,7 +365,7 @@ impl VaSpace {
         let (mut cur, mut most) = (at, LARGE_BITS);
         while cur < end {
             let bits = best_chunk_bits(cur, end - cur).min(most);
-            let piece = match Object::new(ObjectType::Frame, bits) {
+            let piece = match Object::frame(bits) {
                 Ok(obj) => FrameChunk::own(obj, bits),
                 Err(_) if bits > PAGE_BITS => {
                     most = bits - 1;
@@ -470,11 +471,22 @@ impl VaSpace {
         if let Some((&v_start, v)) = self.vmas.range(..va).next_back() {
             if v.end > va {
                 let end = v.end;
-                let prot = v.prot;
+                let (prot, only_reads) = (v.prot, v.only_reads);
                 self.vmas.get_mut(&v_start).unwrap().end = va;
-                self.vmas.insert(va, Vma { end, prot });
+                let rest = Vma {
+                    end,
+                    prot,
+                    only_reads,
+                };
+                self.vmas.insert(va, rest);
             }
         }
+    }
+
+    fn only_reads(&self, start: usize, end: usize) -> bool {
+        let before = self.vmas.range(..start).next_back();
+        before.is_some_and(|(_, v)| v.end > start && v.only_reads)
+            || self.vmas.range(start..end).any(|(_, v)| v.only_reads)
     }
 
     fn vma_prot_at(&self, va: usize) -> i32 {
@@ -512,7 +524,7 @@ impl VaSpace {
 
     fn map_fresh_frames(&mut self, start: usize, end: usize, rights: Rights) -> Result<(), i32> {
         let there: usize = self.chunks.range(start..end).map(|(_, c)| c.size()).sum();
-        if (end - start).saturating_sub(there) as u64 > silica_rt::mem::available() {
+        if (end - start).saturating_sub(there) as u64 > silica_rt::mem::obtainable() {
             return Err(ENOMEM);
         }
         let mut cur = start;
@@ -526,7 +538,7 @@ impl VaSpace {
             }
             let bits = best_chunk_bits(cur, end - cur).min(most);
             let sz = 1usize << bits;
-            let obj = match Object::new(ObjectType::Frame, bits) {
+            let obj = match Object::frame(bits) {
                 Ok(o) => o,
                 Err(_) if bits > PAGE_BITS => {
                     most = bits - 1;
@@ -817,6 +829,7 @@ pub fn vm_map(
                 } else {
                     PROT_READ | PROT_WRITE
                 },
+                only_reads: false,
             },
         );
         s
@@ -851,6 +864,12 @@ pub fn vm_map(
                 let _ = VM.lock().unmap_and_remove(start, end, true);
                 return Err(e);
             }
+        }
+    }
+
+    if !is_anon && flags & MAP_SHARED != 0 {
+        if let Some(v) = VM.lock().vmas.get_mut(&start) {
+            v.only_reads = true;
         }
     }
 
@@ -890,6 +909,9 @@ pub fn vm_protect(ptr: *mut u8, size: usize, prot: i32) -> Result<(), i32> {
     }
 
     let mut vm = VM.lock();
+    if prot & PROT_WRITE != 0 && vm.only_reads(start, end) {
+        return Err(EACCES);
+    }
     vm.split_vma_at(start);
     vm.split_vma_at(end);
 

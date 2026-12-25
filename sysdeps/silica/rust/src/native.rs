@@ -207,6 +207,16 @@ pub struct NativeGrant {
     pub badge: u64,
 }
 
+pub fn is_endpoint(cap: Cap) -> bool {
+    matches!(sys::inspect_slot(slots::SPACE, cap.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint)
+}
+
+pub fn granted(option: &str, slot: u64) -> Option<Cap> {
+    let named = silica_rt::option(option).and_then(|v| v.parse().ok());
+    let app = || silica_rt::option("app_id").map(|_| slot);
+    Some(Cap(slots::FIRST_GRANT + named.or_else(app)?)).filter(|c| is_endpoint(*c))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_native_first_grant() -> u64 {
     slots::FIRST_GRANT
@@ -952,7 +962,9 @@ pub struct NativeSpawnEx {
     pub aspace_bits: u8,
     pub space_bits: u8,
     pub stack_bits: u8,
-    pub isolated: u32,
+    pub isolated: u8,
+    pub mem_eighths: u8,
+    pub reserved: u16,
     pub id: u64,
     pub exit_ep: u64,
     pub fault_ep: u64,
@@ -1453,6 +1465,13 @@ unsafe fn spawn(
             .ok_or(ENOMEM)? as u8,
         bits => bits,
     };
+    prog.mem_more = match spec.mem_eighths {
+        0 => 0,
+        more if more < 8 && (19..=56).contains(&prog.mem_bits) => {
+            u64::from(more) << (prog.mem_bits - 3)
+        }
+        _ => return Err(EINVAL),
+    };
     if spec.aspace_bits != 0 {
         prog.aspace_bits = spec.aspace_bits;
     } else if command.is_some() {
@@ -1469,8 +1488,6 @@ unsafe fn spawn(
         prog.sched = Some(Cap(spec.sched_cap));
     }
     prog.sched_extra = &sched_extra;
-    prog.prepared = program.as_deref();
-    prog.interp = interp;
     prog.grants = &grants;
     prog.args = args;
     prog.options = opts;
@@ -1478,7 +1495,8 @@ unsafe fn spawn(
         prog.grants = grants;
         prog.args = args;
     }
-    let child = silica_proc::spawn(&parent, &prog).map_err(spawn_errno)?;
+    let child = silica_proc::spawn_linked(&parent, program.as_deref(), interp, &prog)
+        .map_err(spawn_errno)?;
     Ok((child, program))
 }
 

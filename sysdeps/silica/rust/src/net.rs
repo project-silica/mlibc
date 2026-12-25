@@ -345,19 +345,11 @@ pub fn wake_pollers() {
 }
 
 fn granted(command: usize, option: &str, slot: u64) -> Result<Cap, i32> {
-    let cap = match process_info().and_then(crate::command::network) {
-        Some(network) => network[command].ok_or(EACCES)?,
-        None => {
-            let named = silica_rt::option(option).and_then(|v| v.parse().ok());
-            let app = || silica_rt::option("app_id").map(|_| slot);
-            Cap(slots::FIRST_GRANT + named.or_else(app).ok_or(EACCES)?)
-        }
-    };
-    let endpoint = sys::inspect_slot(slots::SPACE, cap.0)
-        .ok()
-        .flatten()
-        .is_some_and(|i| i.ty == ObjectType::Endpoint);
-    endpoint.then_some(cap).ok_or(EACCES)
+    match process_info().and_then(crate::command::network) {
+        Some(network) => network[command].filter(|c| crate::native::is_endpoint(*c)),
+        None => crate::native::granted(option, slot),
+    }
+    .ok_or(EACCES)
 }
 
 fn tcp_cap() -> Result<Cap, i32> {
