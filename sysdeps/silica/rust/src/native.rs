@@ -962,7 +962,9 @@ pub struct NativeSpawnEx {
     pub aspace_bits: u8,
     pub space_bits: u8,
     pub stack_bits: u8,
-    pub isolated: u32,
+    pub isolated: u8,
+    pub mem_eighths: u8,
+    pub reserved: u16,
     pub id: u64,
     pub exit_ep: u64,
     pub fault_ep: u64,
@@ -1462,6 +1464,13 @@ unsafe fn spawn(
             .checked_ilog2()
             .ok_or(ENOMEM)? as u8,
         bits => bits,
+    };
+    prog.mem_more = match spec.mem_eighths {
+        0 => 0,
+        more if more < 8 && (19..=56).contains(&prog.mem_bits) => {
+            u64::from(more) << (prog.mem_bits - 3)
+        }
+        _ => return Err(EINVAL),
     };
     if spec.aspace_bits != 0 {
         prog.aspace_bits = spec.aspace_bits;

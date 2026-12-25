@@ -127,7 +127,7 @@ fn in_directories() {
     let image = Image::new(&fs::read("/src/probe").unwrap()).unwrap();
     let own = || {
         let mut cmd = Command::new("own");
-        cmd.image(&image, 22);
+        cmd.image(&image, 4 << 20);
         cmd
     };
     let more = own().arg("ok").grant_dir("a", "/src", DirAccess::ReadWrite).spawn();
