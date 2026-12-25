@@ -8,7 +8,7 @@ use libc::*;
 use silica_rt::ipc::Handle;
 use silica_rt::mem::{Object, heap};
 use silica_rt::slots;
-use silica_rt::sys::{self, Cap, ObjectType, Rights};
+use silica_rt::sys::{self, Cap, Rights};
 
 const PAGE_BITS: u8 = 12;
 const PAGE_SIZE: usize = 1 << PAGE_BITS;
@@ -264,7 +264,7 @@ impl VaSpace {
             let mut cur = seg_start;
             while cur < seg_end {
                 let bits = best_chunk_bits(cur, seg_end - cur);
-                let Ok(obj) = Object::new(ObjectType::Frame, bits) else {
+                let Ok(obj) = Object::frame(bits) else {
                     destroy_pieces(pieces);
                     return Err(ENOMEM);
                 };
@@ -364,7 +364,7 @@ impl VaSpace {
         let (mut cur, mut most) = (at, LARGE_BITS);
         while cur < end {
             let bits = best_chunk_bits(cur, end - cur).min(most);
-            let piece = match Object::new(ObjectType::Frame, bits) {
+            let piece = match Object::frame(bits) {
                 Ok(obj) => FrameChunk::own(obj, bits),
                 Err(_) if bits > PAGE_BITS => {
                     most = bits - 1;
@@ -512,7 +512,7 @@ impl VaSpace {
 
     fn map_fresh_frames(&mut self, start: usize, end: usize, rights: Rights) -> Result<(), i32> {
         let there: usize = self.chunks.range(start..end).map(|(_, c)| c.size()).sum();
-        if (end - start).saturating_sub(there) as u64 > silica_rt::mem::available() {
+        if (end - start).saturating_sub(there) as u64 > silica_rt::mem::obtainable() {
             return Err(ENOMEM);
         }
         let mut cur = start;
@@ -526,7 +526,7 @@ impl VaSpace {
             }
             let bits = best_chunk_bits(cur, end - cur).min(most);
             let sz = 1usize << bits;
-            let obj = match Object::new(ObjectType::Frame, bits) {
+            let obj = match Object::frame(bits) {
                 Ok(o) => o,
                 Err(_) if bits > PAGE_BITS => {
                     most = bits - 1;

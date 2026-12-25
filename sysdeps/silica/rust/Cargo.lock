@@ -29,6 +29,7 @@ name = "silica-crypto"
 version = "0.0.0"
 dependencies = [
  "silica-accel",
+ "silica-formats",
 ]
 
 [[package]]
@@ -53,6 +54,15 @@ version = "0.0.0"
 [[package]]
 name = "silica-interfaces"
 version = "0.0.0"
+
+[[package]]
+name = "silica-lease"
+version = "0.0.0"
+dependencies = [
+ "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+]
 
 [[package]]
 name = "silica-net"
@@ -125,6 +135,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "silica-idl-rt",
+ "silica-lease",
  "silica-net",
  "silica-pkg",
  "silica-proc",

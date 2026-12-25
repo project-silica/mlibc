@@ -207,6 +207,16 @@ pub struct NativeGrant {
     pub badge: u64,
 }
 
+pub fn is_endpoint(cap: Cap) -> bool {
+    matches!(sys::inspect_slot(slots::SPACE, cap.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint)
+}
+
+pub fn granted(option: &str, slot: u64) -> Option<Cap> {
+    let named = silica_rt::option(option).and_then(|v| v.parse().ok());
+    let app = || silica_rt::option("app_id").map(|_| slot);
+    Some(Cap(slots::FIRST_GRANT + named.or_else(app)?)).filter(|c| is_endpoint(*c))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_native_first_grant() -> u64 {
     slots::FIRST_GRANT
