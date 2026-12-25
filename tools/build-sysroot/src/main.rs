@@ -1231,7 +1231,9 @@ fn main() {
         }
     }
 
-    let mlibc_root = env::current_dir().unwrap();
+    let mlibc_root = env::var_os("SILICA_WS")
+        .map(|ws| PathBuf::from(ws).join("mlibc"))
+        .unwrap_or_else(|| env::current_dir().unwrap());
     let ws_root = mlibc_root.parent().expect("workshop root").to_path_buf();
     let llvm_bin = env::var("SILICA_LLVM_BIN")
         .map(PathBuf::from)

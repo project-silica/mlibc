@@ -111,6 +111,7 @@ fn in_directories() {
     assert!(fs::rename("/src/top", "/src/new").is_err());
     assert!(fs::rename("/src/top", "/out/top").is_err());
     fs::write("/out/made", b"made").unwrap();
+    file_times("/out/made", "/src/top");
     assert!(fs::rename("/out/made", "/src/made").is_err());
     fs::create_dir("/out/dir").unwrap();
     fs::rename("/out/made", "/out/dir/made").unwrap();
@@ -133,6 +134,47 @@ fn in_directories() {
     assert_eq!(kind(more), Some(ErrorKind::PermissionDenied));
     let same = own().args(["reads", "/a/here"]).grant_dir("a", "/src/deep", DirAccess::Read).status();
     assert!(same.unwrap().success());
+}
+
+fn file_times(ours: &str, not_ours: &str) {
+    use std::ffi::CString;
+    use std::fs;
+    use std::os::raw::{c_char, c_int};
+    use std::time::{Duration, SystemTime};
+    unsafe extern "C" {
+        fn utimensat(dir: c_int, path: *const c_char, times: *const [i64; 4], flags: c_int) -> c_int;
+        fn futimens(fd: c_int, times: *const [i64; 4]) -> c_int;
+    }
+    const NOW: i64 = (1 << 30) - 1;
+    const OMIT: i64 = (1 << 30) - 2;
+    const HERE: c_int = -2;
+    let at = |n| SystemTime::UNIX_EPOCH + Duration::new(n, 123_456_789);
+    let modified = |path: &str| fs::metadata(path).unwrap().modified().unwrap();
+    let times = |n| fs::FileTimes::new().set_modified(at(n));
+
+    let file = fs::File::options().write(true).open(ours).unwrap();
+    file.set_times(times(1_000_000_000)).unwrap();
+    assert_eq!(modified(ours), at(1_000_000_000));
+    file.set_times(fs::FileTimes::new()).unwrap();
+    assert_eq!(modified(ours), at(1_000_000_000));
+    let accessed = fs::FileTimes::new().set_accessed(at(1));
+    assert_eq!(kind(file.set_times(accessed)), Some(ErrorKind::Unsupported));
+    let early = fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH - Duration::new(1, 0));
+    assert_eq!(kind(file.set_times(early)), Some(ErrorKind::InvalidInput));
+    let theirs = fs::File::open(not_ours).unwrap();
+    assert_eq!(kind(theirs.set_times(times(1))), Some(ErrorKind::PermissionDenied));
+
+    let name = CString::new(ours).unwrap();
+    let c = |times: [i64; 4]| unsafe { utimensat(HERE, name.as_ptr(), &times, 0) };
+    assert_eq!(c([0, OMIT, 1_100_000_000, 123_456_789]), 0);
+    assert_eq!(modified(ours), at(1_100_000_000));
+    assert_eq!(c([0, OMIT, 0, OMIT]), 0);
+    assert_eq!(c([0, 0, 0, 1_000_000_000]), -1);
+    assert_eq!(modified(ours), at(1_100_000_000));
+    assert_eq!(unsafe { futimens(file.as_raw_fd(), &[0, NOW, 0, NOW]) }, 0);
+    assert!(modified(ours) > at(1_100_000_000));
+    let name = CString::new(not_ours).unwrap();
+    assert_eq!(unsafe { utimensat(HERE, name.as_ptr(), std::ptr::null(), 0) }, -1);
 }
 
 fn in_nested_directories() {
