@@ -1488,8 +1488,6 @@ unsafe fn spawn(
         prog.sched = Some(Cap(spec.sched_cap));
     }
     prog.sched_extra = &sched_extra;
-    prog.prepared = program.as_deref();
-    prog.interp = interp;
     prog.grants = &grants;
     prog.args = args;
     prog.options = opts;
@@ -1497,7 +1495,8 @@ unsafe fn spawn(
         prog.grants = grants;
         prog.args = args;
     }
-    let child = silica_proc::spawn(&parent, &prog).map_err(spawn_errno)?;
+    let child = silica_proc::spawn_linked(&parent, program.as_deref(), interp, &prog)
+        .map_err(spawn_errno)?;
     Ok((child, program))
 }
 
