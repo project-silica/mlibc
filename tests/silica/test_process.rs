@@ -802,6 +802,14 @@ mod mapped {
         assert!(map.is(1, 0..SIZE));
         assert!((SIZE..SIZE.next_multiple_of(PAGE)).all(|at| map.at(at) == 0));
 
+        let small = Map::new(&file, PAGE, SHARED);
+        for (map, from) in [(&map, 3 << 20), (&map, 0), (&small, 0)] {
+            let page = unsafe { map.0.add(from) }.cast();
+            assert_eq!(unsafe { mprotect(page, PAGE, READ | WRITE) }, -1);
+            assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        small.unmap(0..PAGE);
+
         write(&file, 2, 3 << 20..(3 << 20) + 100);
         assert!(map.is(2, 3 << 20..(3 << 20) + 100));
         assert!(map.is(1, (3 << 20) + 100..SIZE) && map.is(1, 0..3 << 20));
