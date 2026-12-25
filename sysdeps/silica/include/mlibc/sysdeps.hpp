@@ -60,6 +60,7 @@ struct SilicaSysdepTags :
 	Fdatasync,
 	Truncate,
 	Ftruncate,
+	Utimensat,
 	Mkdir,
 	Mkdirat,
 	Rmdir,

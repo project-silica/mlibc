@@ -412,6 +412,33 @@ int Sysdeps<Ftruncate>::operator()(int fd, size_t size) {
 	return __silica_sys_ftruncate(fd, static_cast<uint64_t>(size));
 }
 
+int Sysdeps<Utimensat>::operator()(
+    int dirfd, const char *pathname, const struct timespec times[2], int flags
+) {
+	if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
+		return EINVAL;
+	uint64_t modified = 0;
+	if (!times || times[1].tv_nsec == UTIME_NOW) {
+		time_t secs;
+		long nanos;
+		if (int err = sysdep<ClockGet>(CLOCK_REALTIME, &secs, &nanos); err)
+			return err;
+		modified = static_cast<uint64_t>(secs) * 1000000000ULL + static_cast<uint64_t>(nanos);
+	} else if (times[1].tv_nsec == UTIME_OMIT) {
+		return times[0].tv_nsec == UTIME_OMIT ? 0 : ENOTSUP;
+	} else {
+		if (times[1].tv_nsec < 0 || times[1].tv_nsec >= 1000000000L || times[1].tv_sec < 0)
+			return EINVAL;
+		if (__builtin_mul_overflow(static_cast<uint64_t>(times[1].tv_sec), 1000000000ULL, &modified)
+		    || __builtin_add_overflow(modified, static_cast<uint64_t>(times[1].tv_nsec), &modified))
+			return EOVERFLOW;
+	}
+	int32_t target = dirfd == AT_FDCWD ? STAT_TARGET_PATH : STAT_TARGET_FD_PATH;
+	if (!pathname || (!*pathname && (flags & AT_EMPTY_PATH)))
+		target = STAT_TARGET_FD;
+	return __silica_sys_set_modified(target, dirfd, pathname, modified);
+}
+
 int Sysdeps<Mkdir>::operator()(const char *path, mode_t mode) {
 	return __silica_sys_mkdirat(AT_FDCWD, path, mode);
 }

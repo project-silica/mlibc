@@ -706,6 +706,22 @@ pub unsafe extern "C" fn __silica_sys_truncate(path: *const c_char, size: u64) -
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn __silica_sys_set_modified(
+    target: i32,
+    fd: i32,
+    path: *const c_char,
+    modified_ns: u64,
+) -> i32 {
+    let r = match target {
+        1 => unsafe { c_bytes(path) }.and_then(|p| fs::set_modified(AT_FDCWD, p, modified_ns)),
+        2 => fs::set_modified_fd(fd, modified_ns),
+        3 => unsafe { c_bytes(path) }.and_then(|p| fs::set_modified(fd, p, modified_ns)),
+        _ => Err(EINVAL),
+    };
+    r.err().unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn __silica_sys_copy(from: i32, to: i32, copied: *mut u64) -> i32 {
     if copied.is_null() {
         return EFAULT;

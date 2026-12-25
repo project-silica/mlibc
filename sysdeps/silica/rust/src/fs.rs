@@ -1563,6 +1563,27 @@ pub fn truncate(path: &[u8], size: u64) -> Result<(), i32> {
     r
 }
 
+pub fn set_modified_fd(fd: i32, modified_ns: u64) -> Result<(), i32> {
+    let f = get(fd)?;
+    let mut o = f.lock();
+    match &mut *o {
+        Obj::File { f, .. } => f.set_modified(modified_ns).map(drop).map_err(file_error),
+        Obj::Dir { d, .. } => d.set_modified(modified_ns).map(drop).map_err(dir_error),
+        Obj::Names { .. } => Err(EROFS),
+        _ => Err(EINVAL),
+    }
+}
+
+pub fn set_modified(dirfd: i32, path: &[u8], modified_ns: u64) -> Result<(), i32> {
+    let fd = match openat(dirfd, path, O_WRONLY) {
+        Err(EISDIR) => openat(dirfd, path, O_RDONLY | O_DIRECTORY),
+        opened => opened,
+    }?;
+    let r = set_modified_fd(fd, modified_ns);
+    let _ = close(fd);
+    r
+}
+
 fn file_size(f: &mut File) -> Result<u64, i32> {
     Ok(f.stat().map_err(file_error)?.stat.size)
 }
