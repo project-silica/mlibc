@@ -12,3 +12,4 @@ jobs:
     with:
       repo: mlibc
       compiler: true
+      first: echo "LIBCLANG_PATH=$(cd ../target/llvm-silica/lib && pwd)" >>"$GITHUB_ENV"

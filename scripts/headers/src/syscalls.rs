@@ -110,9 +110,7 @@ fn numbers(include: &Path, scratch: &Path, defines: &[&str]) -> Result<BTreeMap<
     let flags: Vec<String> = defines.iter().map(|d| format!("-D{d}")).collect();
     let source = scratch.join("list.c");
     write(&source, "#include <asm/unistd.h>\n")?;
-    let macros = collect(
-        Command::new("gcc").args(["-E", "-dM", "-I"]).arg(include).args(&flags).arg(&source),
-    )?;
+    let macros = collect(Command::new("gcc").args(["-E", "-dM", "-I"]).arg(include).args(&flags).arg(&source))?;
     let mut program = String::from("#include <stdio.h>\n#include <asm/unistd.h>\nint main(void) {\n");
     for name in macros.lines().filter_map(call) {
         let _ = writeln!(program, "\tprintf(\"{name} %d\\n\", {PREFIX}{name});");
