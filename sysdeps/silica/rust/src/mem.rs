@@ -130,10 +130,10 @@ impl VaSpace {
     }
 
     fn has_vma_overlap(&self, start: usize, end: usize) -> bool {
-        if let Some((_, v)) = self.vmas.range(..end).next_back() {
-            if v.end > start {
-                return true;
-            }
+        if let Some((_, v)) = self.vmas.range(..end).next_back()
+            && v.end > start
+        {
+            return true;
         }
         false
     }
@@ -141,17 +141,15 @@ impl VaSpace {
     fn alloc_va(&mut self, len: usize, align: usize, hint: usize) -> Option<usize> {
         self.ensure_init();
         let align = align.max(PAGE_SIZE);
-        if hint >= VA_BASE && (hint & (align - 1)) == 0 {
-            if let Some(end) = hint.checked_add(len) {
-                if end <= VA_END {
-                    if let Some((&f_start, &f_len)) = self.free.range(..=hint).next_back() {
-                        if f_start + f_len >= end {
-                            self.carve_free(f_start, f_len, hint, end);
-                            return Some(hint);
-                        }
-                    }
-                }
-            }
+        if hint >= VA_BASE
+            && (hint & (align - 1)) == 0
+            && let Some(end) = hint.checked_add(len)
+            && end <= VA_END
+            && let Some((&f_start, &f_len)) = self.free.range(..=hint).next_back()
+            && f_start + f_len >= end
+        {
+            self.carve_free(f_start, f_len, hint, end);
+            return Some(hint);
         }
         let find_from = |min_addr: usize| -> Option<(usize, usize, usize, usize)> {
             for (&f_start, &f_len) in &self.free {
@@ -220,12 +218,12 @@ impl VaSpace {
         }
         let mut s = start.max(VA_BASE);
         let mut e = end.min(VA_END);
-        if let Some((&prev_s, &prev_len)) = self.free.range(..=s).next_back() {
-            if prev_s + prev_len >= s {
-                s = prev_s;
-                e = e.max(prev_s + prev_len);
-                self.free.remove(&prev_s);
-            }
+        if let Some((&prev_s, &prev_len)) = self.free.range(..=s).next_back()
+            && prev_s + prev_len >= s
+        {
+            s = prev_s;
+            e = e.max(prev_s + prev_len);
+            self.free.remove(&prev_s);
         }
         loop {
             let next = self.free.range(s..=e).next().map(|(&ns, &nl)| (ns, nl));
@@ -468,18 +466,18 @@ impl VaSpace {
     }
 
     fn split_vma_at(&mut self, va: usize) {
-        if let Some((&v_start, v)) = self.vmas.range(..va).next_back() {
-            if v.end > va {
-                let end = v.end;
-                let (prot, only_reads) = (v.prot, v.only_reads);
-                self.vmas.get_mut(&v_start).unwrap().end = va;
-                let rest = Vma {
-                    end,
-                    prot,
-                    only_reads,
-                };
-                self.vmas.insert(va, rest);
-            }
+        if let Some((&v_start, v)) = self.vmas.range(..va).next_back()
+            && v.end > va
+        {
+            let end = v.end;
+            let (prot, only_reads) = (v.prot, v.only_reads);
+            self.vmas.get_mut(&v_start).unwrap().end = va;
+            let rest = Vma {
+                end,
+                prot,
+                only_reads,
+            };
+            self.vmas.insert(va, rest);
         }
     }
 
@@ -490,10 +488,10 @@ impl VaSpace {
     }
 
     fn vma_prot_at(&self, va: usize) -> i32 {
-        if let Some((_, v)) = self.vmas.range(..=va).next_back() {
-            if v.end > va {
-                return v.prot;
-            }
+        if let Some((_, v)) = self.vmas.range(..=va).next_back()
+            && v.end > va
+        {
+            return v.prot;
         }
         0
     }
@@ -814,11 +812,11 @@ pub fn vm_map(
         } else {
             prot_to_rights(prot)
         };
-        if let Some(r) = initial_rights.filter(|_| file.is_none()) {
-            if let Err(e) = vm.map_fresh_frames(s, end, r) {
-                vm.release_va_range(s, end);
-                return Err(e);
-            }
+        if let Some(r) = initial_rights.filter(|_| file.is_none())
+            && let Err(e) = vm.map_fresh_frames(s, end, r)
+        {
+            vm.release_va_range(s, end);
+            return Err(e);
         }
         vm.vmas.insert(
             s,
@@ -859,18 +857,19 @@ pub fn vm_map(
                 }
             }
         }
-        if prot != (PROT_READ | PROT_WRITE) {
-            if let Err(e) = vm_protect(start as *mut u8, aligned_len, prot) {
-                let _ = VM.lock().unmap_and_remove(start, end, true);
-                return Err(e);
-            }
+        if prot != (PROT_READ | PROT_WRITE)
+            && let Err(e) = vm_protect(start as *mut u8, aligned_len, prot)
+        {
+            let _ = VM.lock().unmap_and_remove(start, end, true);
+            return Err(e);
         }
     }
 
-    if !is_anon && flags & MAP_SHARED != 0 {
-        if let Some(v) = VM.lock().vmas.get_mut(&start) {
-            v.only_reads = true;
-        }
+    if !is_anon
+        && flags & MAP_SHARED != 0
+        && let Some(v) = VM.lock().vmas.get_mut(&start)
+    {
+        v.only_reads = true;
     }
 
     Ok(start as *mut u8)

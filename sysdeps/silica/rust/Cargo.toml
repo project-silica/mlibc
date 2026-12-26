@@ -5,8 +5,12 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Silica native mlibc sysdeps backend over libsys, silica-rt, and Silica IDL."
 
+[package.metadata.silica]
+targets = ["amd64-projectsilica-silica", "aarch64-projectsilica-silica"]
+
 [lib]
 crate-type = ["staticlib"]
+test = false
 
 [dependencies]
 libc = { path = "../../../crates/libc", default-features = false }

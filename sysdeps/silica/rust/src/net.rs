@@ -506,10 +506,10 @@ fn block_net(epoch: u32, deadline: u64) {
             }
             _ => 0,
         };
-        if bits & !(WAKE_BIT | UDP_READY_BIT) != 0 {
-            if let Some(t) = TCP.lock().as_mut() {
-                t.signalled(bits);
-            }
+        if bits & !(WAKE_BIT | UDP_READY_BIT) != 0
+            && let Some(t) = TCP.lock().as_mut()
+        {
+            t.signalled(bits);
         }
         POLLER.store(false, Ordering::Release);
         EPOCH.fetch_add(1, Ordering::AcqRel);
@@ -1006,16 +1006,14 @@ unsafe fn recv_once(
             let domain = s.domain;
             let nonblocking = s.nonblocking || (flags & MSG_DONTWAIT) != 0;
             let timeout = s.read_timeout;
-            if matches!(s.state, State::TcpConnecting { .. }) {
-                if !poll_connect_progress(s)? {
-                    if nonblocking {
-                        return Err(EAGAIN);
-                    }
-                    if until.is_none() {
-                        until = Some(deadline(timeout));
-                    }
-                    return Ok(RecvStep::Sleep);
+            if matches!(s.state, State::TcpConnecting { .. }) && !poll_connect_progress(s)? {
+                if nonblocking {
+                    return Err(EAGAIN);
                 }
+                if until.is_none() {
+                    until = Some(deadline(timeout));
+                }
+                return Ok(RecvStep::Sleep);
             }
             match &mut s.state {
                 State::TcpConnected {
@@ -1156,16 +1154,14 @@ pub unsafe fn sendto(
         let r = with_sock(&f, |s| {
             let nonblocking = s.nonblocking || (flags & MSG_DONTWAIT) != 0;
             let timeout = s.write_timeout;
-            if matches!(s.state, State::TcpConnecting { .. }) {
-                if !poll_connect_progress(s)? {
-                    if nonblocking {
-                        return Err(EAGAIN);
-                    }
-                    if until.is_none() {
-                        until = Some(deadline(timeout));
-                    }
-                    return Ok(None);
+            if matches!(s.state, State::TcpConnecting { .. }) && !poll_connect_progress(s)? {
+                if nonblocking {
+                    return Err(EAGAIN);
                 }
+                if until.is_none() {
+                    until = Some(deadline(timeout));
+                }
+                return Ok(None);
             }
             match &mut s.state {
                 State::TcpConnected { s: stream, .. } => {
@@ -1280,13 +1276,12 @@ pub unsafe fn sockname(
                 },
                 true,
             ) => {
-                if peer.port == 0 {
-                    if let Ok((_, loc, rem, _)) =
+                if peer.port == 0
+                    && let Ok((_, loc, rem, _)) =
                         with_tcp(|t| t.conn_state(stream).map_err(failure))
-                    {
-                        *local = NetAddr::from_tcp(&loc);
-                        *peer = NetAddr::from_tcp(&rem);
-                    }
+                {
+                    *local = NetAddr::from_tcp(&loc);
+                    *peer = NetAddr::from_tcp(&rem);
                 }
                 Ok((domain, *peer))
             }
@@ -1310,14 +1305,13 @@ pub unsafe fn sockname(
                 },
                 false,
             ) => {
-                if local.port == 0 {
-                    if let Ok((_, loc, rem, _)) =
+                if local.port == 0
+                    && let Ok((_, loc, rem, _)) =
                         with_tcp(|t| t.conn_state(stream).map_err(failure))
-                    {
-                        *local = NetAddr::from_tcp(&loc);
-                        if rem.port != 0 {
-                            *peer = NetAddr::from_tcp(&rem);
-                        }
+                {
+                    *local = NetAddr::from_tcp(&loc);
+                    if rem.port != 0 {
+                        *peer = NetAddr::from_tcp(&rem);
                     }
                 }
                 Ok((domain, *local))
@@ -1332,10 +1326,10 @@ pub unsafe fn sockname(
                 }),
             )),
             (State::Udp { sock, local, .. }, false) => {
-                if let Some(u) = sock.as_mut() {
-                    if let Ok(live) = u.local_addr() {
-                        *local = NetAddr::from_udp(&live);
-                    }
+                if let Some(u) = sock.as_mut()
+                    && let Ok(live) = u.local_addr()
+                {
+                    *local = NetAddr::from_udp(&live);
                 }
                 Ok((domain, *local))
             }
@@ -1642,15 +1636,13 @@ fn check_poll_fd(fd: i32, events: i16) -> (i16, bool) {
                     ..
                 } => {
                     let mut rev = 0;
-                    if events & POLLIN != 0 {
-                        if !s.peeked.is_empty() || *read_shut || !stream.sleep_read() {
-                            rev |= POLLIN;
-                        }
+                    if events & POLLIN != 0
+                        && (!s.peeked.is_empty() || *read_shut || !stream.sleep_read())
+                    {
+                        rev |= POLLIN;
                     }
-                    if events & POLLOUT != 0 {
-                        if !stream.sleep_write() {
-                            rev |= POLLOUT;
-                        }
+                    if events & POLLOUT != 0 && !stream.sleep_write() {
+                        rev |= POLLOUT;
                     }
                     if stream.failed().is_some() {
                         rev |= POLLERR | POLLHUP;
@@ -1683,10 +1675,10 @@ fn check_poll_fd(fd: i32, events: i16) -> (i16, bool) {
                     if events & POLLIN != 0 {
                         if peeked.is_some() {
                             rev |= POLLIN;
-                        } else if let Some(u) = sock.as_mut() {
-                            if !u.sleep_read() {
-                                rev |= POLLIN;
-                            }
+                        } else if let Some(u) = sock.as_mut()
+                            && !u.sleep_read()
+                        {
+                            rev |= POLLIN;
                         }
                     }
                     if events & POLLOUT != 0 {

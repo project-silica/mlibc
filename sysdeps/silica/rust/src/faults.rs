@@ -55,7 +55,6 @@ fn answering(spawn: Spawn) -> Result<Cap, i32> {
         unsafe { endpoint.destroy() };
         return Err(err);
     }
-    core::mem::forget(endpoint);
     FAULTS.store(ep.0, Ordering::Release);
     Ok(ep)
 }
@@ -87,7 +86,6 @@ pub fn page() -> Result<(), i32> {
         unsafe { endpoint.destroy() };
         return Err(e);
     }
-    core::mem::forget(endpoint);
     match sys::call(ep, MsgInfo::new(BEGIN, 0), [0; 4]) {
         Ok(m) if m.info.label() == 0 => Ok(()),
         _ => Err(ENOMEM),

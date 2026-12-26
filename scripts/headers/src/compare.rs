@@ -157,11 +157,8 @@ impl Comparison<'_> {
     }
 
     fn cxx(&self, include: &Path) -> Command {
-        let mut command = if self.options.arch == "m68k" {
-            Command::new("m68k-linux-gnu-g++")
-        } else {
-            self.compiler("clang++")
-        };
+        let mut command =
+            if self.options.arch == "m68k" { Command::new("m68k-linux-gnu-g++") } else { self.compiler("clang++") };
         command.arg("-std=c++23").arg("-I").arg(include).args([
             "-D_GNU_SOURCE",
             "-D_FILE_OFFSET_BITS=64",
@@ -511,9 +508,7 @@ impl Comparison<'_> {
             }
         }
         let mut printed = Vec::new();
-        for (side, base, headers) in
-            [("a", &self.options.reference, &from_a), ("b", &self.options.mlibc, &from_b)]
-        {
+        for (side, base, headers) in [("a", &self.options.reference, &from_a), ("b", &self.options.mlibc, &from_b)] {
             printed.push(self.values(&scratch, side, base, headers, &tested)?);
         }
         let [x, y] = [&scratch.0.join("a.out"), &scratch.0.join("b.out")];
@@ -552,9 +547,8 @@ impl Comparison<'_> {
         }
         let path = |name: &str| scratch.0.join(format!("{side}-{name}"));
         write(&path("primary.hpp"), &primary)?;
-        let expanded = output(
-            self.cxx(base).args(["-E", "-nostdlib", "-o"]).arg(path("expanded.hpp")).arg(path("primary.hpp")),
-        )?;
+        let expanded =
+            output(self.cxx(base).args(["-E", "-nostdlib", "-o"]).arg(path("expanded.hpp")).arg(path("primary.hpp")))?;
         if !expanded.status.success() {
             let why = format!("{}: {}", base.display(), lossy(&expanded.stderr));
             return Err(Fault(format!("preprocessing the macro list failed: {why}")));

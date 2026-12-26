@@ -129,14 +129,13 @@ impl<T> Lock<T> {
                 continue;
             }
             let contended = s | CONTENDED_BIT;
-            if s & CONTENDED_BIT == 0 {
-                if self
+            if s & CONTENDED_BIT == 0
+                && self
                     .state
                     .compare_exchange(s, contended, Ordering::Relaxed, Ordering::Relaxed)
                     .is_err()
-                {
-                    continue;
-                }
+            {
+                continue;
             }
             if crate::threads::is_ready() {
                 let owner_tid = (contended & OWNER_MASK) as i32;
