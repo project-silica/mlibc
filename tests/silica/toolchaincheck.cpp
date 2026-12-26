@@ -1020,7 +1020,7 @@ int main() {
 		"zero_cap",
 		files["test-zero-cap"],
 		nullptr,
-		23,
+		24,
 		103,
 		{},
 		""
