@@ -251,10 +251,10 @@ fn runs_by_name() {
     }
     let own = Image::open("/out/own").unwrap();
     let mut cmd = Command::new("own");
-    cmd.image(&own, 23).arg("started").grant_dir("x", "/out", DirAccess::Read).grant_all_dirs();
+    cmd.image(&own, 8 << 20).arg("started").grant_dir("x", "/out", DirAccess::Read).grant_all_dirs();
     assert!(cmd.status().unwrap().success());
     let mut cmd = Command::new("own");
-    let reads = cmd.image(&own, 23).arg("only reads").grant_all_dirs_to_read().status().unwrap();
+    let reads = cmd.image(&own, 8 << 20).arg("only reads").grant_all_dirs_to_read().status().unwrap();
     assert!(reads.success(), "{reads}");
     fs::write("/out/own", b"text").unwrap();
     assert_eq!(Image::open("/out/own").unwrap_err().raw_os_error(), Some(110));
@@ -513,7 +513,7 @@ fn directories(image: &Image, program: &[u8]) {
     use std::fs;
     let command = |mode: &str| {
         let mut cmd = Command::new(PROGRAM);
-        cmd.image(image, 23).arg(mode);
+        cmd.image(image, 8 << 20).arg(mode);
         cmd
     };
     fs::create_dir_all("/work/tree/deep").unwrap();
@@ -523,7 +523,7 @@ fn directories(image: &Image, program: &[u8]) {
     fs::write("/work/tree/probe", program).unwrap();
     fs::write("/work/secret", b"secret").unwrap();
     let status = command("directories")
-        .image(image, 24)
+        .image(image, 16 << 20)
         .grant_dir("src", "/work/tree", DirAccess::Read)
         .grant_dir("out", "/work/out", DirAccess::ReadWrite)
         .current_dir("/work/tree/deep")
@@ -599,7 +599,7 @@ fn directories(image: &Image, program: &[u8]) {
     fs::remove_file("/work/out/dir/deeper").unwrap();
 
     let status = command("runs")
-        .image(image, 25)
+        .image(image, 32 << 20)
         .env("PATH", "/tree:/out")
         .grant_dir("tree", "/work/tree", DirAccess::Run)
         .grant_dir("tree/deep", "/work/tree/deep", DirAccess::ReadWrite)
@@ -610,7 +610,7 @@ fn directories(image: &Image, program: &[u8]) {
     assert_eq!(fs::read("/work/tree/probe").unwrap(), program);
 
     let status = command("starts as C")
-        .image(image, 25)
+        .image(image, 32 << 20)
         .env("PATH", "/out:/tree")
         .grant_dir("tree", "/work/tree", DirAccess::Run)
         .grant_dir("tree/deep", "/work/tree/deep", DirAccess::ReadWrite)
@@ -620,7 +620,7 @@ fn directories(image: &Image, program: &[u8]) {
     assert!(status.success(), "{status}");
 
     let mut child = command("passes on")
-        .image(image, 25)
+        .image(image, 32 << 20)
         .env("PATH", "/tree")
         .grant_dir("tree", "/work/tree", DirAccess::Run)
         .grant_dir("out", "/work/out", DirAccess::ReadWrite)
@@ -1006,7 +1006,7 @@ fn main() {
     assert_eq!(std::fs::read(PROGRAM).unwrap(), b"replacement");
     let command = || {
         let mut cmd = Command::new(PROGRAM);
-        cmd.image(&image, 23);
+        cmd.image(&image, 8 << 20);
         cmd
     };
     let mut cmd = command();
@@ -1028,7 +1028,7 @@ fn main() {
         ErrorKind::InvalidInput
     );
     let mut long = command();
-    long.image(&image, 24).arg("long").args(vec!["x".repeat(1000); 1000]);
+    long.image(&image, 16 << 20).arg("long").args(vec!["x".repeat(1000); 1000]);
     assert!(long.env("LONG", "y".repeat(100_000)).status().unwrap().success());
     assert_eq!(
         kind(command().arg("x".repeat(2 << 20)).spawn()),
@@ -1046,7 +1046,7 @@ fn main() {
     for _ in 0..8 {
         assert!(
             Command::new("no-room")
-                .image(&image, 12)
+                .image(&image, 4 << 10)
                 .grant_dir("work", "/work", DirAccess::ReadWrite)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
