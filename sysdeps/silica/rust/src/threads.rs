@@ -304,6 +304,7 @@ extern "C" fn thread_trampoline(rec_addr: usize) -> ! {
     thread_exit()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     enter: EnterFn,
     entry: *mut c_void,

@@ -639,6 +639,8 @@ fn check_rust_abi(
     );
 }
 
+const WRAPPER: &str = "SILICA_RUSTC_WRAPPER";
+
 fn build_rust(
     arch: Arch,
     mlibc_root: &Path,
@@ -668,7 +670,7 @@ fn build_rust(
         .join("freestanding-pic");
     assert!(
         sysroot.is_dir(),
-        "{} is missing: run os/tools/toolchain.sh",
+        "{} is missing: build the Rust compiler for Silica first",
         sysroot.display()
     );
     let targets = run_capture(
@@ -711,6 +713,8 @@ silica-net = {{ path = "{system}/net" }}
         rustc.display()
     );
 
+    let wrapper =
+        env::var_os(WRAPPER).unwrap_or_else(|| panic!("{WRAPPER} names no rustc wrapper"));
     let cargo_home = env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").expect("HOME")).join(".cargo"));
@@ -747,7 +751,7 @@ silica-net = {{ path = "{system}/net" }}
                         sysroot.display()
                     ),
                 )
-                .env("RUSTC_WRAPPER", ws_root.join("os/tools/lib/rustc.sh"))
+                .env("RUSTC_WRAPPER", &wrapper)
                 .env("SILICA_PATHS", &paths),
             &format!("cargo build sysdeps/silica/{dir}"),
         )
@@ -1458,7 +1462,7 @@ fn main() {
         .join("libclang_rt.builtins.a");
     assert!(
         builtins.exists(),
-        "missing compiler runtime {} (run os/tools/toolchain.sh)",
+        "missing compiler runtime {} (build compiler-rt for Silica first)",
         builtins.display()
     );
     let mut ld_cmd = Command::new(llvm_bin.join("ld.lld"));

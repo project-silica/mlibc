@@ -120,7 +120,7 @@ pub unsafe extern "C" fn __silica_sys_loader_open(
     if soname.is_null() || fd_out.is_null() {
         return EFAULT;
     }
-    let bytes = unsafe { core::slice::from_raw_parts(soname as *const u8, len) };
+    let bytes = unsafe { core::slice::from_raw_parts(soname.cast(), len) };
     let Ok(name) = core::str::from_utf8(bytes) else {
         return EINVAL;
     };
@@ -145,7 +145,7 @@ pub unsafe extern "C" fn __silica_sys_log(msg: *const c_char, len: usize) {
     if msg.is_null() || len == 0 {
         return;
     }
-    let bytes = unsafe { core::slice::from_raw_parts(msg as *const u8, len) };
+    let bytes = unsafe { core::slice::from_raw_parts(msg.cast(), len) };
     fs::write_log(bytes);
 }
 
@@ -208,7 +208,7 @@ pub unsafe extern "C" fn __silica_sys_clock_get(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __silica_sys_sleep(secs: i64, nanos: i64) -> i32 {
-    if secs < 0 || nanos < 0 || nanos >= 1_000_000_000 {
+    if secs < 0 || !(0..1_000_000_000).contains(&nanos) {
         return EINVAL;
     }
     let ns = (secs as u64)
@@ -224,7 +224,7 @@ pub unsafe extern "C" fn __silica_sys_getentropy(buf: *mut c_void, len: usize) -
         return EFAULT;
     }
     if len > 0 {
-        let out = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) };
+        let out = unsafe { core::slice::from_raw_parts_mut(buf.cast(), len) };
         silica_rt::random::fill(out);
     }
     0
@@ -402,7 +402,7 @@ pub extern "C" fn __silica_sys_futex_wait(
     nanos: i64,
 ) -> i32 {
     let timeout = if has_timeout != 0 {
-        if secs < 0 || nanos < 0 || nanos >= 1_000_000_000 {
+        if secs < 0 || !(0..1_000_000_000).contains(&nanos) {
             return EINVAL;
         }
         Some(
@@ -438,7 +438,7 @@ pub unsafe extern "C" fn __silica_sys_thread_getname(
     if buf.is_null() || len == 0 {
         return EINVAL;
     }
-    let out = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) };
+    let out = unsafe { core::slice::from_raw_parts_mut(buf.cast(), len) };
     threads::get_name(tid, out)
 }
 
@@ -795,7 +795,7 @@ pub unsafe extern "C" fn __silica_sys_getcwd(buf: *mut c_char, size: usize) -> i
     if buf.is_null() || size == 0 {
         return EINVAL;
     }
-    let slice = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, size) };
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast(), size) };
     fs::getcwd(slice).err().unwrap_or(0)
 }
 
@@ -950,7 +950,7 @@ pub unsafe extern "C" fn __silica_sys_recvmsg(
     let slice = if len == 0 {
         &mut [][..]
     } else {
-        unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) }
+        unsafe { core::slice::from_raw_parts_mut(buf.cast(), len) }
     };
     match unsafe { net::recvfrom(fd, slice, flags, addr as *mut u8, addrlen) } {
         Ok((n, cut)) => {

@@ -5,8 +5,12 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "libc's memcpy, memmove, memset, memcmp, bcmp, memchr and strlen on Silica: silica-accel's, which Rust programs have too."
 
+[package.metadata.silica]
+targets = ["amd64-projectsilica-silica", "aarch64-projectsilica-silica"]
+
 [lib]
 crate-type = ["staticlib"]
+test = false
 
 [dependencies]
 silica-accel = { path = "../../../../kernel/accel" }

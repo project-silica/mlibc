@@ -43,6 +43,7 @@ pub struct StatInfo {
     pub readonly: bool,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Obj {
     Empty,
     Log,
@@ -1317,7 +1318,7 @@ impl Mapped {
         let Some(bits) = bits(&r.frame) else {
             return Ok(None);
         };
-        if r.frame_offset != 0 || 1 << bits > len || at % (1 << bits) != 0 {
+        if r.frame_offset != 0 || 1 << bits > len || !at.is_multiple_of(1 << bits) {
             return Err(EINVAL);
         }
         match silica_rt::mem::map_growing(r.frame.cap(), at, Rights::READ) {

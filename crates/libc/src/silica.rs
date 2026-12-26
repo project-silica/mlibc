@@ -1,4 +1,3 @@
-//! Silica (`amd64-projectsilica-silica`) C ABI definitions matching `project-silica/mlibc`.
 
 use crate::prelude::*;
 
@@ -31,9 +30,6 @@ pub type in_addr_t = u32;
 pub type nfds_t = usize;
 pub type pthread_t = *mut c_void;
 pub type FILE = c_void;
-
-// Every value here is the C headers' (`sysdeps/silica/include/abi-bits`, `options/*/include`), which
-// `tools/build-sysroot` checks them against.
 
 pub const EOF: c_int = -1;
 pub const SEEK_SET: c_int = 0;
@@ -389,7 +385,6 @@ s! {
     }
 }
 
-/// Room for every descriptor a program may have.
 pub const FD_SETSIZE: usize = 8192;
 
 f! {
@@ -511,8 +506,6 @@ extern "C" {
     pub fn pthread_setspecific(key: u32, value: *const c_void) -> c_int;
 }
 
-/// What `dladdr` says of an address: the program or library it is in, and the
-/// nearest symbol that one offers to others.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Dl_info {
@@ -522,17 +515,10 @@ pub struct Dl_info {
     pub dli_saddr: *mut c_void,
 }
 
-// Silica's own, below the C library's functions: each gives an error number
-// (zero: none) instead of setting `errno`.
 extern "C" {
     pub fn dladdr(addr: *const c_void, info: *mut Dl_info) -> c_int;
 
-    /// Sleep while `*word == expected`, at most `secs` and `nanos` if
-    /// `has_timeout`.
     pub fn __silica_sys_futex_wait(word: *const i32, expected: i32, has_timeout: i32, secs: i64, nanos: i64) -> i32;
-    /// Wake one thread, or `all`, that sleep on `word`, which is not read.
     pub fn __silica_sys_futex_wake(word: *const i32, all: i32) -> i32;
-    /// Copy the start option `key` to `out`: its whole length, or -1 if the
-    /// program was started without it.
     pub fn __silica_sys_native_option(key: *const u8, key_len: usize, out: *mut u8, out_cap: usize) -> isize;
 }

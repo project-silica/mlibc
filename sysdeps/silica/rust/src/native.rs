@@ -566,11 +566,11 @@ pub unsafe extern "C" fn __silica_sys_native_ipc_call(
     }
     let mut out_n = 0usize;
     for i in 0..reply_caps.len() {
-        if let Some(h) = reply_caps.take(i) {
-            if !rep_caps_out.is_null() {
-                unsafe { rep_caps_out.add(out_n).write(h.into_cap().0) };
-                out_n += 1;
-            }
+        if let Some(h) = reply_caps.take(i)
+            && !rep_caps_out.is_null()
+        {
+            unsafe { rep_caps_out.add(out_n).write(h.into_cap().0) };
+            out_n += 1;
         }
     }
     unsafe {
@@ -696,8 +696,8 @@ pub unsafe extern "C" fn __silica_sys_native_raw_send(
         if words_ptr.is_null() {
             return EINVAL;
         }
-        for i in 0..word_count {
-            words[i] = unsafe { *words_ptr.add(i) };
+        for (i, word) in words.iter_mut().enumerate().take(word_count) {
+            *word = unsafe { *words_ptr.add(i) };
         }
     }
     let mut caps = CapList::<Handle>::new();
@@ -740,8 +740,8 @@ pub unsafe extern "C" fn __silica_sys_native_raw_call(
         if words_ptr.is_null() {
             return EINVAL;
         }
-        for i in 0..word_count {
-            words[i] = unsafe { *words_ptr.add(i) };
+        for (i, word) in words.iter_mut().enumerate().take(word_count) {
+            *word = unsafe { *words_ptr.add(i) };
         }
     }
     let mut caps = CapList::<Handle>::new();
@@ -769,17 +769,17 @@ pub unsafe extern "C" fn __silica_sys_native_raw_call(
                 unsafe { rep_label_out.write(m.info.label()) };
             }
             if !rep_words_out.is_null() {
-                for i in 0..4 {
-                    unsafe { rep_words_out.add(i).write(m.words[i]) };
+                for (i, word) in m.words.into_iter().enumerate() {
+                    unsafe { rep_words_out.add(i).write(word) };
                 }
             }
             let mut out_n = 0usize;
             for i in 0..rep_caps.len() {
-                if let Some(h) = rep_caps.take(i) {
-                    if !rep_caps_out.is_null() {
-                        unsafe { rep_caps_out.add(out_n).write(h.into_cap().0) };
-                        out_n += 1;
-                    }
+                if let Some(h) = rep_caps.take(i)
+                    && !rep_caps_out.is_null()
+                {
+                    unsafe { rep_caps_out.add(out_n).write(h.into_cap().0) };
+                    out_n += 1;
                 }
             }
             if !rep_cap_count_out.is_null() {
@@ -815,17 +815,17 @@ pub unsafe extern "C" fn __silica_sys_native_raw_recv_caps(
                 unsafe { label_out.write(m.info.label()) };
             }
             if !words_out.is_null() {
-                for i in 0..4 {
-                    unsafe { words_out.add(i).write(m.words[i]) };
+                for (i, word) in m.words.into_iter().enumerate() {
+                    unsafe { words_out.add(i).write(word) };
                 }
             }
             let mut out_n = 0usize;
             for i in 0..recv_caps.len() {
-                if let Some(h) = recv_caps.take(i) {
-                    if !caps_out.is_null() {
-                        unsafe { caps_out.add(out_n).write(h.into_cap().0) };
-                        out_n += 1;
-                    }
+                if let Some(h) = recv_caps.take(i)
+                    && !caps_out.is_null()
+                {
+                    unsafe { caps_out.add(out_n).write(h.into_cap().0) };
+                    out_n += 1;
                 }
             }
             if !cap_count_out.is_null() {
@@ -855,8 +855,8 @@ pub unsafe extern "C" fn __silica_sys_native_raw_reply_caps(
         if words_ptr.is_null() {
             return EINVAL;
         }
-        for i in 0..word_count {
-            words[i] = unsafe { *words_ptr.add(i) };
+        for (i, word) in words.iter_mut().enumerate().take(word_count) {
+            *word = unsafe { *words_ptr.add(i) };
         }
     }
     let mut caps = CapList::<Handle>::new();
@@ -893,8 +893,8 @@ pub unsafe extern "C" fn __silica_sys_native_raw_recv(
                 unsafe { label_out.write(m.info.label()) };
             }
             if !words_out.is_null() {
-                for i in 0..4 {
-                    unsafe { words_out.add(i).write(m.words[i]) };
+                for (i, word) in m.words.into_iter().enumerate() {
+                    unsafe { words_out.add(i).write(word) };
                 }
             }
             0
@@ -1365,6 +1365,7 @@ unsafe fn spawn_command(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_program(
     program: Arc<Prepared>,
     id: u64,
