@@ -8,54 +8,8 @@ permissions:
   contents: read
 jobs:
   check:
-    name: check / pre-merge
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          path: mlibc
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: project-silica/idl
-          ref: 17fb2a71c9030f0b65a4eea2bb711f7f57f68779
-          path: idl
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: project-silica/kernel
-          ref: 999c30dc7634d2bae74d8a8b65bf670e6c6bb2a6
-          path: kernel
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: project-silica/system
-          ref: af69a31226eb54c4693dc6d4e763d55ccc91bd2a
-          path: system
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: project-silica/os
-          ref: 83a2d664195f6a633e593daf9804e1667b6ddcdd
-          path: os
-          persist-credentials: false
-      - name: Test sysroot builder, directory selection and command records
-        working-directory: mlibc
-        run: |
-          rustup toolchain install 1.100.1 --profile minimal
-          export RUSTUP_TOOLCHAIN=1.100.1
-          cargo test --locked --offline --manifest-path tools/build-sysroot/Cargo.toml
-          cargo test --locked --offline --manifest-path sysdeps/silica/rust/Cargo.toml --test directory_grants --test command_record
-      - name: Check the Rust half for Silica with the published compiler
-        run: |
-          export SILICA_WS=$PWD
-          ./os/tools/toolchain.sh --prebuilt
-          RUSTC=$(rustc +silica-native --print sysroot)/bin/rustc
-          export RUSTC
-          for target in amd64-projectsilica-silica aarch64-projectsilica-silica; do
-            cargo +1.100.1 check --release --locked --offline --target "$target" --manifest-path mlibc/sysdeps/silica/rust/Cargo.toml
-          done
-  rules:
-    uses: project-silica/.github/.github/workflows/rules.yml@main
+    uses: project-silica/.github/.github/workflows/alone.yml@main
     with:
-      paths: sysdeps/silica tools tests/silica tests/wrap.c README.silica.md
+      repo: mlibc
+      compiler: true
+      first: echo "LIBCLANG_PATH=$(cd ../target/llvm-silica/lib && pwd)" >>"$GITHUB_ENV"

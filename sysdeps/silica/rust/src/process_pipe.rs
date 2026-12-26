@@ -246,7 +246,7 @@ impl Launch {
         for (i, frame) in session.frames.iter().enumerate() {
             if let Some(frame) = frame {
                 launch.grants[2 + i] = Grant::lend(frame.frame(), RW);
-                let end = End::new(
+                let end = End::open(
                     frame.shared(),
                     i == 0,
                     session.wake_child.cap(),
@@ -314,7 +314,7 @@ pub fn startup(modes: u64) -> Result<[Fd; 3], i32> {
                     return Err(EINVAL);
                 }
                 let frame = Lent::map(cap, BITS, RW).map_err(|_| ENOMEM)?;
-                *slot = End::new(
+                *slot = End::open(
                     frame.region(),
                     i != 0,
                     parent,
@@ -357,7 +357,7 @@ pub struct End {
 }
 
 impl End {
-    fn new(region: Mmio, writer: bool, peer: Cap, backing: Backing) -> Result<Obj, i32> {
+    fn open(region: Mmio, writer: bool, peer: Cap, backing: Backing) -> Result<Obj, i32> {
         let header = region.part(0, STREAM_HEADER).ok_or(EINVAL)?;
         let bytes = region.part(DATA, SIZE - DATA).ok_or(EINVAL)?;
         let stream = if writer {

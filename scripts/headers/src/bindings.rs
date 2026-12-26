@@ -81,10 +81,8 @@ pub fn run(scripts: &Path, headers: &Path, compiler: &str, file: Option<PathBuf>
 }
 
 fn compiler_headers(compiler: &str) -> Result<PathBuf, Fault> {
-    let out = Command::new(compiler)
-        .arg("-print-search-dirs")
-        .output()
-        .map_err(|e| Fault(format!("{compiler}: {e}")))?;
+    let out =
+        Command::new(compiler).arg("-print-search-dirs").output().map_err(|e| Fault(format!("{compiler}: {e}")))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let install = text
         .lines()
@@ -118,8 +116,13 @@ fn is_number(text: &str) -> bool {
 }
 
 fn number(literal: &str) -> (String, Option<(&'static str, bool)>) {
-    const SUFFIXES: [(&str, &str, bool); 5] =
-        [("ULL", "longlong", true), ("LL", "longlong", false), ("UL", "long", true), ("L", "long", false), ("U", "int", true)];
+    const SUFFIXES: [(&str, &str, bool); 5] = [
+        ("ULL", "longlong", true),
+        ("LL", "longlong", false),
+        ("UL", "long", true),
+        ("L", "long", false),
+        ("U", "int", true),
+    ];
     let (mut digits, mut ty) = (literal, None);
     for (suffix, name, unsigned) in SUFFIXES {
         if let Some(rest) = literal.strip_suffix(suffix).filter(|r| is_number(r)) {
@@ -293,8 +296,7 @@ impl Generator {
             return;
         }
         let forced = self.config.at("force_macro_type").entries().iter().find(|(_, of)| of.has(name));
-        let ty = forced
-            .map_or_else(|| format!("c_{}{of}", if unsigned { "u" } else { "" }), |(ty, _)| ty.clone());
+        let ty = forced.map_or_else(|| format!("c_{}{of}", if unsigned { "u" } else { "" }), |(ty, _)| ty.clone());
         self.emit(&format!("pub const {name}: {ty} = {text};"));
         self.macros.push(name.to_owned());
     }

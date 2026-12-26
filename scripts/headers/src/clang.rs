@@ -171,11 +171,7 @@ unsafe extern "C" {
 fn text(raw: RawString) -> String {
     unsafe {
         let data = clang_getCString(RawString { ..raw });
-        let owned = if data.is_null() {
-            String::new()
-        } else {
-            CStr::from_ptr(data).to_string_lossy().into_owned()
-        };
+        let owned = if data.is_null() { String::new() } else { CStr::from_ptr(data).to_string_lossy().into_owned() };
         clang_disposeString(raw);
         owned
     }

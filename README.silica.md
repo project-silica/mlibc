@@ -80,7 +80,7 @@ reports termination independently of the contents of the shared frames.
 
 ## Building the Sysroot
 
-Build a stage 1 Silica Rust compiler with host libraries and matching Rust sources. Its locked library dependencies must be cached for offline Cargo. Sysdeps rebuilds core and alloc with abort-on-panic and compiler memory builtins so the loader can start before the C and unwind libraries. Set `SILICA_RUSTC` to the absolute compiler path for a separate build directory. The headers-only step needs only Clang. From the workshop root run
+Build a stage 1 Silica Rust compiler with host libraries and matching Rust sources. Its locked library dependencies must be cached for offline Cargo. Sysdeps rebuilds core and alloc with abort-on-panic and compiler memory builtins so the loader can start before the C and unwind libraries. Set `SILICA_RUSTC` to the absolute compiler path for a separate build directory. Set `SILICA_RUSTC_WRAPPER` to the program that runs `rustc` in such a way that nothing of this machine's paths is left in what it writes: `SILICA_PATHS` gives it one `<directory>=<name>` per line. The headers-only step needs only Clang. From the workshop root run
 
 ```bash
 cd mlibc
